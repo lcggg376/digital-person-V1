@@ -1,0 +1,28 @@
+name: digital_companion_demo
+description: Local Live2D and MiMo conversation proof of concept.
+publish_to: none
+version: 0.1.0+1
+environment:
+  sdk: '>=3.14.0 <4.0.0'
+  flutter: '>=3.50.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.1.0
+  live2d_flutter:
+    path: ../.tools/live2d_flutter
+  http: ^1.6.0
+  web_socket_channel: ^3.0.3
+  record: 7.2.0
+  audioplayers: ^6.5.1
+  uuid: ^4.5.2
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/avatar/
+    - assets/avatar/Animation/
+    - assets/avatar/Exp3/
+    - assets/avatar/avatar.4096/

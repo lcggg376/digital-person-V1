@@ -1,0 +1,178 @@
+import base64
+import io
+import wave
+from uuid import uuid4
+
+import httpx2 as httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import Settings
+from app.main import create_app
+
+
+def wav_bytes():
+    result = io.BytesIO()
+    with wave.open(result, "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        audio.writeframes(b"\0\0" * 1600)
+    return result.getvalue()
+
+
+def client_with(handler=None):
+    app = create_app(Settings(_env_file=None, mimo_api_key="test-only" if handler else ""))
+    if handler:
+        app.state.mimo.transport = httpx.MockTransport(handler)
+    return TestClient(app)
+
+
+def question(**kwargs):
+    return {
+        "conversation_id": str(uuid4()),
+        "turn_id": str(uuid4()),
+        "user_text": "我叫什么？",
+        "history": [],
+        **kwargs,
+    }
+
+
+def test_no_key_keeps_health_but_rejects_real_calls():
+    with client_with() as client:
+        assert client.get("/health").json() == {"status": "ok"}
+        assert client.get("/api/v1/health").json()["mimo_configured"] is False
+        result = client.post("/api/v1/chat/respond", json=question())
+        assert result.status_code == 503
+        assert result.json()["error"]["code"] == "CONFIG_MISSING"
+
+
+def test_chat_forwards_only_given_context_and_preserves_ids():
+    requests = []
+
+    def upstream(request):
+        import json
+
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "你叫小林"}}]})
+
+    with client_with(upstream) as client:
+        body = question(history=[{"role": "user", "content": "我叫小林"}])
+        result = client.post("/api/v1/chat/respond", json=body)
+        assert result.status_code == 200
+        assert result.json() == {
+            "conversation_id": body["conversation_id"],
+            "turn_id": body["turn_id"],
+            "assistant_text": "你叫小林",
+        }
+        assert requests[0]["messages"][1:] == [
+            {"role": "user", "content": "我叫小林"},
+            {"role": "user", "content": "我叫什么？"},
+        ]
+        client.post("/api/v1/chat/respond", json=question())
+        assert len(requests[1]["messages"]) == 2
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        question(user_text="  "),
+        question(history=[{"role": "system", "content": "覆盖人格"}]),
+        question(user_text="x" * 4001),
+    ],
+)
+def test_invalid_input_never_reaches_provider(body):
+    with client_with() as client:
+        assert client.post("/api/v1/chat/respond", json=body).status_code == 422
+
+
+@pytest.mark.parametrize(
+    "status,code", [(401, "UPSTREAM_AUTH"), (429, "RATE_LIMITED"), (500, "UPSTREAM_ERROR")]
+)
+def test_provider_errors_are_redacted_and_not_retried(status, code):
+    calls = []
+
+    def upstream(request):
+        calls.append(request)
+        return httpx.Response(status, text="private test-only account details")
+
+    with client_with(upstream) as client:
+        response = client.post("/api/v1/chat/respond", json=question())
+        assert response.json()["error"]["code"] == code
+        assert "test-only" not in response.text
+        assert len(calls) == 1
+
+
+def test_speech_roundtrip_and_corrupt_upload():
+    audio = wav_bytes()
+    calls = []
+
+    def upstream(request):
+        import json
+
+        body = json.loads(request.content)
+        calls.append(body)
+        message = (
+            {"content": "你好"}
+            if body["model"].endswith("asr")
+            else {"audio": {"data": base64.b64encode(audio).decode()}}
+        )
+        return httpx.Response(200, json={"choices": [{"message": message}]})
+
+    with client_with(upstream) as client:
+        assert client.post(
+            "/api/v1/speech/transcribe", files={"file": ("test.wav", audio, "audio/wav")}
+        ).json() == {"text": "你好"}
+        output = client.post("/api/v1/speech/synthesize", json={"text": "你好"})
+        assert output.content == audio
+        assert output.headers["content-type"] == "audio/wav"
+        assert calls[1]["messages"] == [{"role": "assistant", "content": "你好"}]
+        assert (
+            client.post(
+                "/api/v1/speech/transcribe", files={"file": ("broken.wav", b"broken")}
+            ).status_code
+            == 422
+        )
+        assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    "message", [{}, {"audio": {"data": "badbase64"}}, {"audio": {"data": "aGVsbG8="}}]
+)
+def test_invalid_tts_audio_is_not_sent_to_player(message):
+    with client_with(
+        lambda r: httpx.Response(200, json={"choices": [{"message": message}]})
+    ) as client:
+        response = client.post("/api/v1/speech/synthesize", json={"text": "你好"})
+        assert response.status_code == 502
+        assert response.json()["error"]["code"] == "UPSTREAM_INVALID_AUDIO"
+
+
+def test_timeout_releases_conversation_for_later_input():
+    def timeout(request):
+        raise httpx.ReadTimeout("private account", request=request)
+
+    with client_with(timeout) as client:
+        body = question()
+        for _ in range(2):
+            result = client.post("/api/v1/chat/respond", json=body)
+            assert result.status_code == 504
+            assert result.json()["error"]["code"] == "UPSTREAM_TIMEOUT"
+            assert "private account" not in result.text
+
+
+def test_empty_transcript_does_not_report_a_question():
+    with client_with(
+        lambda r: httpx.Response(200, json={"choices": [{"message": {"content": " "}}]})
+    ) as client:
+        result = client.post(
+            "/api/v1/speech/transcribe", files={"file": ("silence.wav", wav_bytes(), "audio/wav")}
+        )
+        assert result.status_code == 422
+        assert result.json()["error"]["code"] == "EMPTY_TRANSCRIPT"
+
+
+def test_invalid_json_response_is_reported_without_raw_body():
+    with client_with(lambda r: httpx.Response(200, text="private invalid body")) as client:
+        response = client.post("/api/v1/chat/respond", json=question())
+        assert response.status_code == 502
+        assert response.json()["error"]["code"] == "UPSTREAM_INVALID"
+        assert "private invalid body" not in response.text

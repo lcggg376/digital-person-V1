@@ -1,0 +1,18 @@
+.tools/
+.cache/
+.gstack/
+.gbrain/
+.no-mistakes/
+.lj-skills/
+graphify-out/
+skills/*.zip
+__pycache__/
+*.pyc
+# Author's model is for local use; do not redistribute it in source/build archives.
+DeepSeek免费公皮/
+DeepSeek免费公皮.zip
+digital-client/assets/avatar/
+digital-client/.dart_tool/
+digital-client/build/
+digital-client/android/local.properties
+digital-client/android/.gradle/

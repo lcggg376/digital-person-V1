@@ -1,0 +1,55 @@
+from collections import OrderedDict
+
+from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app.api.router import api_router
+from app.core.config import Settings
+from app.demo import DemoError, MiMo
+from app.demo import router as demo_router
+from app.realtime import router as realtime_router
+from app.voice import VoiceInput
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings if settings is not None else Settings()
+    application = FastAPI(title=settings.app_name, version="0.1.0")
+    application.state.mimo = MiMo(settings)
+    application.state.http_turns = {}
+    application.state.cancelled_http_turns = OrderedDict()
+    application.state.voice_factory = VoiceInput
+
+    @application.exception_handler(DemoError)
+    async def demo_error(request, error):
+        return JSONResponse({"error": error.payload()}, status_code=error.status)
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_error(request, error):
+        return JSONResponse(
+            {
+                "error": {
+                    "code": "INVALID_REQUEST",
+                    "message": "输入格式或长度无效",
+                    "retryable": False,
+                }
+            },
+            status_code=422,
+        )
+
+    if settings.cors_origins:
+        application.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.cors_origins,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type"],
+        )
+
+    application.include_router(api_router)
+    application.include_router(demo_router)
+    application.include_router(realtime_router)
+    return application
+
+
+app = create_app()

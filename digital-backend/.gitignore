@@ -1,0 +1,10 @@
+.venv/
+.env
+.env.*
+!.env.example
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+runtime/

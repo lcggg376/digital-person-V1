@@ -1,0 +1,7 @@
+[mcp_servers.gbrain]
+command = 'G:\AGI\.agent-tools\bin\bun.exe'
+args = ['--no-env-file', '--config=NUL', 'G:\AGI\.agent-tools\gbrain\src\cli.ts', 'serve', '--surface', 'starter', '--advertise', 'verbs']
+startup_timeout_sec = 120
+
+[mcp_servers.gbrain.env]
+GBRAIN_HOME = 'G:\AGI\A-digital-person'
