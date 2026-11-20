@@ -12,6 +12,8 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 const _uuid = Uuid();
 
+enum InteractionPhase { idle, listening, processing, speaking, error }
+
 class DemoController extends ChangeNotifier {
   DemoController({
     String? apiUrl,
@@ -19,6 +21,7 @@ class DemoController extends ChangeNotifier {
     AudioRecorder? recorder,
     AudioPlayer Function()? createPlayer,
     WebSocketChannel Function(Uri)? connect,
+    this.requestTimeout = const Duration(seconds: 65),
   }) : api =
            apiUrl ??
            const String.fromEnvironment(
@@ -32,6 +35,7 @@ class DemoController extends ChangeNotifier {
 
   final String api;
   final http.Client client;
+  final Duration requestTimeout;
   final AudioRecorder recorder;
   final AudioPlayer Function() createPlayer;
   _Playback? _playback;
@@ -43,7 +47,13 @@ class DemoController extends ChangeNotifier {
   String? session, turn;
   String? _httpTurn;
   Future<void>? _httpCancellation;
+  Map<String, String>? _synthesis;
+  Future<void>? _speechCancellation;
+  List<_SpeechCue> _cues = [];
+  dynamic _incomingCues;
+  String _incomingSpeechText = '';
   String status = '安静待机', error = '', subtitle = '';
+  bool textAutoSpeak = false, audioAvailable = true;
   bool voiceOn = false,
       gated = true,
       busy = false,
@@ -51,7 +61,9 @@ class DemoController extends ChangeNotifier {
       foreground = true;
   bool _closed = false, _waitingCompletion = false;
   bool _discardTurnAudio = false;
+  bool _turnAudioStarted = false;
   bool _awaitCapture = false;
+  Object? _openingVoice;
   int seq = 0, frameSeq = 0, audioSeq = 0, expectedBytes = 0, epoch = 0;
   int _serverSeq = 0;
   double mouth = 0;
@@ -61,19 +73,32 @@ class DemoController extends ChangeNotifier {
   int _sampleOffset = 0, _sampleRate = 16000, _channels = 1, _sampleLength = 0;
 
   List<Map<String, String>> get history {
-    final result = messages
-        .where((m) => m['pending'] != 'true')
-        .map((m) => {'role': m['role']!, 'content': m['content']!})
-        .toList()
-        .reversed
-        .take(20)
-        .toList()
-        .reversed
-        .toList();
-    while (result.fold<int>(0, (n, m) => n + m['content']!.length) > 16000) {
-      result.removeAt(0);
+    final result = <Map<String, String>>[];
+    Map<String, String>? question;
+    for (final message in messages) {
+      if (message['role'] == 'user') {
+        question = message['pending'] == 'true' ? null : message;
+      } else if (message['role'] == 'assistant' && question != null) {
+        result.addAll([
+          {'role': 'user', 'content': question['content']!},
+          {'role': 'assistant', 'content': message['content']!},
+        ]);
+        question = null;
+      }
+    }
+    while (result.length > 20 ||
+        result.fold<int>(0, (n, m) => n + m['content']!.length) > 16000) {
+      result.removeRange(0, 2);
     }
     return result;
+  }
+
+  InteractionPhase get phase {
+    if (playing) return InteractionPhase.speaking;
+    if (error.isNotEmpty) return InteractionPhase.error;
+    if (voiceOn && !gated) return InteractionPhase.listening;
+    if (busy) return InteractionPhase.processing;
+    return InteractionPhase.idle;
   }
 
   void changed() {
@@ -87,7 +112,7 @@ class DemoController extends ChangeNotifier {
           headers: {'Content-Type': 'application/json'},
           body: jsonEncode(body),
         )
-        .timeout(const Duration(seconds: 65));
+        .timeout(requestTimeout);
     if (response.statusCode != 200) {
       throw Exception(
         jsonDecode(utf8.decode(response.bodyBytes))['error']['message'],
@@ -104,6 +129,7 @@ class DemoController extends ChangeNotifier {
       return;
     }
     final current = ++epoch;
+    final autoSpeak = textAutoSpeak && audioAvailable;
     busy = true;
     await closeVoice();
     if (_closed || current != epoch) return;
@@ -116,9 +142,11 @@ class DemoController extends ChangeNotifier {
       'role': 'user',
       'content': text.trim(),
       'pending': 'true',
+      'source': 'text',
     };
     messages.add(userMessage);
     final requestTurn = _uuid.v4();
+    userMessage['turn_id'] = requestTurn;
     _httpTurn = requestTurn;
     changed();
     try {
@@ -129,14 +157,18 @@ class DemoController extends ChangeNotifier {
         'history': past,
       });
       if (current != epoch || _closed) return;
+      final answer =
+          jsonDecode(utf8.decode(response.bodyBytes))['assistant_text']
+              as String;
       userMessage.remove('pending');
       messages.add({
         'role': 'assistant',
-        'content': jsonDecode(
-          utf8.decode(response.bodyBytes),
-        )['assistant_text'],
+        'content': answer,
+        'turn_id': requestTurn,
       });
+      _httpTurn = null;
       status = '安静待机';
+      if (autoSpeak) await _render(answer, requestTurn, current);
     } catch (e) {
       if (current == epoch) {
         error = '$e';
@@ -145,29 +177,89 @@ class DemoController extends ChangeNotifier {
     } finally {
       if (current == epoch) {
         _httpTurn = null;
-        busy = false;
+        if (!playing && _synthesis == null) busy = false;
         changed();
       }
     }
   }
 
   Future<void> readAnswer(String text) async {
-    if (busy) return;
+    if (busy || !audioAvailable || !foreground || text.trim().isEmpty) return;
     final current = ++epoch;
     busy = true;
     await closeVoice();
     if (_closed || current != epoch) return;
+    await _render(text, _uuid.v4(), current);
+  }
+
+  Future<void> _render(String text, String requestTurn, int current) async {
+    if (!audioAvailable || !foreground || current != epoch || _closed) return;
     busy = true;
     status = '正在合成语音';
     error = '';
+    final identity = {
+      'conversation_id': conversation,
+      'turn_id': requestTurn,
+      'synthesis_id': _uuid.v4(),
+    };
+    _synthesis = identity;
     changed();
     try {
-      final response = await _post('speech/synthesize', {'text': text});
+      final response = await _post('speech/render', {
+        ...identity,
+        'text': text.trim(),
+      });
       if (current != epoch || _closed) return;
-      subtitle = text;
-      await _play(response.bodyBytes);
+      final result = jsonDecode(utf8.decode(response.bodyBytes));
+      if (result is! Map ||
+          identity.entries.any((e) => result[e.key] != e.value) ||
+          result['format'] != 'wav' ||
+          result['audio_base64'] is! String ||
+          (result['audio_base64'] as String).length > 22369624) {
+        throw Exception('语音响应身份或格式无效');
+      }
+      final bytes = base64Decode(result['audio_base64'] as String);
+      _prepareAudio(bytes, result['cues'], text.trim());
+      _synthesis = null;
+      await _play(bytes);
     } catch (e) {
-      if (current == epoch) await fail('$e');
+      if (current != epoch || _closed) return;
+      // A timed-out Future does not abort the server's synthesis request.
+      if (identical(_synthesis, identity)) {
+        await (_speechCancellation ??= _cancelSpeech(identity));
+        if (current != epoch || _closed || _synthesis != null) return;
+      }
+      await fail('语音失败，可重试朗读：$e');
+    }
+  }
+
+  Future<void> _cancelSpeech(Map<String, String> identity) async {
+    busy = true;
+    status = '正在取消';
+    error = '';
+    changed();
+    try {
+      final response = await _post('speech/cancel', identity);
+      final acknowledgement = jsonDecode(utf8.decode(response.bodyBytes));
+      if (acknowledgement is! Map ||
+          identity.entries.any((e) => acknowledgement[e.key] != e.value) ||
+          acknowledgement['cancelled'] != true) {
+        throw Exception('取消确认与当前合成请求不匹配');
+      }
+      if (identical(_synthesis, identity)) {
+        _synthesis = null;
+        busy = false;
+        status = '安静待机';
+      }
+    } catch (e) {
+      if (identical(_synthesis, identity)) {
+        busy = true;
+        error = '取消未确认：$e';
+        status = '请再次点击停止重试取消';
+      }
+    } finally {
+      _speechCancellation = null;
+      changed();
     }
   }
 
@@ -191,8 +283,15 @@ class DemoController extends ChangeNotifier {
       await closeVoice();
       return;
     }
-    if (busy || !foreground) return;
+    if (busy || !foreground || !audioAvailable) return;
     final current = ++epoch;
+    final opening = Object();
+    _openingVoice = opening;
+    bool isCurrent() =>
+        !_closed &&
+        current == epoch &&
+        foreground &&
+        identical(_openingVoice, opening);
     error = '';
     status = '连接中';
     busy = true;
@@ -200,7 +299,7 @@ class DemoController extends ChangeNotifier {
     WebSocketChannel? openingChannel;
     try {
       final permission = await recorder.hasPermission();
-      if (_closed || current != epoch || !foreground) return;
+      if (!isCurrent()) return;
       if (!permission) throw Exception('麦克风权限未授予，可改用文字');
       if (socket == null) {
         final url = Uri.parse('$api/api/v1/realtime');
@@ -209,7 +308,7 @@ class DemoController extends ChangeNotifier {
         );
         openingChannel = channel;
         await channel.ready.timeout(const Duration(seconds: 15));
-        if (_closed || current != epoch || !foreground) {
+        if (!isCurrent()) {
           unawaited(channel.sink.close());
           return;
         }
@@ -229,13 +328,15 @@ class DemoController extends ChangeNotifier {
               },
             );
         voiceOn = true;
-        command('session.init');
+        command('session.init', {
+          'capabilities': ['sentence_cues'],
+        });
       } else {
         voiceOn = true;
         await _startTurn();
       }
     } catch (e) {
-      if (_closed || current != epoch || !foreground) {
+      if (!isCurrent()) {
         unawaited(openingChannel?.sink.close());
         return;
       }
@@ -244,6 +345,8 @@ class DemoController extends ChangeNotifier {
       session = null;
       unawaited(failed?.sink.close());
       await fail('$e');
+    } finally {
+      if (identical(_openingVoice, opening)) _openingVoice = null;
     }
   }
 
@@ -263,6 +366,9 @@ class DemoController extends ChangeNotifier {
     gated = true;
     busy = true;
     _discardTurnAudio = false;
+    _turnAudioStarted = false;
+    _incomingCues = null;
+    _incomingSpeechText = '';
     _awaitCapture = true;
     outputAudio = BytesBuilder(copy: false);
     audioSeq = expectedBytes = 0;
@@ -345,13 +451,14 @@ class DemoController extends ChangeNotifier {
   Future<void> _event(dynamic raw) async {
     if (_closed) return;
     if (raw is List<int>) {
-      if (_discardTurnAudio) return;
+      if (_discardTurnAudio || _turnAudioStarted) return;
       final data = Uint8List.fromList(raw);
       if (data.length < 32 || turn == null) return;
       final header = ByteData.sublistView(data);
       if (ascii.decode(data.sublist(0, 4)) != 'DP01' ||
           !listEquals(data.sublist(4, 20), _uuidBytes(turn!)))
         return;
+      if (header.getUint32(24) < audioSeq) return;
       if (header.getUint32(20) != 1 ||
           header.getUint32(24) != audioSeq++ ||
           header.getUint32(28) != data.length - 32 ||
@@ -365,16 +472,26 @@ class DemoController extends ChangeNotifier {
     final data = jsonDecode(raw as String) as Map<String, dynamic>;
     if (data['version'] != 1 ||
         data['seq'] is! int ||
-        data['seq'] <= _serverSeq ||
+        data['seq'] <= 0 ||
         data['conversation_id'] != conversation ||
         session != null && data['session_id'] != session) {
       await fail('不支持的服务端协议');
       return;
     }
+    if (data['seq'] <= _serverSeq) return;
     _serverSeq = data['seq'];
     final event = data['event'];
     final payload = data['payload'];
     if (event == 'session.ready') {
+      if (payload['capabilities'] is! List ||
+          !(payload['capabilities'] as List).contains('sentence_cues')) {
+        final old = socket;
+        socket = null;
+        session = null;
+        unawaited(old?.sink.close());
+        await fail('请更新本机服务以支持逐句字幕，可继续文字交流');
+        return;
+      }
       session = data['session_id'];
       await _startTurn();
       return;
@@ -400,30 +517,55 @@ class DemoController extends ChangeNotifier {
         await _stopCapture();
         break;
       case 'asr.final':
+        if (messages.any((m) => m['role'] == 'user' && m['turn_id'] == turn))
+          break;
         messages.add({
           'role': 'user',
           'content': payload['text'],
           'pending': 'true',
+          'source': 'voice',
+          'turn_id': turn!,
         });
         break;
       case 'llm.done':
-        if (messages.isNotEmpty) messages.last.remove('pending');
-        messages.add({'role': 'assistant', 'content': payload['text']});
+        if (messages.any(
+          (m) => m['role'] == 'assistant' && m['turn_id'] == turn,
+        ))
+          break;
+        final question = messages
+            .where((m) => m['role'] == 'user' && m['turn_id'] == turn)
+            .lastOrNull;
+        question?.remove('pending');
+        messages.add({
+          'role': 'assistant',
+          'content': payload['text'],
+          'turn_id': turn!,
+        });
         break;
       case 'tts.segment_start':
+        if (_incomingCues != null || _turnAudioStarted) break;
         expectedBytes = payload['bytes'];
         audioSeq = 0;
-        subtitle = payload['text'];
+        _incomingSpeechText = payload['text'];
+        _incomingCues = payload['cues'];
         if (expectedBytes <= 0 || expectedBytes > 16 * 1024 * 1024) {
           await fail('语音文件超过限制');
         }
         break;
       case 'tts.done':
+        if (_turnAudioStarted) break;
         if (outputAudio.length != expectedBytes) {
           await fail('音频不完整');
           break;
         }
-        await _play(outputAudio.takeBytes());
+        try {
+          final bytes = outputAudio.takeBytes();
+          _prepareAudio(bytes, _incomingCues, _incomingSpeechText);
+          _turnAudioStarted = true;
+          await _play(bytes);
+        } catch (e) {
+          await fail('语音播放失败：$e');
+        }
         break;
       case 'turn.completed':
         if (_waitingCompletion || !gated) {
@@ -467,6 +609,7 @@ class DemoController extends ChangeNotifier {
       playback.player.onPositionChanged.listen((position) {
         if (!ownsPlayback()) return;
         mouth = playing ? _amplitude(position.inMilliseconds) : 0;
+        subtitle = playing ? _subtitleAt(position.inMicroseconds / 1000) : '';
         changed();
       }),
       playback.player.eventStream.listen(
@@ -493,6 +636,7 @@ class DemoController extends ChangeNotifier {
       );
       if (!ownsPlayback() || current != epoch) return;
       playing = true;
+      subtitle = _subtitleAt(0);
       status = '正在回答';
       changed();
     } catch (_) {
@@ -504,6 +648,8 @@ class DemoController extends ChangeNotifier {
   Future<void> _stopPlayback() async {
     final playback = _playback;
     _playback = null;
+    _cues = [];
+    wav = null;
     await playback?.dispose();
   }
 
@@ -527,7 +673,20 @@ class DemoController extends ChangeNotifier {
 
   Future<void> closeVoice() async {
     final current = epoch;
-    final capturing = !gated || _awaitCapture || session == null && voiceOn;
+    final capturing =
+        _openingVoice != null ||
+        !gated ||
+        _awaitCapture ||
+        session == null && voiceOn;
+    _openingVoice = null;
+    // A transport awaiting session.ready belongs to the abandoned voice start.
+    // Detach before awaiting cleanup so a late capability rejection cannot
+    // cancel a subsequent HTTP question or read-aloud.
+    if (session == null && socket != null) {
+      final unconfirmed = socket;
+      socket = null;
+      unawaited(unconfirmed?.sink.close());
+    }
     voiceOn = false;
     await _stopCapture();
     if (_closed || current != epoch) return;
@@ -550,6 +709,11 @@ class DemoController extends ChangeNotifier {
     mouth = 0;
     subtitle = '';
     await _stopPlayback();
+    final synthesis = _synthesis;
+    if (synthesis != null) {
+      await (_speechCancellation ??= _cancelSpeech(synthesis));
+      return;
+    }
     final httpTurn = _httpTurn;
     if (httpTurn != null) {
       await (_httpCancellation ??= _cancelText(httpTurn));
@@ -603,7 +767,7 @@ class DemoController extends ChangeNotifier {
     if (background) foreground = false;
     voiceOn = false;
     await stop();
-    if (_httpTurn == null) status = '监听已停止，请主动重新开启';
+    if (_httpTurn == null && _synthesis == null) status = '监听已停止，请主动重新开启';
     changed();
   }
 
@@ -637,6 +801,50 @@ class DemoController extends ChangeNotifier {
     ),
   );
 
+  void _prepareAudio(Uint8List bytes, dynamic rawCues, String text) {
+    if (bytes.length > 16 * 1024 * 1024) throw Exception('语音文件超过限制');
+    _parseWav(bytes);
+    final duration = _sampleLength / (_channels * 2) / _sampleRate * 1000;
+    if (rawCues is! List || rawCues.isEmpty || rawCues.length > 64) {
+      throw Exception('语音缺少有效句界');
+    }
+    final cues = <_SpeechCue>[];
+    double end = 0;
+    for (var i = 0; i < rawCues.length; i++) {
+      final cue = rawCues[i];
+      if (cue is! Map ||
+          cue['index'] != i ||
+          cue['text'] is! String ||
+          (cue['text'] as String).trim().isEmpty ||
+          cue['start_ms'] is! num ||
+          cue['end_ms'] is! num) {
+        throw Exception('语音句界格式无效');
+      }
+      final start = (cue['start_ms'] as num).toDouble();
+      final stop = (cue['end_ms'] as num).toDouble();
+      if (!start.isFinite ||
+          !stop.isFinite ||
+          (start - end).abs() > 0.01 ||
+          stop <= start ||
+          stop > duration + 0.01)
+        throw Exception('语音句界越界或顺序无效');
+      cues.add(_SpeechCue(cue['text'] as String, start, stop));
+      end = stop;
+    }
+    if ((end - duration).abs() > 0.01 ||
+        cues.map((c) => c.text).join() != text) {
+      throw Exception('语音句界与回答不匹配');
+    }
+    _cues = cues;
+  }
+
+  String _subtitleAt(double ms) {
+    for (final cue in _cues) {
+      if (ms >= cue.start && ms < cue.end) return cue.text;
+    }
+    return '';
+  }
+
   void _parseWav(Uint8List bytes) {
     if (bytes.length < 44 ||
         ascii.decode(bytes.sublist(0, 4)) != 'RIFF' ||
@@ -664,7 +872,12 @@ class DemoController extends ChangeNotifier {
       }
       offset = start + size + size % 2;
     }
-    if (!format || !samples || _sampleRate <= 0 || ![1, 2].contains(_channels))
+    if (!format ||
+        !samples ||
+        _sampleRate <= 0 ||
+        ![1, 2].contains(_channels) ||
+        _sampleLength <= 0 ||
+        _sampleLength % (_channels * 2) != 0)
       throw Exception('WAV 参数无效');
   }
 
@@ -699,9 +912,37 @@ class DemoController extends ChangeNotifier {
     socket?.sink.close();
     recorder.dispose();
     unawaited(_stopPlayback());
-    client.close();
+    final synthesis = _synthesis;
+    final httpTurn = _httpTurn;
+    unawaited(() async {
+      try {
+        // Best effort during widget teardown; the server also bounds each task.
+        if (synthesis != null) {
+          await (_speechCancellation ?? _post('speech/cancel', synthesis))
+              .timeout(const Duration(seconds: 5));
+        }
+        if (httpTurn != null) {
+          await (_httpCancellation ??
+                  _post('chat/cancel', {
+                    'conversation_id': conversation,
+                    'turn_id': httpTurn,
+                  }))
+              .timeout(const Duration(seconds: 5));
+        }
+      } catch (_) {
+        // Closing the transport below still releases any pending client work.
+      } finally {
+        client.close();
+      }
+    }());
     super.dispose();
   }
+}
+
+class _SpeechCue {
+  const _SpeechCue(this.text, this.start, this.end);
+  final String text;
+  final double start, end;
 }
 
 class _Playback {

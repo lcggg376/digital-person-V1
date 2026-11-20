@@ -59,9 +59,7 @@ void main() {
       final demo = DemoController(
         recorder: fixture.TestRecorder(),
         createPlayer: () => created++ == 0 ? first : next,
-        client: MockClient(
-          (_) async => http.Response.bytes(fixture.sampleWav(), 200),
-        ),
+        client: MockClient((request) async => fixture.speechResponse(request)),
       );
       addTearDown(() async {
         demo.dispose();
@@ -91,9 +89,7 @@ void main() {
     final demo = DemoController(
       recorder: fixture.TestRecorder(),
       createPlayer: () => created++ == 0 ? player : replacement,
-      client: MockClient(
-        (_) async => http.Response.bytes(fixture.sampleWav(), 200),
-      ),
+      client: MockClient((request) async => fixture.speechResponse(request)),
     );
     addTearDown(() async {
       demo.dispose();

@@ -1,4 +1,5 @@
-// Separate local validation entry point; never substitutes for MiMo acceptance.
+// Separate local validation entry point. Saved MiMo playback is not a listening
+// assessment or a new model-service request.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:js_interop';
@@ -52,6 +53,38 @@ Uint8List knownWav() {
   return bytes;
 }
 
+class _PlaybackFixture {
+  const _PlaybackFixture({
+    required this.sample,
+    required this.text,
+    required this.audio,
+    required this.cues,
+    required this.durationMs,
+  });
+
+  final String sample;
+  final String text;
+  final Uint8List audio;
+  final List<dynamic> cues;
+  final num durationMs;
+
+  factory _PlaybackFixture.fixed() => _PlaybackFixture(
+    sample: 'fixed',
+    text: '本地四秒 WAV 样例。这是第二句，不是 MiMo 回答。',
+    audio: knownWav(),
+    durationMs: 4000,
+    cues: const [
+      {'index': 0, 'text': '本地四秒 WAV 样例。', 'start_ms': 0, 'end_ms': 2000},
+      {
+        'index': 1,
+        'text': '这是第二句，不是 MiMo 回答。',
+        'start_ms': 2000,
+        'end_ms': 4000,
+      },
+    ],
+  );
+}
+
 class ProbePage extends StatefulWidget {
   const ProbePage({super.key});
   @override
@@ -63,9 +96,15 @@ class _ProbePageState extends State<ProbePage> with WidgetsBindingObserver {
   final watch = Stopwatch();
   final events = <Map<String, Object?>>[];
   final evidence = <String, Object?>{};
+  _PlaybackFixture activeFixture = _PlaybackFixture.fixed();
   late final DemoController demo;
   double maxMouth = 0;
+  double lastMouth = 0;
+  String lastSubtitle = '';
+  bool wasPlaying = false;
   bool loaded = false, recording = false;
+  bool fixtureLoading = false;
+  int runId = 0;
   int positionMs = 0, synthCalls = 0;
   Timer? refresh;
 
@@ -80,17 +119,32 @@ class _ProbePageState extends State<ProbePage> with WidgetsBindingObserver {
         player.onPlayerComplete.listen((_) {
           events.add({
             'event': 'actual_complete',
+            'sample': activeFixture.sample,
+            'runId': runId,
             'elapsedMs': watch.elapsedMilliseconds,
           });
         });
         return player;
       },
       client: MockClient((request) async {
-        if (!request.url.path.endsWith('/speech/synthesize')) {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        if (request.url.path.endsWith('/speech/cancel')) {
+          return http.Response(jsonEncode({...body, 'cancelled': true}), 200);
+        }
+        if (!request.url.path.endsWith('/speech/render')) {
           throw StateError('The probe only permits local synthesis fixtures');
         }
         synthCalls++;
-        return http.Response.bytes(knownWav(), 200);
+        return http.Response(
+          jsonEncode({
+            ...body,
+            'format': 'wav',
+            'audio_base64': base64Encode(activeFixture.audio),
+            'cues': activeFixture.cues,
+          }),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
       }),
     );
     demo.addListener(changed);
@@ -114,6 +168,40 @@ class _ProbePageState extends State<ProbePage> with WidgetsBindingObserver {
   }
 
   void changed() {
+    maxMouth = math.max(maxMouth, demo.mouth);
+    if (demo.playing && !wasPlaying) {
+      events.add({
+        'event': 'actual_started',
+        'sample': activeFixture.sample,
+        'runId': runId,
+        'elapsedMs': watch.elapsedMilliseconds,
+        'positionMs': positionMs,
+      });
+    }
+    if (demo.subtitle != lastSubtitle) {
+      events.add({
+        'event': 'subtitle_changed',
+        'sample': activeFixture.sample,
+        'runId': runId,
+        'text': demo.subtitle,
+        'positionMs': positionMs,
+        'elapsedMs': watch.elapsedMilliseconds,
+        'mouth': demo.mouth,
+        'playing': demo.playing,
+      });
+    }
+    if (demo.playing && demo.mouth == 0 && lastMouth > 0) {
+      events.add({
+        'event': 'mouth_silent',
+        'sample': activeFixture.sample,
+        'runId': runId,
+        'positionMs': positionMs,
+        'elapsedMs': watch.elapsedMilliseconds,
+      });
+    }
+    wasPlaying = demo.playing;
+    lastSubtitle = demo.subtitle;
+    lastMouth = demo.mouth;
     reportResult(
       jsonEncode({
         'playing': demo.playing,
@@ -123,17 +211,23 @@ class _ProbePageState extends State<ProbePage> with WidgetsBindingObserver {
         'positionMs': positionMs,
         'subtitle': demo.subtitle,
         'error': demo.error,
+        'sample': activeFixture.sample,
+        'runId': runId,
         'events': events,
         ...evidence,
       }).toJS,
     );
-    maxMouth = math.max(maxMouth, demo.mouth);
     if (loaded) unawaited(avatar.setParameter('ParamMouthOpenY', demo.mouth));
     if (mounted) setState(() {});
   }
 
-  Future<void> play({bool stopAfterOneSecond = false}) async {
+  Future<void> play({
+    bool stopAfterOneSecond = false,
+    _PlaybackFixture? fixture,
+  }) async {
     if (demo.busy) return;
+    activeFixture = fixture ?? _PlaybackFixture.fixed();
+    runId++;
     maxMouth = 0;
     positionMs = 0;
     watch
@@ -141,10 +235,13 @@ class _ProbePageState extends State<ProbePage> with WidgetsBindingObserver {
       ..start();
     events.add({
       'event': 'fixture_ready',
-      'bytes': knownWav().length,
-      'durationMs': 4000,
+      'sample': activeFixture.sample,
+      'runId': runId,
+      'bytes': activeFixture.audio.length,
+      'durationMs': activeFixture.durationMs,
+      'timingOrigin': 'ready local audio; excludes fixture fetch and MiMo TTS',
     });
-    await demo.readAnswer('本地四秒 WAV 样例，不是 MiMo 回答');
+    await demo.readAnswer(activeFixture.text);
     if (stopAfterOneSecond && demo.playing) {
       await Future<void>.delayed(const Duration(seconds: 1));
       events.add({'event': 'requested_stop', 'positionMs': positionMs});
@@ -152,11 +249,69 @@ class _ProbePageState extends State<ProbePage> with WidgetsBindingObserver {
     }
     events.add({
       'event': 'play_returned',
+      'sample': activeFixture.sample,
+      'runId': runId,
       'elapsedMs': watch.elapsedMilliseconds,
       'playing': demo.playing,
       'error': demo.error,
     });
-    if (mounted) setState(() {});
+    changed();
+  }
+
+  Future<void> playSaved(String sample) async {
+    if (demo.busy || fixtureLoading) return;
+    if (!const ['short', 'medium', 'multi'].contains(sample)) return;
+    setState(() => fixtureLoading = true);
+    evidence.remove('fixtureError');
+    try {
+      final manifestResponse = await http.get(
+        Uri.base.resolve('validation/mimo-speech.json'),
+      );
+      if (manifestResponse.statusCode != 200) {
+        throw StateError('Saved MiMo manifest is unavailable');
+      }
+      final manifest = jsonDecode(
+        utf8.decode(manifestResponse.bodyBytes),
+      ) as Map<String, dynamic>;
+      final entry = (manifest['results'] as List<dynamic>)
+          .cast<Map<String, dynamic>>()
+          .singleWhere((item) => item['sample'] == sample);
+      final filename = 'mimo-$sample.wav';
+      if (entry['file'] != filename || entry['status'] != 200) {
+        throw StateError('Saved MiMo fixture metadata does not match');
+      }
+      final wavResponse = await http.get(
+        Uri.base.resolve('validation/$filename'),
+      );
+      if (wavResponse.statusCode != 200 ||
+          wavResponse.bodyBytes.length != entry['bytes']) {
+        throw StateError('Saved MiMo WAV is unavailable or incomplete');
+      }
+      if (!mounted) return;
+      evidence['savedMiMo'] = {
+        'sample': sample,
+        'file': filename,
+        'generatedAt': manifest['date'],
+        'source': 'saved MiMo WAV; same-origin static HTTP GET only',
+        'recordedTtsSeconds': entry['seconds'],
+        'subjectiveListening': 'not assessed',
+      };
+      fixtureLoading = false;
+      await play(
+        fixture: _PlaybackFixture(
+          sample: sample,
+          text: entry['text'] as String,
+          audio: wavResponse.bodyBytes,
+          cues: entry['cues'] as List<dynamic>,
+          durationMs: (entry['duration'] as num) * 1000,
+        ),
+      );
+    } catch (error) {
+      evidence['fixtureError'] = '$error';
+    } finally {
+      fixtureLoading = false;
+      if (mounted) changed();
+    }
   }
 
   Future<void> captureKnownInput() async {
@@ -258,6 +413,7 @@ class _ProbePageState extends State<ProbePage> with WidgetsBindingObserver {
             child: Column(
               children: [
                 const Text('4秒 / PCM16 / 22050Hz / 双声道；真实播放器与控制器'),
+                const Text('已保存 MiMo 样例：仅播放本地文件，不调用模型服务，不作主观听检'),
                 Wrap(
                   children: [
                     for (final value in [0.0, 0.5, 1.0])
@@ -269,15 +425,26 @@ class _ProbePageState extends State<ProbePage> with WidgetsBindingObserver {
                         child: Text('嘴部 $value'),
                       ),
                     TextButton(
-                      onPressed: demo.busy ? null : play,
+                      onPressed: demo.busy || fixtureLoading ? null : play,
                       child: const Text('播放四秒样例'),
                     ),
                     TextButton(
-                      onPressed: demo.busy
+                      onPressed: demo.busy || fixtureLoading
                           ? null
                           : () => play(stopAfterOneSecond: true),
                       child: const Text('播放一秒后停止'),
                     ),
+                    for (final sample in const {
+                      'short': '短回答',
+                      'medium': '中等回答',
+                      'multi': '多句回答',
+                    }.entries)
+                      TextButton(
+                        onPressed: demo.busy || fixtureLoading
+                            ? null
+                            : () => playSaved(sample.key),
+                        child: Text('播放已保存${sample.value}'),
+                      ),
                     TextButton(
                       onPressed: demo.busy ? demo.stop : null,
                       child: const Text('停止样例'),
@@ -299,6 +466,9 @@ class _ProbePageState extends State<ProbePage> with WidgetsBindingObserver {
                     'subtitle': demo.subtitle,
                     'status': demo.status,
                     'error': demo.error,
+                    'sample': activeFixture.sample,
+                    'runId': runId,
+                    'fixtureLoading': fixtureLoading,
                     'synthFixtureCalls': synthCalls,
                     ...evidence,
                     'events': events,

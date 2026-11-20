@@ -1,11 +1,11 @@
 {
-    "name": "小七 · 学习伴侣 Demo",
+    "name": "小七 · 学习伴侣",
     "short_name": "小七",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#f2f4f5",
     "theme_color": "#f2f4f5",
-    "description": "和小七聊聊，Live2D 学习伴侣 Demo。",
+    "description": "和小七聊聊，Live2D 学习伴侣。",
     "orientation": "any",
     "prefer_related_applications": false,
     "icons": [

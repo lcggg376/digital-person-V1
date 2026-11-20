@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.demo import ChatInput, DemoError
+from app.speech import render_speech
 
 router = APIRouter()
 HEADER = struct.Struct(">4s16sIII")
@@ -34,6 +35,7 @@ async def realtime(socket: WebSocket):
     seen = set()
     output, incoming = asyncio.Queue(maxsize=8), asyncio.Queue(maxsize=64)
     context = []
+    sentence_cues = False
 
     async def emit(event, payload=None):
         nonlocal output_seq
@@ -87,10 +89,20 @@ async def realtime(socket: WebSocket):
             await emit("asr.final", {"text": text})
             answer_text = await socket.app.state.mimo.chat(text, history)
             await emit("llm.done", {"text": answer_text})
-            audio = await socket.app.state.mimo.synthesize(answer_text)
+            if sentence_cues:
+                audio, cues = await render_speech(socket.app.state.mimo, answer_text)
+            else:
+                audio = await socket.app.state.mimo.synthesize(answer_text)
+                cues = None
             await emit(
                 "tts.segment_start",
-                {"segment_id": 1, "format": "wav", "bytes": len(audio), "text": answer_text},
+                {
+                    "segment_id": 1,
+                    "format": "wav",
+                    "bytes": len(audio),
+                    "text": answer_text,
+                    **({"cues": cues} if cues is not None else {}),
+                },
             )
             for index, start in enumerate(range(0, len(audio), 65536)):
                 chunk = audio[start : start + 65536]
@@ -176,6 +188,12 @@ async def realtime(socket: WebSocket):
                 if event == "session.init":
                     if conversation is not None:
                         raise ValueError()
+                    capabilities = payload.get("capabilities", [])
+                    if not isinstance(capabilities, list) or any(
+                        not isinstance(value, str) for value in capabilities
+                    ):
+                        raise ValueError()
+                    sentence_cues = "sentence_cues" in capabilities
                     conversation = command_uuid(command["conversation_id"])
                     await emit(
                         "session.ready",
@@ -184,6 +202,7 @@ async def realtime(socket: WebSocket):
                             "frame_samples": 512,
                             "encoding": "pcm16le",
                             "tail_ms": 300,
+                            "capabilities": ["sentence_cues"] if sentence_cues else [],
                         },
                     )
                     continue

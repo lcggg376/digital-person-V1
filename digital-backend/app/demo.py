@@ -21,7 +21,11 @@ MAX_INPUT_AUDIO = 1024 * 1024
 MAX_OUTPUT_AUDIO = 16 * 1024 * 1024
 PERSONA = (
     "你叫小七，是一位活泼而知性的中文学习伴侣，交流亲切，讲解耐心清晰。"
-    "根据当前对话回答追问，不机械追加问候，不编造记忆。回答尽量简洁，适合朗读。"
+    "根据当前对话回答追问，不机械追加问候，不编造记忆。"
+    "优先遵守用户本轮要求的深度和长度。只要求简短回应时用1至3句回应，"
+    "不要主动展开代码、列多个例子、安排教学或追加问题；用户要求详细解释、举例或分步骤时再充分讲清，"
+    "不要为了朗读而省略用户要求的内容。复杂内容可分阶段说明，并邀请用户继续追问。"
+    "回答控制在4000字以内，接近容量时明确说明本次范围并引导继续，不假装已经讲完。"
 )
 
 
@@ -144,18 +148,28 @@ class MiMo:
             raise DemoError("UPSTREAM_INVALID", "MiMo 返回格式无效") from exc
 
     async def chat(self, question: str, history: list[Message]):
+        persona = PERSONA
+        if not history:
+            persona += (
+                "这是本次会话的首次有效交流，自然简短地回应后直接回答问题，不另写固定欢迎词。"
+            )
         result = await self.call(
             {
                 "model": self.settings.mimo_chat_model,
-                "messages": [{"role": "system", "content": PERSONA}]
+                "messages": [{"role": "system", "content": persona}]
                 + [m.model_dump() for m in history]
                 + [{"role": "user", "content": question}],
-                "max_completion_tokens": 1024,
+                "max_completion_tokens": 4096,
             }
         )
         text = self.message(result).get("content")
-        if not isinstance(text, str) or not text.strip() or len(text) > 4000:
-            raise DemoError("UPSTREAM_INVALID", "MiMo 回答为空或超过 Demo 长度限制")
+        finish = result["choices"][0].get("finish_reason")
+        if finish not in (None, "stop") or isinstance(text, str) and len(text) > 4000:
+            raise DemoError(
+                "ANSWER_INCOMPLETE", "回答未完整完成，请缩小问题范围或分步提问", 502, True
+            )
+        if not isinstance(text, str) or not text.strip():
+            raise DemoError("UPSTREAM_INVALID", "MiMo 回答为空")
         return text
 
     async def transcribe(self, audio: bytes):

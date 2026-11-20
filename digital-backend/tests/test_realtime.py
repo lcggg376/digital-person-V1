@@ -114,6 +114,51 @@ def test_bad_binary_frame_releases_turn_and_does_not_call_models():
         assert socket.receive_json()["event"] == "capture.resume"
 
 
+def test_sentence_capability_returns_cues_but_waits_for_whole_playback():
+    audio = wav_bytes()
+
+    def upstream(request):
+        body = json.loads(request.content)
+        message = (
+            {"audio": {"data": base64.b64encode(audio).decode()}}
+            if body["model"].endswith("tts")
+            else {"content": "你好。学习 Python！"}
+        )
+        return httpx.Response(200, json={"choices": [{"message": message}]})
+
+    class Endpoint:
+        def push(self, data):
+            return "end", audio
+
+    app = create_app(Settings(_env_file=None, mimo_api_key="test"))
+    app.state.mimo.transport = httpx.MockTransport(upstream)
+    app.state.voice_factory = Endpoint
+    conversation, turn = str(uuid4()), str(uuid4())
+    with TestClient(app) as client, client.websocket_connect("/api/v1/realtime") as socket:
+        socket.send_json(command("session.init", conversation, capabilities=["sentence_cues"]))
+        ready = socket.receive_json()
+        assert ready["payload"]["capabilities"] == ["sentence_cues"]
+        session = ready["session_id"]
+        socket.send_json(command("voice.start", conversation, session, turn, 2))
+        assert socket.receive_json()["event"] == "capture.resume"
+        socket.send_bytes(HEADER.pack(b"DP01", UUID(turn).bytes, 0, 0, 1024) + bytes(1024))
+        for _ in range(5):
+            socket.receive_json()
+        segment = socket.receive_json()
+        assert segment["event"] == "tts.segment_start"
+        assert segment["payload"]["cues"] == [
+            {"index": 0, "text": "你好。", "start_ms": 0, "end_ms": 100},
+            {"index": 1, "text": "学习 Python！", "start_ms": 100, "end_ms": 200},
+        ]
+        socket.receive_bytes()
+        assert socket.receive_json()["event"] == "tts.segment_end"
+        assert socket.receive_json()["event"] == "tts.done"
+        socket.send_json(command("voice.start", conversation, session, str(uuid4()), 3))
+        assert socket.receive_json()["payload"]["code"] == "TURN_BUSY"
+        socket.send_json(command("playback.finished", conversation, session, turn, 4))
+        assert socket.receive_json()["event"] == "turn.completed"
+
+
 @pytest.mark.parametrize("fault", ["sequence", "turn", "length"])
 def test_realtime_rejects_corrupt_audio_and_recovers(fault):
     class Silent:

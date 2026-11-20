@@ -1,8 +1,28 @@
 // Only the separate probe entry point calls this; no microphone is opened.
 if (new URLSearchParams(location.search).get('probes') === '1') {
   let context, source, original;
+  const heapByRun = new Map();
   window.demoProbe = {
     report(value) {
+      const result = JSON.parse(value);
+      const memory = performance.memory;
+      if (memory && result.runId > 0) {
+        const used = memory.usedJSHeapSize;
+        const run = heapByRun.get(result.runId) || {
+          runId: result.runId,
+          sample: result.sample,
+          firstUsedBytes: used,
+          maxObservedUsedBytes: used,
+        };
+        run.maxObservedUsedBytes = Math.max(run.maxObservedUsedBytes, used);
+        run.latestUsedBytes = used;
+        heapByRun.set(result.runId, run);
+      }
+      result.browserHeap = {
+        available: !!memory,
+        scope: 'Chromium JS heap only; excludes audio, GPU and total process memory',
+        runs: Array.from(heapByRun.values()),
+      };
       let output = document.getElementById('demo-probe-result');
       if (!output) {
         output = document.createElement('script');
@@ -10,7 +30,7 @@ if (new URLSearchParams(location.search).get('probes') === '1') {
         output.id = 'demo-probe-result';
         document.body.append(output);
       }
-      output.textContent = value;
+      output.textContent = JSON.stringify(result);
     },
     async install() {
       context = new AudioContext({sampleRate: 48000});

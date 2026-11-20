@@ -1,5 +1,6 @@
 """固定音频的真实 WS 单轮探针；不采集麦克风，不冒充播放器完成。"""
 
+import argparse
 import asyncio
 import io
 import json
@@ -16,6 +17,13 @@ HEADER = struct.Struct(">4s16sIII")
 
 
 async def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sentence-cues", action="store_true")
+    args = parser.parse_args()
+    output_dir = ROOT / (
+        ".cache/v1-core-interaction" if args.sentence_cues else ".cache/demo-evidence"
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
     with wave.open(str(ROOT / ".cache/demo-fixtures/zh.wav")) as wav:
         pcm = wav.readframes(wav.getnframes()) + bytes(32000)
     pcm += bytes((-len(pcm)) % 1024)
@@ -27,7 +35,7 @@ async def main():
     expected_chunk = 0
     async with connect("ws://127.0.0.1:8000/api/v1/realtime", max_size=17000000) as ws:
 
-        async def command(event, target=turn):
+        async def command(event, target=turn, payload=None):
             nonlocal seq
             seq += 1
             await ws.send(
@@ -40,14 +48,20 @@ async def main():
                         "turn_id": str(target),
                         "seq": seq,
                         "command_id": str(uuid4()),
-                        "payload": {},
+                        "payload": payload or {},
                     }
                 )
             )
 
-        await command("session.init")
+        await command(
+            "session.init",
+            payload={"capabilities": ["sentence_cues"]} if args.sentence_cues else {},
+        )
         ready = json.loads(await ws.recv())
         assert ready["event"] == "session.ready"
+        if args.sentence_cues:
+            assert "sentence_cues" in ready["payload"].get("capabilities", [])
+            evidence["capabilities"] = ready["payload"]["capabilities"]
         session = ready["session_id"]
         await command("voice.start")
         assert json.loads(await ws.recv())["event"] == "capture.resume"
@@ -85,14 +99,15 @@ async def main():
                     print(json.dumps(item, ensure_ascii=False), flush=True)
                     if event["event"] == "turn.error":
                         break
+                    if event["event"] == "tts.segment_start" and args.sentence_cues:
+                        evidence["cues"] = event["payload"]["cues"]
+                        assert evidence["cues"]
                     if event["event"] == "tts.done":
                         with wave.open(io.BytesIO(audio)) as wav:
                             evidence["audio_seconds"] = (
                                 wav.getnframes() / wav.getframerate()
                             )
-                        (ROOT / ".cache/demo-evidence/mimo-realtime.wav").write_bytes(
-                            audio
-                        )
+                        (output_dir / "mimo-realtime.wav").write_bytes(audio)
                         # 合成完成后仍应禁止新轮；未实际播放，不发送 playback.finished。
                         await command("voice.start", uuid4())
                     elif event["event"] == "command.rejected":
@@ -104,7 +119,7 @@ async def main():
         finally:
             sending.cancel()
             await asyncio.gather(sending, return_exceptions=True)
-            (ROOT / ".cache/demo-evidence/mimo-realtime.json").write_text(
+            (output_dir / "mimo-realtime.json").write_text(
                 json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8"
             )
 

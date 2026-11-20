@@ -146,7 +146,10 @@ class TestSocket implements WebSocketChannel {
         'session_id': 'session',
         'conversation_id': demo.conversation,
         'turn_id': demo.turn,
-        'payload': payload,
+        'payload': {
+          if (event == 'session.ready') 'capabilities': ['sentence_cues'],
+          ...payload,
+        },
       }),
     );
   }
@@ -178,6 +181,25 @@ Uint8List sampleWav() {
   return wav;
 }
 
+http.Response speechResponse(http.Request request) {
+  final body = jsonDecode(request.body) as Map<String, dynamic>;
+  return http.Response(
+    jsonEncode({
+      ...body,
+      if (request.url.path.endsWith('/cancel')) 'cancelled': true,
+      if (!request.url.path.endsWith('/cancel')) ...{
+        'format': 'wav',
+        'audio_base64': base64Encode(sampleWav()),
+        'cues': [
+          {'index': 0, 'text': body['text'], 'start_ms': 0, 'end_ms': 1000},
+        ],
+      },
+    }),
+    200,
+    headers: {'content-type': 'application/json; charset=utf-8'},
+  );
+}
+
 void answer(TestSocket socket, DemoController demo) {
   socket.event(demo, 'turn.input_committed');
   socket.event(demo, 'capture.pause');
@@ -187,6 +209,9 @@ void answer(TestSocket socket, DemoController demo) {
   socket.event(demo, 'tts.segment_start', {
     'bytes': wav.length,
     'text': '你好，小林',
+    'cues': [
+      {'index': 0, 'text': '你好，小林', 'start_ms': 0, 'end_ms': 1000},
+    ],
   });
   final packet = Uint8List(32 + wav.length);
   packet.setRange(0, 4, ascii.encode('DP01'));
@@ -548,41 +573,38 @@ void main() {
     },
   );
 
-  test(
-    'TTS failure retains text and explicit read uses only synthesize',
-    () async {
-      final paths = <String>[];
-      demo = DemoController(
-        recorder: recorder,
-        createPlayer: player.create,
-        connect: (_) => socket,
-        client: MockClient((request) async {
-          paths.add(request.url.path);
-          return http.Response.bytes(sampleWav(), 200);
-        }),
-      );
-      await demo.toggleVoice();
-      socket.event(demo, 'session.ready');
-      await flush();
-      socket.event(demo, 'capture.resume');
-      await flush();
-      socket.event(demo, 'turn.input_committed');
-      socket.event(demo, 'capture.pause');
-      socket.event(demo, 'asr.final', {'text': '问题'});
-      socket.event(demo, 'llm.done', {'text': '保留的回答'});
-      socket.event(demo, 'turn.error', {'message': '合成失败'});
-      await flush();
-      expect(demo.messages.last['content'], '保留的回答');
-      expect(demo.voiceOn, isFalse);
-      await demo.readAnswer(demo.messages.last['content']!);
-      expect(paths, ['/api/v1/speech/synthesize']);
-      expect(player.plays, 1);
-      expect(demo.playing, isTrue);
-      player.complete.add(null);
-      await flush();
-      expect(demo.busy, isFalse);
-    },
-  );
+  test('TTS failure retains text and explicit read uses only render', () async {
+    final paths = <String>[];
+    demo = DemoController(
+      recorder: recorder,
+      createPlayer: player.create,
+      connect: (_) => socket,
+      client: MockClient((request) async {
+        paths.add(request.url.path);
+        return speechResponse(request);
+      }),
+    );
+    await demo.toggleVoice();
+    socket.event(demo, 'session.ready');
+    await flush();
+    socket.event(demo, 'capture.resume');
+    await flush();
+    socket.event(demo, 'turn.input_committed');
+    socket.event(demo, 'capture.pause');
+    socket.event(demo, 'asr.final', {'text': '问题'});
+    socket.event(demo, 'llm.done', {'text': '保留的回答'});
+    socket.event(demo, 'turn.error', {'message': '合成失败'});
+    await flush();
+    expect(demo.messages.last['content'], '保留的回答');
+    expect(demo.voiceOn, isFalse);
+    await demo.readAnswer(demo.messages.last['content']!);
+    expect(paths, ['/api/v1/speech/render']);
+    expect(player.plays, 1);
+    expect(demo.playing, isTrue);
+    player.complete.add(null);
+    await flush();
+    expect(demo.busy, isFalse);
+  });
 
   test(
     'a blocked browser player times out and leaves text and retry available',
@@ -592,7 +614,7 @@ void main() {
       demo = DemoController(
         recorder: recorder,
         createPlayer: player.create,
-        client: MockClient((_) async => http.Response.bytes(sampleWav(), 200)),
+        client: MockClient((request) async => speechResponse(request)),
       );
       await demo.readAnswer('保留文字').timeout(const Duration(seconds: 18));
       expect(demo.busy, isFalse);

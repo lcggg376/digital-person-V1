@@ -176,3 +176,44 @@ def test_invalid_json_response_is_reported_without_raw_body():
         assert response.status_code == 502
         assert response.json()["error"]["code"] == "UPSTREAM_INVALID"
         assert "private invalid body" not in response.text
+
+
+def test_persona_adapts_depth_and_only_first_valid_exchange_has_a_greeting():
+    requests = []
+
+    def upstream(request):
+        import json
+
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            200, json={"choices": [{"finish_reason": "stop", "message": {"content": "解释"}}]}
+        )
+
+    with client_with(upstream) as client:
+        first = question(user_text="详细解释并举例")
+        assert client.post("/api/v1/chat/respond", json=first).status_code == 200
+        followup = question(
+            history=[
+                {"role": "user", "content": "详细解释并举例"},
+                {"role": "assistant", "content": "解释"},
+            ]
+        )
+        assert client.post("/api/v1/chat/respond", json=followup).status_code == 200
+        assert "首次有效交流" in requests[0]["messages"][0]["content"]
+        assert "首次有效交流" not in requests[1]["messages"][0]["content"]
+        assert "详细" in requests[0]["messages"][0]["content"]
+        assert "1至3句" in requests[0]["messages"][0]["content"]
+        assert "小七" in requests[1]["messages"][0]["content"]
+
+
+def test_truncated_model_answer_is_not_reported_as_complete():
+    with client_with(
+        lambda r: httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "length", "message": {"content": "未说完的答案"}}]},
+        )
+    ) as client:
+        result = client.post("/api/v1/chat/respond", json=question())
+        assert result.status_code == 502
+        assert result.json()["error"]["code"] == "ANSWER_INCOMPLETE"
+        assert "assistant_text" not in result.json()

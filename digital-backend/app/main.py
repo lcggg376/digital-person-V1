@@ -10,6 +10,7 @@ from app.core.config import Settings
 from app.demo import DemoError, MiMo
 from app.demo import router as demo_router
 from app.realtime import router as realtime_router
+from app.speech import router as speech_router
 from app.voice import VoiceInput
 
 
@@ -19,6 +20,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.mimo = MiMo(settings)
     application.state.http_turns = {}
     application.state.cancelled_http_turns = OrderedDict()
+    application.state.speech_jobs = {}
+    application.state.speech_finished = OrderedDict()
     application.state.voice_factory = VoiceInput
 
     @application.exception_handler(DemoError)
@@ -49,6 +52,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(api_router)
     application.include_router(demo_router)
     application.include_router(realtime_router)
+    application.include_router(speech_router)
     return application
 
 
