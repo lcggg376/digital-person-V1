@@ -1,0 +1,303 @@
+"""Knowledge API. Blocking storage/file work runs in FastAPI's worker threads."""
+
+import asyncio
+import hashlib
+import re
+import threading
+import time
+from dataclasses import asdict
+from pathlib import Path
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict
+from starlette.concurrency import run_in_threadpool
+from starlette.formparsers import MultiPartException
+
+from app.knowledge.files import KnowledgeFiles
+from app.knowledge.limits import LIMITS
+from app.knowledge.parsing import validate_docx
+from app.knowledge.repository import KnowledgeError, KnowledgeRepository, project_connection
+
+router = APIRouter(prefix="/api/v1/knowledge", tags=["knowledge"])
+_service_lock = threading.Lock()
+FORMATS = {
+    "pdf": "pdf",
+    "docx": "docx",
+    "md": "markdown",
+    "markdown": "markdown",
+    "html": "html",
+    "htm": "html",
+}
+
+
+class KnowledgeBodyLimit:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope.get("path", "").startswith("/api/v1/knowledge"):
+            return await self.app(scope, receive, send)
+
+        rejected = None
+        rejection_sent = False
+
+        async def no_store(message):
+            nonlocal rejection_sent
+            if rejected is not None:
+                if not rejection_sent:
+                    rejection_sent = True
+                    response = JSONResponse(
+                        {"error": rejected.payload()},
+                        status_code=rejected.status,
+                        headers={"cache-control": "no-store"},
+                    )
+                    await response(scope, receive, send)
+                return
+            if message["type"] == "http.response.start":
+                message["headers"] = [
+                    (k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"
+                ] + [(b"cache-control", b"no-store")]
+            await send(message)
+
+        is_upload = (
+            scope["method"] == "POST" and scope["path"].rstrip("/") == "/api/v1/knowledge/documents"
+        )
+        if not is_upload:
+            return await self.app(scope, receive, no_store)
+        maximum = LIMITS.file_bytes + 65536
+        headers = dict(scope.get("headers", []))
+        try:
+            declared = int(headers.get(b"content-length", b"0"))
+        except ValueError:
+            declared = maximum + 1
+        if declared > maximum:
+            response = JSONResponse(
+                {
+                    "error": {
+                        "code": "FILE_TOO_LARGE",
+                        "message": "上传请求超过文件大小限制",
+                        "retryable": False,
+                    }
+                },
+                status_code=413,
+            )
+            return await response(scope, receive, no_store)
+        total, deadline = 0, time.monotonic() + 120
+
+        async def bounded_receive():
+            nonlocal total, rejected
+            try:
+                message = await asyncio.wait_for(receive(), max(0.01, deadline - time.monotonic()))
+            except TimeoutError as error:
+                rejected = KnowledgeError("UPLOAD_TIMEOUT", "上传超时，请重新选择文件", 408, True)
+                # Starlette closes all already-spooled files on this exception.
+                raise MultiPartException(rejected.message) from error
+            total += len(message.get("body", b""))
+            if total > maximum:
+                rejected = KnowledgeError("FILE_TOO_LARGE", "上传请求超过文件大小限制", 413)
+                raise MultiPartException(rejected.message)
+            return message
+
+        await self.app(scope, bounded_receive, no_store)
+
+
+class KnowledgeService:
+    def __init__(self, repository, files):
+        self.repository, self.files = repository, files
+
+    def accept(self, stream, name, mime, request_id):
+        if not name or len(name) > 255 or "/" in name or "\\" in name or ":" in name:
+            raise KnowledgeError("INVALID_FILE", "文件名称无效，请使用本地文件名", 400)
+        format = FORMATS.get(Path(name).suffix.lower().lstrip("."))
+        if not format:
+            raise KnowledgeError("INVALID_FILE", "仅支持 PDF、DOCX、Markdown 和 HTML", 400)
+        allowed = {"application/octet-stream", ""} | {
+            "pdf": {"application/pdf"},
+            "docx": {
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "application/zip",
+            },
+            "markdown": {"text/markdown", "text/plain"},
+            "html": {"text/html", "text/plain"},
+        }[format]
+        if (mime or "").split(";")[0].lower() not in allowed:
+            raise KnowledgeError("INVALID_FILE", "声明类型与文件扩展名不一致", 400)
+        temporary = self.files.upload_path()
+        digest, size = hashlib.sha256(), 0
+        try:
+            with temporary.open("xb") as target:
+                while chunk := stream.read(256 * 1024):
+                    size += len(chunk)
+                    if size > LIMITS.file_bytes:
+                        raise KnowledgeError("FILE_TOO_LARGE", "文件大小超过 20 MiB 限制", 413)
+                    digest.update(chunk)
+                    target.write(chunk)
+            with temporary.open("rb") as source:
+                prefix = source.read(8192)
+            if not size:
+                raise KnowledgeError("INVALID_FILE", "文件为空", 400)
+            if format == "pdf" and not prefix.startswith(b"%PDF-"):
+                raise KnowledgeError("INVALID_FILE", "文件不是有效 PDF", 400)
+            if format == "docx":
+                try:
+                    validate_docx(temporary)
+                except ValueError as error:
+                    raise KnowledgeError("INVALID_FILE", str(error), 400) from error
+            if format in ("markdown", "html"):
+                try:
+                    text = temporary.read_text(encoding="utf-8-sig")
+                except UnicodeError as error:
+                    raise KnowledgeError(
+                        "INVALID_FILE", "文本编码无效，请另存为 UTF-8", 400
+                    ) from error
+                if (
+                    not text.strip()
+                    or "\x00" in text
+                    or re.search(r"[\x01-\x08\x0b\x0c\x0e-\x1f]", text)
+                ):
+                    raise KnowledgeError("INVALID_FILE", "文本为空或包含二进制数据", 400)
+                if format == "html" and not re.search(
+                    r"<(?:html|body|p|div|h[1-6]|table|ul|ol|section|article|pre)\b", text, re.I
+                ):
+                    raise KnowledgeError("INVALID_FILE", "文件不是可识别的 HTML 正文", 400)
+            return self.repository.import_document(
+                request_id,
+                name,
+                format,
+                size,
+                digest.hexdigest(),
+                commit_file=lambda identity: self.files.commit(temporary, identity, format),
+            )
+        except OSError as error:
+            raise KnowledgeError(
+                "FILE_STORAGE", "文件保存未成功，请检查磁盘空间后重试", 503, True
+            ) from error
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def cleanup(self, identity):
+        return self.repository.cleanup(identity, lambda: self.files.remove_document(identity))
+
+
+def service(request: Request) -> KnowledgeService:
+    with _service_lock:
+        current = getattr(request.app.state, "knowledge_service", None)
+        if current is None:
+            repository = KnowledgeRepository(project_connection())
+            repository.migrate()
+            current = KnowledgeService(repository, KnowledgeFiles())
+            request.app.state.knowledge_service = current
+        return current
+
+
+@router.get("/capabilities")
+def capabilities(request: Request):
+    status = {"database": False, "worker": False}
+    try:
+        current = service(request)
+        status = {"database": True, "worker": current.repository.worker_status()["available"]}
+    except KnowledgeError as error:
+        status["message"] = error.message
+    return {
+        "formats": ["pdf", "docx", "markdown", "html"],
+        "extensions": list(FORMATS),
+        "limits": asdict(LIMITS),
+        "status": status,
+        "limitations": [
+            "仅提取可读取文字，不支持扫描 OCR、图片理解或复杂公式识别",
+            "HTML/Markdown 不执行代码、不加载外部资源",
+            "资料可使用表示正文与向量均已准备，本批尚未接入资料问答",
+        ],
+    }
+
+
+@router.post("/documents", status_code=201)
+async def upload(
+    requestId: UUID = Form(...), file: UploadFile = File(...), current=Depends(service)
+):
+    try:
+        return await run_in_threadpool(
+            current.accept, file.file, file.filename, file.content_type, requestId
+        )
+    finally:
+        await file.close()
+
+
+@router.get("/imports/{request_id}")
+def import_result(request_id: UUID, current=Depends(service)):
+    return current.repository.get_import(request_id)
+
+
+@router.get("/documents")
+def documents(
+    subject: str | None = None,
+    course: str | None = None,
+    topic: str | None = None,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+    current=Depends(service),
+):
+    current.repository.recover_expired()
+    return current.repository.list_documents(
+        subject=subject, course=course, topic=topic, offset=offset, limit=limit
+    )
+
+
+@router.get("/documents/{identity}")
+def document(identity: UUID, current=Depends(service)):
+    current.repository.recover_expired()
+    return current.repository.get_document(identity)
+
+
+@router.get("/documents/{identity}/content")
+def content(
+    identity: UUID,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+    blockId: UUID | None = None,
+    current=Depends(service),
+):
+    return current.repository.content(identity, offset=offset, limit=limit, block_id=blockId)
+
+
+class Metadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    display_name: str | None = None
+    subject: str | None = None
+    course: str | None = None
+    topic: str | None = None
+
+
+@router.patch("/documents/{identity}")
+def metadata(identity: UUID, values: Metadata, current=Depends(service)):
+    return current.repository.update_metadata(identity, values.model_dump(exclude_unset=True))
+
+
+@router.post("/documents/{identity}/retry")
+def retry(identity: UUID, current=Depends(service)):
+    return current.repository.retry(identity)
+
+
+@router.delete("/documents/{identity}")
+def delete(identity: UUID, current=Depends(service)):
+    current.repository.delete(identity)
+    return current.cleanup(identity)
+
+
+@router.get("/deletions")
+def deletions(
+    offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100), current=Depends(service)
+):
+    return current.repository.deletions(offset=offset, limit=limit)
+
+
+@router.get("/documents/{identity}/deletion")
+def deletion(identity: UUID, current=Depends(service)):
+    return current.repository.get_deletion(identity)
+
+
+@router.post("/documents/{identity}/cleanup")
+def cleanup(identity: UUID, current=Depends(service)):
+    return current.cleanup(identity)

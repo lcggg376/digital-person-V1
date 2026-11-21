@@ -1,0 +1,351 @@
+import 'dart:convert';
+
+import 'package:drift/drift.dart';
+import 'package:uuid/uuid.dart';
+
+import 'models.dart';
+
+class ConversationConflict implements Exception {
+  const ConversationConflict([this.message = '会话已在其他页面更新或删除，请重新打开']);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+abstract interface class ConversationRepository {
+  String get storageMode;
+  Future<List<ConversationRecord>> list();
+  Future<ConversationRecord> create({String? id});
+  Future<List<TurnRecord>> turns(String id);
+  Future<String?> lastConversation();
+  Future<void> select(String id);
+  Future<bool> claim(String id, String owner);
+  Future<void> renew(String id, String owner);
+  Future<void> release(String id, String owner);
+  Future<int> saveTurn(TurnRecord turn, String owner, int revision);
+  Future<void> delete(String id, {String? owner});
+  Future<String?> preferences();
+  Future<bool> preferencesMigrated();
+  Future<void> migratePreferences(String? legacy);
+  Future<void> savePreferences(String json);
+  Future<void> close();
+}
+
+class _ConversationDatabase extends GeneratedDatabase {
+  _ConversationDatabase(super.executor);
+  @override
+  int get schemaVersion => 1;
+  @override
+  Iterable<TableInfo> get allTables => const [];
+  @override
+  MigrationStrategy get migration => MigrationStrategy(
+    onCreate: (_) => transaction(() async {
+      await customStatement('''CREATE TABLE conversations (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
+        owner TEXT, lease_until INTEGER NOT NULL DEFAULT 0)''');
+      await customStatement('''CREATE TABLE turns (
+        id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL, payload TEXT NOT NULL,
+        UNIQUE(conversation_id, ordinal))''');
+      await customStatement(
+        'CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+      );
+      await customStatement(
+        'CREATE TABLE preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)',
+      );
+    }),
+    onUpgrade: (_, from, to) async =>
+        throw FormatException('不支持的会话数据库版本 $from → $to；原数据已保留'),
+    beforeOpen: (_) async => customStatement('PRAGMA foreign_keys = ON'),
+  );
+}
+
+/// Operations are transactional and use both ownership and revision checks.
+/// A missing parent is always a conflict, never an implicit INSERT/upsert.
+class DriftConversationRepository implements ConversationRepository {
+  DriftConversationRepository(
+    QueryExecutor executor, {
+    int Function()? clock,
+    this.storageMode = 'sqlite',
+    this.writable = true,
+  }) : _db = _ConversationDatabase(executor),
+       _clock = clock ?? (() => DateTime.now().millisecondsSinceEpoch);
+  final _ConversationDatabase _db;
+  final int Function() _clock;
+  final bool writable;
+  @override
+  final String storageMode;
+  static const leaseMilliseconds = 45000;
+
+  void _checkWritable() {
+    if (!writable)
+      throw const ConversationConflict(
+        '当前浏览器存储无法安全支持多页面写入，请使用支持共享存储的浏览器；历史仍可读取',
+      );
+  }
+
+  Future<List<QueryRow>> _rows(String sql, [List<Object> args = const []]) =>
+      _db
+          .customSelect(sql, variables: args.map((v) => Variable(v)).toList())
+          .get();
+  Future<int> _write(String sql, [List<Object?> args = const []]) {
+    _checkWritable();
+    return _db.customUpdate(
+      sql,
+      variables: args.map((v) => Variable(v)).toList(),
+    );
+  }
+
+  ConversationRecord _conversation(QueryRow row) => ConversationRecord(
+    id: row.read<String>('id'),
+    title: row.read<String>('title'),
+    createdAt: row.read<int>('created_at'),
+    updatedAt: row.read<int>('updated_at'),
+    revision: row.read<int>('revision'),
+  );
+
+  @override
+  Future<List<ConversationRecord>> list() async =>
+      (await _rows('SELECT * FROM conversations ORDER BY updated_at DESC, id'))
+          .map(_conversation)
+          .toList();
+
+  @override
+  Future<ConversationRecord> create({String? id}) => _db.transaction(() async {
+    id ??= const Uuid().v4();
+    final now = _clock();
+    await _write(
+      'INSERT INTO conversations(id,title,created_at,updated_at) VALUES(?,?,?,?)',
+      [id, '新会话', now, now],
+    );
+    await select(id!);
+    return ConversationRecord(
+      id: id!,
+      title: '新会话',
+      createdAt: now,
+      updatedAt: now,
+      revision: 0,
+    );
+  });
+
+  @override
+  Future<List<TurnRecord>> turns(String id) async =>
+      (await _rows(
+            'SELECT payload FROM turns WHERE conversation_id=? ORDER BY ordinal',
+            [id],
+          ))
+          .map(
+            (row) => TurnRecord.fromJson(
+              jsonDecode(row.read<String>('payload')) as Map<String, dynamic>,
+            ),
+          )
+          .toList();
+
+  @override
+  Future<String?> lastConversation() async => (await _rows(
+    "SELECT value FROM metadata WHERE key='lastConversationId' AND value IN (SELECT id FROM conversations)",
+  )).firstOrNull?.read<String>('value');
+
+  @override
+  Future<void> select(String id) => _db.transaction(() async {
+    if ((await _rows('SELECT id FROM conversations WHERE id=?', [id])).isEmpty)
+      throw const ConversationConflict();
+    await _write(
+      "INSERT INTO metadata(key,value) VALUES('lastConversationId',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      [id],
+    );
+  });
+
+  @override
+  Future<bool> claim(String id, String owner) {
+    if (!writable) return Future.value(false);
+    return _db.transaction(() async {
+      final rows = await _rows(
+        'SELECT owner,lease_until FROM conversations WHERE id=?',
+        [id],
+      );
+      if (rows.isEmpty) throw const ConversationConflict();
+      final oldOwner = rows.single.readNullable<String>('owner');
+      final until = rows.single.read<int>('lease_until');
+      final now = _clock();
+      if (oldOwner != null && oldOwner != owner && until > now) return false;
+      // Read/validate all records before any recovery writes. Corruption never clears history.
+      final records = oldOwner == owner && until > now
+          ? <TurnRecord>[]
+          : await turns(id);
+      await _write(
+        'UPDATE conversations SET owner=?,lease_until=? WHERE id=?',
+        [owner, now + leaseMilliseconds, id],
+      );
+      var recovered = false;
+      for (final record in records.where(
+        (r) => r.status == GenerationStatus.pending,
+      )) {
+        final interrupted = record.finish(
+          GenerationStatus.interrupted,
+          reason: '上次会话已中断，请主动重新提问',
+          at: now,
+        );
+        await _write(
+          'UPDATE turns SET payload=? WHERE id=? AND conversation_id=?',
+          [jsonEncode(interrupted.toJson()), record.id, id],
+        );
+        recovered = true;
+      }
+      if (recovered)
+        await _write(
+          'UPDATE conversations SET revision=revision+1 WHERE id=?',
+          [id],
+        );
+      return true;
+    });
+  }
+
+  @override
+  Future<void> renew(String id, String owner) async {
+    final now = _clock();
+    if (await _write(
+          'UPDATE conversations SET lease_until=? WHERE id=? AND owner=? AND lease_until>?',
+          [now + leaseMilliseconds, id, owner, now],
+        ) !=
+        1)
+      throw const ConversationConflict('当前会话写入权已失效，请重新打开；未保存内容仍保留在此页面');
+  }
+
+  @override
+  Future<void> release(String id, String owner) async {
+    await _write(
+      'UPDATE conversations SET owner=NULL,lease_until=0 WHERE id=? AND owner=?',
+      [id, owner],
+    );
+  }
+
+  @override
+  Future<int> saveTurn(
+    TurnRecord turn,
+    String owner,
+    int revision,
+  ) => _db.transaction(() async {
+    TurnRecord.fromJson(turn.toJson());
+    final now = _clock();
+    if (await _write(
+          '''UPDATE conversations SET revision=revision+1,updated_at=?,lease_until=?
+      WHERE id=? AND owner=? AND lease_until>? AND revision=?''',
+          [
+            now,
+            now + leaseMilliseconds,
+            turn.conversationId,
+            owner,
+            now,
+            revision,
+          ],
+        ) !=
+        1)
+      throw const ConversationConflict();
+    final prior = await _rows(
+      'SELECT conversation_id,payload FROM turns WHERE id=?',
+      [turn.id],
+    );
+    if (prior.isNotEmpty) {
+      final old = TurnRecord.fromJson(
+        jsonDecode(prior.single.read<String>('payload'))
+            as Map<String, dynamic>,
+      );
+      if (old.conversationId != turn.conversationId ||
+          old.ordinal != turn.ordinal ||
+          old.userText != turn.userText ||
+          old.status != GenerationStatus.pending &&
+              jsonEncode(old.toJson()) != jsonEncode(turn.toJson())) {
+        throw const ConversationConflict('话轮已结束，旧结果不能覆盖历史');
+      }
+      await _write('UPDATE turns SET payload=? WHERE id=?', [
+        jsonEncode(turn.toJson()),
+        turn.id,
+      ]);
+    } else {
+      await _write(
+        'INSERT INTO turns(id,conversation_id,ordinal,payload) VALUES(?,?,?,?)',
+        [turn.id, turn.conversationId, turn.ordinal, jsonEncode(turn.toJson())],
+      );
+    }
+    if (turn.ordinal == 0) {
+      final title = turn.userText.replaceAll(RegExp(r'\s+'), ' ').trim();
+      await _write('UPDATE conversations SET title=? WHERE id=?', [
+        String.fromCharCodes(title.runes.take(32)),
+        turn.conversationId,
+      ]);
+    }
+    return revision + 1;
+  });
+
+  @override
+  Future<void> delete(String id, {String? owner}) => _db.transaction(() async {
+    final deleted = await _write(
+      'DELETE FROM conversations WHERE id=? '
+      'AND (owner IS NULL OR lease_until<=? OR owner=?)',
+      [id, _clock(), owner],
+    );
+    if (deleted == 0 &&
+        (await _rows('SELECT id FROM conversations WHERE id=?', [
+          id,
+        ])).isNotEmpty) {
+      throw const ConversationConflict('另一页面正在使用此会话，结束使用后再删除');
+    }
+    await _write(
+      "DELETE FROM metadata WHERE key='lastConversationId' AND value=?",
+      [id],
+    );
+  });
+
+  static void validatePreferences(String json) {
+    final value = jsonDecode(json);
+    if (value is! Map ||
+        value['version'] != 1 ||
+        !['neutral', 'warm', 'blue', 'dark'].contains(value['theme']) ||
+        value['textAutoSpeak'] is! bool) {
+      throw const FormatException('偏好版本或内容无法识别，原数据已保留');
+    }
+  }
+
+  @override
+  Future<String?> preferences() async {
+    final value = (await _rows(
+      "SELECT value FROM preferences WHERE key='companion'",
+    )).firstOrNull?.read<String>('value');
+    if (value != null) validatePreferences(value);
+    return value;
+  }
+
+  @override
+  Future<bool> preferencesMigrated() async => (await _rows(
+    "SELECT value FROM metadata WHERE key='preferencesMigrated'",
+  )).isNotEmpty;
+
+  @override
+  Future<void> migratePreferences(String? legacy) => _db.transaction(() async {
+    if ((await _rows(
+      "SELECT value FROM metadata WHERE key='preferencesMigrated'",
+    )).isNotEmpty)
+      return;
+    if (legacy != null) {
+      validatePreferences(legacy);
+      if (await preferences() == null) await savePreferences(legacy);
+    }
+    await _write(
+      "INSERT INTO metadata(key,value) VALUES('preferencesMigrated','1')",
+    );
+  });
+
+  @override
+  Future<void> savePreferences(String json) async {
+    validatePreferences(json);
+    await _write(
+      "INSERT INTO preferences(key,value,updated_at) VALUES('companion',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+      [json, _clock()],
+    );
+  }
+
+  @override
+  Future<void> close() => _db.close();
+}

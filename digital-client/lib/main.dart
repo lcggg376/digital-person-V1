@@ -7,6 +7,14 @@ import 'package:live2d_flutter/live2d_flutter.dart';
 
 import 'companion_preferences.dart';
 import 'demo_controller.dart';
+import 'conversations/coordinator.dart';
+import 'conversations/models.dart';
+import 'conversations/repository.dart';
+import 'library/controller.dart';
+import 'library/page.dart';
+import 'conversations/open_stub.dart'
+    if (dart.library.js_interop) 'conversations/open_web.dart'
+    as storage;
 
 void main() => runApp(
   const MaterialApp(
@@ -17,29 +25,46 @@ void main() => runApp(
 );
 
 class DemoPage extends StatefulWidget {
-  const DemoPage({super.key, this.controller, this.preferences});
+  const DemoPage({
+    super.key,
+    this.controller,
+    this.preferences,
+    this.coordinator,
+  });
   final DemoController? controller;
   final CompanionPreferences? preferences;
+  final ConversationCoordinator? coordinator;
 
   @override
   State<DemoPage> createState() => _DemoPageState();
 }
 
 class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
-  late final DemoController demo;
+  late DemoController demo;
+  late final DemoController placeholder;
+  ConversationCoordinator? coordinator;
+  ConversationRepository? ownedRepository;
+  String storageError = '';
+  bool initializing = false;
   late final CompanionPreferences preferences;
   final avatar = Live2DViewController();
   final avatarViewKey = GlobalKey();
-  final input = TextEditingController();
+  var input = TextEditingController();
   String? avatarError;
   bool loaded = false, updatingMouth = false;
   bool chatOpen = false, inputOpen = false;
   bool exchangeCollapsed = false;
+  late final LibraryController library;
+  bool libraryOpen = false;
+  bool get managesConversations =>
+      widget.controller == null || widget.coordinator != null;
 
   @override
   void initState() {
     super.initState();
     demo = widget.controller ?? DemoController();
+    library = LibraryController(api: demo.api);
+    placeholder = demo;
     preferences = widget.preferences ?? CompanionPreferences();
     demo.audioAvailable = ![
       TargetPlatform.android,
@@ -51,10 +76,96 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     demo.addListener(updateAvatar);
     input.addListener(inputChanged);
     unawaited(loadAvatar());
+    if (managesConversations) {
+      demo.writable = false;
+      unawaited(initializeConversations());
+    }
+  }
+
+  Future<void> initializeConversations() async {
+    if (initializing) return;
+    initializing = true;
+    try {
+      if (coordinator == null) {
+        coordinator = widget.coordinator;
+        if (coordinator == null) {
+          ownedRepository = await storage.openConversationRepository();
+          coordinator = ConversationCoordinator(ownedRepository!);
+        }
+        if (!mounted) {
+          coordinator?.dispose();
+          await ownedRepository?.close();
+          return;
+        }
+        coordinator!.addListener(conversationsChanged);
+      }
+      final manager = coordinator!;
+      if (identical(demo, placeholder) &&
+          (placeholder.writable ||
+              placeholder.cleanupError.isNotEmpty ||
+              placeholder.messages.isNotEmpty)) {
+        if (!await placeholder.retire())
+          throw StateError(placeholder.cleanupError);
+        if (!mounted) return;
+        if (placeholder.messages.isNotEmpty) {
+          await manager.saveTemporary(placeholder);
+        }
+      }
+      await preferences.attach(manager.repository);
+      if (!mounted) return;
+      await manager.initialize();
+      if (manager.current == null) throw StateError(manager.error);
+      storageError = '';
+      conversationsChanged();
+    } catch (e) {
+      storageError = '历史读取/保存不可用：$e。临时消息仅保留在本页面。';
+      placeholder.writable = placeholder.cleanupError.isEmpty;
+      placeholder.foreground = true;
+    } finally {
+      initializing = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  void conversationsChanged() {
+    if (!mounted) return;
+    final next = coordinator?.current ?? placeholder;
+    if (!identical(next, demo)) {
+      final oldInput = input;
+      oldInput.removeListener(inputChanged);
+      demo.removeListener(updateAvatar);
+      demo = next;
+      demo.audioAvailable = ![
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      ].contains(defaultTargetPlatform);
+      demo.textAutoSpeak = preferences.textAutoSpeak;
+      demo.addListener(updateAvatar);
+      input = TextEditingController(
+        text: coordinator?.drafts[demo.conversation] ?? '',
+      );
+      input.addListener(inputChanged);
+      WidgetsBinding.instance.addPostFrameCallback((_) => oldInput.dispose());
+      unawaited(updateAvatar());
+    }
+    setState(() {});
   }
 
   void inputChanged() {
+    coordinator?.drafts[demo.conversation] = input.text;
     if (mounted) setState(() {});
+  }
+
+  Future<void> openLibrary() async {
+    setState(() => libraryOpen = true);
+    unawaited(library.open());
+    await demo.enterLibrary();
+  }
+
+  void closeLibrary() {
+    library.pause();
+    demo.leaveLibrary();
+    setState(() => libraryOpen = false);
   }
 
   void preferencesChanged() {
@@ -111,11 +222,15 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    library.dispose();
     WidgetsBinding.instance.removeObserver(this);
     preferences.removeListener(preferencesChanged);
     if (widget.preferences == null) preferences.dispose();
     demo.removeListener(updateAvatar);
-    if (widget.controller == null) demo.dispose();
+    coordinator?.removeListener(conversationsChanged);
+    if (widget.coordinator == null) coordinator?.dispose();
+    if (widget.controller == null) placeholder.dispose();
+    unawaited(ownedRepository?.close());
     avatar.dispose();
     input.removeListener(inputChanged);
     input.dispose();
@@ -175,9 +290,17 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                   if (!demo.audioAvailable)
                     const Text('移动端本轮支持文字交流，录音与朗读暂不可用。设置会保留。'),
                   if (preferences.error.isNotEmpty)
-                    Text(
-                      preferences.error,
-                      style: const TextStyle(color: Colors.red),
+                    Column(
+                      children: [
+                        Text(
+                          preferences.error,
+                          style: const TextStyle(color: Colors.red),
+                        ),
+                        TextButton(
+                          onPressed: preferences.retrySave,
+                          child: const Text('重试保存偏好'),
+                        ),
+                      ],
                     ),
                   TextButton.icon(
                     onPressed: showCredits,
@@ -221,7 +344,11 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   }
 
   void send() {
-    if (demo.busy || input.text.trim().isEmpty) return;
+    if (!demo.writable ||
+        coordinator?.switching == true ||
+        demo.busy ||
+        input.text.trim().isEmpty)
+      return;
     final text = input.text;
     input.clear();
     unawaited(demo.sendText(text));
@@ -250,7 +377,10 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                 ? '关闭语音模式'
                 : '开启连续语音',
             demo.voiceOn ? Icons.mic : Icons.mic_none,
-            demo.audioAvailable && (demo.voiceOn || !demo.busy)
+            demo.writable &&
+                    !demo.audioBlocked &&
+                    demo.audioAvailable &&
+                    (demo.voiceOn || !demo.busy)
                 ? demo.toggleVoice
                 : null,
           ),
@@ -285,7 +415,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
             children: [
               Expanded(
                 child: TextField(
-                  key: const ValueKey('question-input'),
+                  key: ValueKey('question-input-${demo.conversation}'),
                   controller: input,
                   maxLength: 4000,
                   minLines: 1,
@@ -308,7 +438,13 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                   onSubmitted: (_) => send(),
                 ),
               ),
-              action('发送', Icons.send, demo.busy ? null : send),
+              action(
+                '发送',
+                Icons.send,
+                demo.busy || !demo.writable || coordinator?.switching == true
+                    ? null
+                    : send,
+              ),
             ],
           ),
         ),
@@ -340,7 +476,163 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     );
   }
 
-  Widget messages() => demo.messages.isEmpty
+  Future<void> confirmDelete(ConversationRecord conversation) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('删除会话？'),
+        content: Text('删除“${conversation.title}”及其消息。上传资料不会删除。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('确认删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) await coordinator?.delete(conversation.id);
+  }
+
+  Future<void> openConversations() async {
+    final manager = coordinator;
+    if (manager == null) {
+      await initializeConversations();
+      return;
+    }
+    try {
+      await manager.refresh();
+    } catch (e) {
+      manager.error = '无法读取列表：$e';
+    }
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AnimatedBuilder(
+        animation: manager,
+        builder: (context, _) => AlertDialog(
+          insetPadding: const EdgeInsets.all(12),
+          title: const Text('会话'),
+          content: SizedBox(
+            width: 420,
+            height: math.max(
+              48,
+              math.min(
+                400,
+                MediaQuery.sizeOf(context).height -
+                    MediaQuery.viewInsetsOf(context).bottom -
+                    180,
+              ),
+            ),
+            child: ListView(
+              children: [
+                if (manager.error.isNotEmpty)
+                  Text(
+                    manager.error,
+                    style: const TextStyle(color: Colors.red),
+                  ),
+                if (manager.conversations.isEmpty) const Text('暂无会话，点击新建开始'),
+                ...manager.conversations.map(
+                  (conversation) => ListTile(
+                    title: Text(
+                      conversation.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      '${DateTime.fromMillisecondsSinceEpoch(conversation.updatedAt).toLocal().toString().substring(0, 16)}${manager.hasUnsaved(conversation.id) ? ' · 有未保存消息' : ''}',
+                    ),
+                    selected: manager.current?.conversation == conversation.id,
+                    onTap: manager.switching
+                        ? null
+                        : () async {
+                            await manager.open(conversation.id);
+                            if (context.mounted &&
+                                manager.current?.conversation ==
+                                    conversation.id)
+                              Navigator.pop(context);
+                          },
+                    trailing: IconButton(
+                      tooltip: '删除会话',
+                      icon: const Icon(Icons.delete_outline),
+                      onPressed: manager.switching
+                          ? null
+                          : () => confirmDelete(conversation),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: manager.switching
+                  ? null
+                  : () async {
+                      await manager.create();
+                      if (context.mounted) Navigator.pop(context);
+                    },
+              child: const Text('新建会话'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('返回'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String messageStatus(Map<String, String> message, {bool showPending = true}) {
+    if (message['role'] != 'user') return '';
+    final status =
+        demo.journal?.records
+            .where((r) => r.id == message['turn_id'])
+            .firstOrNull
+            ?.status
+            .name ??
+        message['generation_status'];
+    return switch (status) {
+      'failed' => '（生成失败）',
+      'cancelled' => '（已取消）',
+      'interrupted' => '（已中断）',
+      'completed' => '',
+      _ => showPending && message['pending'] == 'true' ? '（尚未完成）' : '',
+    };
+  }
+
+  Widget messages() => LayoutBuilder(
+    builder: (context, constraints) => Column(
+      children: [
+        if (managesConversations && constraints.maxHeight >= 100)
+          Row(
+            children: [
+              Expanded(
+                child: TextButton.icon(
+                  onPressed: openConversations,
+                  icon: const Icon(Icons.history),
+                  label: const Text('会话列表'),
+                ),
+              ),
+              IconButton(
+                tooltip: '新建会话',
+                onPressed: coordinator?.switching == true
+                    ? null
+                    : coordinator?.create,
+                icon: const Icon(Icons.add_comment_outlined),
+              ),
+            ],
+          ),
+        Expanded(child: messageList()),
+      ],
+    ),
+  );
+
+  Widget messageList() => demo.messages.isEmpty
       ? const Center(child: Text('和小七聊聊，消息会显示在这里'))
       : ListView.builder(
           key: const ValueKey('full-conversation'),
@@ -363,7 +655,9 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                     ),
                     const SizedBox(height: 4),
                     SelectableText(
-                      '${message['content']}${message['pending'] == 'true' ? '（尚未完成）' : ''}',
+                      '${message['content']}${messageStatus(message)}',
+                      semanticsLabel:
+                          '${message['content']}${messageStatus(message)}',
                     ),
                     if (assistant)
                       Align(
@@ -371,7 +665,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                         child: action(
                           demo.audioAvailable ? '朗读此回答' : '移动端朗读暂不可用',
                           Icons.volume_up_outlined,
-                          demo.busy || !demo.audioAvailable
+                          demo.busy || demo.audioBlocked || !demo.audioAvailable
                               ? null
                               : () => demo.readAnswer(message['content']!),
                         ),
@@ -406,7 +700,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   static const exchangeStyle = TextStyle(fontSize: 14, height: 1.4);
 
   String exchangeText(Map<String, String> message) =>
-      '${message['role'] == 'user' ? '你' : '小七'}：${message['content']}';
+      '${message['role'] == 'user' ? '你' : '小七'}：${message['content']}${messageStatus(message, showPending: false)}';
 
   Widget feedback(double maxHeight) {
     final exchange = currentExchange;
@@ -486,6 +780,56 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     );
   }
 
+  PreferredSizeWidget? conversationNotice() {
+    final manager = coordinator;
+    final unsaved = manager?.unsaved ?? [];
+    final message = storageError.isNotEmpty
+        ? storageError
+        : manager?.needsCleanup == true
+        ? '旧会话清理未确认，语音暂不可用；可重试清理'
+        : unsaved.isNotEmpty
+        ? unsaved.first.error.isEmpty
+              ? '正在保存消息…'
+              : unsaved.first.error
+        : manager?.error ?? '';
+    if (message.isEmpty && !initializing) return null;
+    return PreferredSize(
+      preferredSize: const Size.fromHeight(48),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                initializing ? '正在恢复会话…' : message,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12),
+              ),
+            ),
+            if (!initializing)
+              TextButton(
+                onPressed: () async {
+                  if (storageError.isNotEmpty) {
+                    await initializeConversations();
+                  } else if (manager?.needsCleanup == true) {
+                    await manager!.retryCleanup();
+                  } else if (unsaved.isNotEmpty) {
+                    await manager?.retryStorage();
+                  } else if (manager?.current != null) {
+                    await manager!.open(manager.current!.conversation);
+                  } else {
+                    await openConversations();
+                  }
+                },
+                child: const Text('重试'),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
     animation: demo,
@@ -505,6 +849,26 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
             title: const Text('小七 · 学习伴侣', style: TextStyle(fontSize: 17)),
             backgroundColor: background,
             elevation: 0,
+            actions: [
+              IconButton(
+                tooltip: '资料库',
+                onPressed: initializing
+                    ? null
+                    : libraryOpen
+                    ? closeLibrary
+                    : openLibrary,
+                icon: const Icon(Icons.folder_open),
+              ),
+              if (managesConversations)
+                IconButton(
+                  tooltip: '管理会话',
+                  onPressed: initializing || libraryOpen
+                      ? null
+                      : openConversations,
+                  icon: const Icon(Icons.history),
+                ),
+            ],
+            bottom: conversationNotice(),
           ),
           body: SafeArea(
             child: LayoutBuilder(
@@ -644,15 +1008,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                         child: Material(
                           color: theme.colorScheme.surface,
                           borderRadius: BorderRadius.circular(12),
-                          child: Column(
-                            children: [
-                              const Padding(
-                                padding: EdgeInsets.all(10),
-                                child: Text('当前对话'),
-                              ),
-                              Expanded(child: messages()),
-                            ],
-                          ),
+                          child: messages(),
                         ),
                       ),
                     if (!separateChat && hasFeedback)
@@ -713,6 +1069,25 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
+                    if (libraryOpen) ...[
+                      const Positioned.fill(
+                        child: ModalBarrier(dismissible: false),
+                      ),
+                      Positioned(
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                        width: width >= 1000
+                            ? math.min(760, width * .66)
+                            : width,
+                        child: LibraryPane(
+                          controller: library,
+                          onClose: closeLibrary,
+                          audioCleanupPending: demo.libraryCleanupPending,
+                          onRetryAudio: () => unawaited(demo.enterLibrary()),
+                        ),
+                      ),
+                    ],
                   ],
                 );
               },
