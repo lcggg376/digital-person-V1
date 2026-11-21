@@ -1,0 +1,349 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
+import 'package:uuid/uuid.dart';
+
+import 'types.dart';
+import 'platform_stub.dart'
+    if (dart.library.js_interop) 'platform_web.dart'
+    as platform;
+export 'types.dart';
+
+class LibraryException implements Exception {
+  const LibraryException(this.message, this.status);
+  final String message;
+  final int status;
+  @override
+  String toString() => message;
+}
+
+class LibraryController extends ChangeNotifier {
+  LibraryController({
+    required this.api,
+    http.Client? client,
+    LibraryPendingStorage? storage,
+  }) : client = client ?? http.Client(),
+       _ownsClient = client == null,
+       storage = storage ?? platform.pendingStorage() {
+    try {
+      final saved = this.storage.read();
+      if (saved != null) {
+        final value = jsonDecode(saved);
+        if (value['version'] != 1) throw const FormatException('查询记录版本无法识别');
+        pendingUpload = value['upload'];
+        pendingDeletions.addAll(List<String>.from(value['deletions'] ?? []));
+      }
+    } catch (_) {
+      storageError = '上次操作查询记录无法读取，原记录已保留';
+      _storageReadable = false;
+    }
+  }
+  final String api;
+  final http.Client client;
+  final bool _ownsClient;
+  final LibraryPendingStorage storage;
+  Map<String, dynamic> capabilities = {}, filters = {};
+  List<Map<String, dynamic>> documents = [], deletions = [];
+  Map<String, dynamic>? selected, content;
+  String? pendingUpload;
+  final pendingDeletions = <String>{};
+  String error = '', storageError = '';
+  int total = 0, offset = 0, cleanupTotal = 0, cleanupOffset = 0;
+  bool busy = false,
+      loading = false,
+      _closed = false,
+      _refreshing = false,
+      _active = false,
+      _storageReadable = true;
+  Timer? _poll;
+  int _selectionRevision = 0, _contentRevision = 0;
+  int get maximumBytes =>
+      capabilities['limits']?['file_bytes'] ?? 20 * 1024 * 1024;
+  void changed() {
+    if (!_closed) notifyListeners();
+  }
+
+  void _savePending() {
+    if (!_storageReadable) return;
+    try {
+      storage.write(
+        jsonEncode({
+          'version': 1,
+          'upload': pendingUpload,
+          'deletions': pendingDeletions.toList(),
+        }),
+      );
+      storageError = '';
+    } catch (_) {
+      storageError = '查询记录尚未保存，请保持本页打开并主动查询操作结果';
+    }
+  }
+
+  Uri uri(String route, [Map<String, dynamic>? query]) =>
+      Uri.parse(
+        '${api.replaceFirst(RegExp(r'/$'), '')}/api/v1/knowledge/$route',
+      ).replace(
+        queryParameters: query?.map(
+          (key, value) => MapEntry(key, value.toString()),
+        ),
+      );
+  Future<Map<String, dynamic>> _decode(http.StreamedResponse response) async {
+    final data = await http.Response.fromStream(response);
+    Map<String, dynamic> value;
+    try {
+      value = jsonDecode(utf8.decode(data.bodyBytes)) as Map<String, dynamic>;
+    } catch (_) {
+      throw const LibraryException('本机服务返回了无法识别的结果', 502);
+    }
+    if (data.statusCode >= 400)
+      throw LibraryException(
+        value['error']?['message'] ?? '资料操作未成功',
+        data.statusCode,
+      );
+    return value;
+  }
+
+  Future<Map<String, dynamic>> request(
+    String method,
+    String route, {
+    Map<String, dynamic>? body,
+    Map<String, dynamic>? query,
+  }) async {
+    final req = http.Request(method, uri(route, query));
+    if (body != null) {
+      req.headers['content-type'] = 'application/json';
+      req.body = jsonEncode(body);
+    }
+    return _decode(await client.send(req).timeout(const Duration(seconds: 25)));
+  }
+
+  Future<bool> _run(Future<void> Function() action) async {
+    if (busy) return false;
+    busy = true;
+    error = '';
+    changed();
+    try {
+      await action();
+      return true;
+    } catch (e) {
+      error = '$e';
+      return false;
+    } finally {
+      busy = false;
+      changed();
+    }
+  }
+
+  Future<void> open() async {
+    _active = true;
+    await refresh();
+    if (!_active || _closed) return;
+    _poll ??= Timer.periodic(
+      const Duration(seconds: 3),
+      (_) => unawaited(refresh(quiet: true)),
+    );
+  }
+
+  void pause() {
+    _active = false;
+    _poll?.cancel();
+    _poll = null;
+  }
+
+  Future<void> refresh({bool quiet = false}) async {
+    if (_refreshing || _closed || quiet && busy) return;
+    _refreshing = true;
+    loading = !quiet;
+    if (!quiet) error = '';
+    changed();
+    try {
+      capabilities = await request('GET', 'capabilities');
+      final list = await request(
+        'GET',
+        'documents',
+        query: {...filters, 'offset': offset, 'limit': 20},
+      );
+      documents = List<Map<String, dynamic>>.from(list['items']);
+      total = list['total'];
+      final cleanup = await request(
+        'GET',
+        'deletions',
+        query: {'offset': cleanupOffset, 'limit': 20},
+      );
+      deletions = List<Map<String, dynamic>>.from(cleanup['items']);
+      cleanupTotal = cleanup['total'];
+      if (selected != null) await _refreshSelected();
+    } catch (e) {
+      error = '$e';
+    } finally {
+      loading = false;
+      _refreshing = false;
+      changed();
+    }
+  }
+
+  Future<void> _refreshSelected() async {
+    final id = selected!['id'];
+    final revision = _selectionRevision;
+    Map<String, dynamic> detail;
+    try {
+      detail = await request('GET', 'documents/$id');
+    } on LibraryException catch (e) {
+      if (e.status == 404 &&
+          selected?['id'] == id &&
+          revision == _selectionRevision)
+        back();
+      rethrow;
+    }
+    if (selected?['id'] != id || revision != _selectionRevision) return;
+    final oldVersion = selected?['active_parse_version'];
+    selected = detail;
+    if (detail['status'] == 'ready' &&
+        (content == null || oldVersion != detail['active_parse_version']))
+      await _content(0);
+    if (detail['status'] != 'ready') content = null;
+  }
+
+  Future<void> _content(int pageOffset, {String? blockId}) async {
+    final id = selected!['id'];
+    final revision = ++_contentRevision;
+    final body = await request(
+      'GET',
+      'documents/$id/content',
+      query: {
+        'offset': pageOffset,
+        'limit': 20,
+        if (blockId != null) 'blockId': blockId,
+      },
+    );
+    if (selected?['id'] == id && revision == _contentRevision) content = body;
+  }
+
+  Future<void> select(Map<String, dynamic> document) => _run(() async {
+    _selectionRevision++;
+    _contentRevision++;
+    selected = document;
+    content = null;
+    await _refreshSelected();
+  }).then((_) {});
+  void back() {
+    _selectionRevision++;
+    _contentRevision++;
+    selected = null;
+    content = null;
+    changed();
+  }
+
+  Future<void> contentPage(int offset, {String? blockId}) =>
+      _run(() => _content(offset, blockId: blockId)).then((_) {});
+  Future<void> applyFilters(Map<String, dynamic> value) async {
+    filters = value;
+    offset = 0;
+    await refresh();
+  }
+
+  Future<void> page(int value) async {
+    offset = value;
+    await refresh();
+  }
+
+  Future<void> cleanupPage(int value) async {
+    cleanupOffset = value;
+    await refresh();
+  }
+
+  Future<void> chooseAndUpload({bool resume = false}) async {
+    try {
+      final file = await platform.pickDocument(maximumBytes);
+      if (file != null) await upload(file, resume: resume);
+    } catch (e) {
+      error = '$e';
+      changed();
+    }
+  }
+
+  Future<void> upload(SelectedDocument file, {bool resume = false}) => _run(
+    () async {
+      if (file.bytes.length > maximumBytes)
+        throw const LibraryException('文件超过上传大小限制', 413);
+      if (pendingUpload != null && !resume)
+        throw const LibraryException('请先查询上次上传结果，避免重复提交', 409);
+      pendingUpload ??= const Uuid().v4();
+      _savePending();
+      final req = http.MultipartRequest('POST', uri('documents'))
+        ..fields['requestId'] = pendingUpload!
+        ..files.add(
+          http.MultipartFile.fromBytes('file', file.bytes, filename: file.name),
+        );
+      try {
+        await _decode(
+          await client.send(req).timeout(const Duration(seconds: 120)),
+        );
+      } catch (e) {
+        if (e is LibraryException && [400, 413, 422].contains(e.status)) {
+          pendingUpload = null;
+          _savePending();
+          rethrow;
+        }
+        throw LibraryException('上传结果未确认，可查询结果或重试同次上传：$e', 503);
+      }
+      pendingUpload = null;
+      _savePending();
+      offset = 0;
+      await refresh();
+    },
+  ).then((_) {});
+  Future<void> queryUpload() => _run(() async {
+    if (pendingUpload == null) return;
+    await request('GET', 'imports/$pendingUpload');
+    pendingUpload = null;
+    _savePending();
+    await refresh();
+  }).then((_) {});
+  void endUploadQuery() {
+    pendingUpload = null;
+    _savePending();
+    changed();
+  }
+
+  Future<void> saveMetadata(Map<String, dynamic> values) => _run(() async {
+    _selectionRevision++;
+    final id = selected!['id'];
+    final updated = await request('PATCH', 'documents/$id', body: values);
+    if (selected?['id'] == id) selected = {...selected!, ...updated};
+    await refresh();
+  }).then((_) {});
+  Future<void> retryDocument() => _run(() async {
+    await request('POST', 'documents/${selected!['id']}/retry');
+    await refresh();
+  }).then((_) {});
+  Future<void> deleteDocument(String id) => _run(() async {
+    pendingDeletions.add(id);
+    _savePending();
+    await request('DELETE', 'documents/$id');
+    pendingDeletions.remove(id);
+    _savePending();
+    if (selected?['id'] == id) back();
+    await refresh();
+  }).then((_) {});
+  Future<void> queryDeletion(String id) => _run(() async {
+    await request('GET', 'documents/$id/deletion');
+    pendingDeletions.remove(id);
+    _savePending();
+    if (selected?['id'] == id) back();
+    await refresh();
+  }).then((_) {});
+  Future<void> cleanup(String id) => _run(() async {
+    await request('POST', 'documents/$id/cleanup');
+    await refresh();
+  }).then((_) {});
+  @override
+  void dispose() {
+    _closed = true;
+    pause();
+    if (_ownsClient) client.close();
+    super.dispose();
+  }
+}

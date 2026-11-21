@@ -10,12 +10,17 @@ import 'package:record/record.dart';
 import 'package:uuid/uuid.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import 'conversations/journal.dart';
+import 'conversations/models.dart';
+
 const _uuid = Uuid();
 
 enum InteractionPhase { idle, listening, processing, speaking, error }
 
 class DemoController extends ChangeNotifier {
   DemoController({
+    String? conversationId,
+    this.journal,
     String? apiUrl,
     http.Client? client,
     AudioRecorder? recorder,
@@ -31,7 +36,13 @@ class DemoController extends ChangeNotifier {
        client = client ?? http.Client(),
        recorder = recorder ?? AudioRecorder(),
        createPlayer = createPlayer ?? AudioPlayer.new,
-       connect = connect ?? WebSocketChannel.connect;
+       connect = connect ?? WebSocketChannel.connect,
+       conversation = conversationId ?? journal?.conversationId ?? _uuid.v4() {
+    if (journal != null && journal!.conversationId != conversation) {
+      throw ArgumentError('会话与保存记录不匹配');
+    }
+    if (journal != null) messages.addAll(journal!.messages);
+  }
 
   final String api;
   final http.Client client;
@@ -39,8 +50,18 @@ class DemoController extends ChangeNotifier {
   final AudioRecorder recorder;
   final AudioPlayer Function() createPlayer;
   _Playback? _playback;
+  final _retiringPlaybacks = <_Playback>[];
   final WebSocketChannel Function(Uri) connect;
-  final conversation = _uuid.v4();
+  final String conversation;
+  final ConversationJournal? journal;
+  bool writable = true;
+  bool audioBlocked = false;
+  bool inLibrary = false, libraryCleanupPending = false;
+  int? _silencedEpoch;
+  String? _libraryTurn;
+  Future<void>? _captureStarting;
+  final _voiceStarting = <Future<void>>{};
+  String cleanupError = '';
   final List<Map<String, String>> messages = [];
   WebSocketChannel? socket;
   StreamSubscription<Uint8List>? capture;
@@ -73,6 +94,7 @@ class DemoController extends ChangeNotifier {
   int _sampleOffset = 0, _sampleRate = 16000, _channels = 1, _sampleLength = 0;
 
   List<Map<String, String>> get history {
+    if (journal != null) return validContext(journal!.records, conversation);
     final result = <Map<String, String>>[];
     Map<String, String>? question;
     for (final message in messages) {
@@ -121,8 +143,33 @@ class DemoController extends ChangeNotifier {
     return response;
   }
 
+  Future<void> _finishTurn(
+    String? id,
+    GenerationStatus status, {
+    String? answer,
+    String? reason,
+  }) async {
+    if (id == null) return;
+    final question = messages
+        .where(
+          (message) => message['role'] == 'user' && message['turn_id'] == id,
+        )
+        .lastOrNull;
+    if (question == null || question['pending'] != 'true') return;
+    final previous = question['generation_status'];
+    if (previous != null && previous != GenerationStatus.pending.name) return;
+
+    question['generation_status'] = status.name;
+    if (reason != null) question['generation_error'] = reason;
+    if (status == GenerationStatus.completed) {
+      question.remove('pending');
+      messages.add({'role': 'assistant', 'content': answer!, 'turn_id': id});
+    }
+    await journal?.finish(id, status, answer: answer, reason: reason);
+  }
+
   Future<void> sendText(String text) async {
-    if (busy || text.trim().isEmpty) return;
+    if (!writable || inLibrary || busy || text.trim().isEmpty) return;
     if (text.trim().length > 4000) {
       error = '问题最多4000字';
       changed();
@@ -150,6 +197,16 @@ class DemoController extends ChangeNotifier {
     _httpTurn = requestTurn;
     changed();
     try {
+      await journal?.begin(requestTurn, text.trim(), TurnSource.text);
+      if (journal?.conflicted == true) {
+        writable = false;
+        busy = false;
+        _httpTurn = null;
+        error = journal!.error;
+        status = '会话已不可写，请重新打开或新建';
+        return;
+      }
+      if (current != epoch || _closed) return;
       final response = await _post('chat/respond', {
         'conversation_id': conversation,
         'turn_id': requestTurn,
@@ -160,17 +217,18 @@ class DemoController extends ChangeNotifier {
       final answer =
           jsonDecode(utf8.decode(response.bodyBytes))['assistant_text']
               as String;
-      userMessage.remove('pending');
-      messages.add({
-        'role': 'assistant',
-        'content': answer,
-        'turn_id': requestTurn,
-      });
       _httpTurn = null;
+      await _finishTurn(
+        requestTurn,
+        GenerationStatus.completed,
+        answer: answer,
+      );
+      if (current != epoch || _closed) return;
       status = '安静待机';
       if (autoSpeak) await _render(answer, requestTurn, current);
     } catch (e) {
       if (current == epoch) {
+        await _finishTurn(requestTurn, GenerationStatus.failed, reason: '$e');
         error = '$e';
         status = '可重试或继续提问';
       }
@@ -184,7 +242,14 @@ class DemoController extends ChangeNotifier {
   }
 
   Future<void> readAnswer(String text) async {
-    if (busy || !audioAvailable || !foreground || text.trim().isEmpty) return;
+    if (inLibrary ||
+        libraryCleanupPending ||
+        audioBlocked ||
+        busy ||
+        !audioAvailable ||
+        !foreground ||
+        text.trim().isEmpty)
+      return;
     final current = ++epoch;
     busy = true;
     await closeVoice();
@@ -194,6 +259,12 @@ class DemoController extends ChangeNotifier {
 
   Future<void> _render(String text, String requestTurn, int current) async {
     if (!audioAvailable || !foreground || current != epoch || _closed) return;
+    if (inLibrary || libraryCleanupPending || _silencedEpoch == current) {
+      busy = false;
+      status = '安静待机';
+      changed();
+      return;
+    }
     busy = true;
     status = '正在合成语音';
     error = '';
@@ -210,6 +281,8 @@ class DemoController extends ChangeNotifier {
         'text': text.trim(),
       });
       if (current != epoch || _closed) return;
+      if (_silencedEpoch == current || inLibrary || libraryCleanupPending)
+        return;
       final result = jsonDecode(utf8.decode(response.bodyBytes));
       if (result is! Map ||
           identity.entries.any((e) => result[e.key] != e.value) ||
@@ -278,12 +351,28 @@ class DemoController extends ChangeNotifier {
     );
   }
 
-  Future<void> toggleVoice() async {
+  Future<void> toggleVoice() {
+    late Future<void> operation;
+    operation = _toggleVoice().whenComplete(
+      () => _voiceStarting.remove(operation),
+    );
+    _voiceStarting.add(operation);
+    return operation;
+  }
+
+  Future<void> _toggleVoice() async {
     if (voiceOn) {
       await closeVoice();
       return;
     }
-    if (busy || !foreground || !audioAvailable) return;
+    if (!writable ||
+        inLibrary ||
+        libraryCleanupPending ||
+        audioBlocked ||
+        busy ||
+        !foreground ||
+        !audioAvailable)
+      return;
     final current = ++epoch;
     final opening = Object();
     _openingVoice = opening;
@@ -362,6 +451,7 @@ class DemoController extends ChangeNotifier {
   Future<void> _startTurn() async {
     if (!voiceOn || !foreground || _closed) return;
     turn = _uuid.v4();
+    _libraryTurn = null;
     frameSeq = 0;
     gated = true;
     busy = true;
@@ -375,7 +465,11 @@ class DemoController extends ChangeNotifier {
     command('voice.start', {'history': history});
   }
 
-  Future<void> _capture() async {
+  Future<void> _capture() => _captureStarting ??= _captureImpl().whenComplete(
+    () => _captureStarting = null,
+  );
+
+  Future<void> _captureImpl() async {
     if (!voiceOn || !foreground) return;
     final activeTurn = turn;
     bool isCurrent() => !_closed && voiceOn && foreground && activeTurn == turn;
@@ -497,7 +591,12 @@ class DemoController extends ChangeNotifier {
       return;
     }
     if (data['turn_id'] != turn) return;
-    if (_discardTurnAudio && event != 'turn.completed' && event != 'turn.error')
+    if (_discardTurnAudio &&
+        event != 'turn.completed' &&
+        event != 'turn.error' &&
+        !(_libraryTurn != null &&
+            _libraryTurn == turn &&
+            (event == 'asr.final' || event == 'llm.done')))
       return;
     switch (event) {
       case 'capture.resume':
@@ -517,6 +616,7 @@ class DemoController extends ChangeNotifier {
         await _stopCapture();
         break;
       case 'asr.final':
+        if ((payload['text'] as String).trim().isEmpty) break;
         if (messages.any((m) => m['role'] == 'user' && m['turn_id'] == turn))
           break;
         messages.add({
@@ -526,21 +626,18 @@ class DemoController extends ChangeNotifier {
           'source': 'voice',
           'turn_id': turn!,
         });
+        // Do not hold the WS event queue behind storage I/O. The journal serializes writes.
+        unawaited(journal?.begin(turn!, payload['text'], TurnSource.voice));
         break;
       case 'llm.done':
-        if (messages.any(
-          (m) => m['role'] == 'assistant' && m['turn_id'] == turn,
-        ))
-          break;
-        final question = messages
-            .where((m) => m['role'] == 'user' && m['turn_id'] == turn)
-            .lastOrNull;
-        question?.remove('pending');
-        messages.add({
-          'role': 'assistant',
-          'content': payload['text'],
-          'turn_id': turn!,
-        });
+        unawaited(
+          _finishTurn(
+            turn,
+            GenerationStatus.completed,
+            answer: payload['text'],
+          ),
+        );
+        _stopLibraryPlayback();
         break;
       case 'tts.segment_start':
         if (_incomingCues != null || _turnAudioStarted) break;
@@ -568,9 +665,11 @@ class DemoController extends ChangeNotifier {
         }
         break;
       case 'turn.completed':
-        if (_waitingCompletion || !gated) {
+        if (_waitingCompletion || !gated || _libraryTurn != null) {
           _waitingCompletion = false;
+          _awaitCapture = false;
           turn = null;
+          _libraryTurn = null;
           status = voiceOn ? '准备聆听' : '安静待机';
           busy = false;
           final current = epoch;
@@ -624,10 +723,18 @@ class DemoController extends ChangeNotifier {
     final starting = playback.player.play(
       BytesSource(bytes, mimeType: 'audio/wav'),
     );
+    playback.starting = starting;
     unawaited(
-      starting.then<void>((_) async {
-        if (!ownsPlayback()) await playback.stopLateStart();
-      }, onError: (Object _, StackTrace __) {}),
+      starting.then<void>(
+        (_) async {
+          playback.startFinished = true;
+          if (!ownsPlayback() && await playback.dispose())
+            _retiringPlaybacks.remove(playback);
+        },
+        onError: (Object _, StackTrace __) {
+          playback.startFinished = true;
+        },
+      ),
     );
     try {
       await starting.timeout(
@@ -650,7 +757,11 @@ class DemoController extends ChangeNotifier {
     _playback = null;
     _cues = [];
     wav = null;
-    await playback?.dispose();
+    if (playback != null) {
+      _retiringPlaybacks.add(playback);
+      if (await playback.dispose() && playback.startFinished)
+        _retiringPlaybacks.remove(playback);
+    }
   }
 
   Future<void> _playbackEnded() async {
@@ -691,7 +802,7 @@ class DemoController extends ChangeNotifier {
     await _stopCapture();
     if (_closed || current != epoch) return;
     if (turn != null) command('voice.stop');
-    if (capturing) {
+    if (capturing && (_libraryTurn == null || _libraryTurn != turn)) {
       turn = null;
       _awaitCapture = false;
       busy = false;
@@ -700,8 +811,81 @@ class DemoController extends ChangeNotifier {
     changed();
   }
 
+  /// Browsing documents stops audio but preserves the accepted answer in this runtime.
+  Future<void> enterLibrary() async {
+    inLibrary = true;
+    _silencedEpoch = epoch;
+    // voice.stop discards a capture, but the server may already have accepted
+    // it before the client sees turn.input_committed. Keep its ID until the
+    // server confirms completion or returns the answer.
+    _libraryTurn = turn;
+    _discardTurnAudio = true;
+    try {
+      await closeVoice().timeout(const Duration(seconds: 6));
+      playing = false;
+      mouth = 0;
+      subtitle = '';
+      await _stopPlayback().timeout(const Duration(seconds: 6));
+      await Future.wait(_voiceStarting.toList())
+          .timeout(const Duration(seconds: 6));
+      await _captureStarting?.timeout(const Duration(seconds: 6));
+      for (final playback in _retiringPlaybacks.toList()) {
+        try {
+          await playback.starting?.timeout(const Duration(seconds: 6));
+        } on TimeoutException {
+          rethrow;
+        } catch (_) {
+          /* A failed start still requires cleanup. */
+        }
+        if (!await playback.dispose().timeout(const Duration(seconds: 6))) {
+          throw StateError('播放器尚未释放');
+        }
+        _retiringPlaybacks.remove(playback);
+      }
+      final synthesis = _synthesis;
+      if (synthesis != null) {
+        await (_speechCancellation ??= _cancelSpeech(
+          synthesis,
+        )).timeout(const Duration(seconds: 6));
+        if (_synthesis != null) throw StateError('语音合成取消未确认');
+      }
+      if (_libraryTurn != null &&
+          messages.any(
+            (m) => m['role'] == 'assistant' && m['turn_id'] == _libraryTurn,
+          )) {
+        _stopLibraryPlayback();
+      }
+      libraryCleanupPending = false;
+      if (error.startsWith('资料页停止音频未确认')) error = '';
+      if (_httpTurn == null && turn == null && _synthesis == null) {
+        busy = false;
+        status = '安静待机';
+      }
+    } catch (e) {
+      libraryCleanupPending = true;
+      error = '资料页停止音频未确认，请重试停止：$e';
+    }
+    changed();
+  }
+
+  void _stopLibraryPlayback() {
+    if (_libraryTurn == null || _libraryTurn != turn || _waitingCompletion)
+      return;
+    _waitingCompletion = true;
+    command('playback.stopped');
+  }
+
+  void leaveLibrary() {
+    inLibrary = false;
+    changed();
+  }
+
   Future<void> stop() async {
     epoch++;
+    unawaited(
+      _finishTurn(_httpTurn ?? turn, GenerationStatus.cancelled, reason: '已取消'),
+    );
+    _libraryTurn = null;
     _discardTurnAudio = true;
     await _stopCapture();
     final wasPlaying = playing;
@@ -765,19 +949,77 @@ class DemoController extends ChangeNotifier {
 
   Future<void> interrupt({bool background = true}) async {
     if (background) foreground = false;
+    unawaited(
+      _finishTurn(
+        _httpTurn ?? turn,
+        GenerationStatus.interrupted,
+        reason: '会话活动已中断',
+      ),
+    );
     voiceOn = false;
     await stop();
     if (_httpTurn == null && _synthesis == null) status = '监听已停止，请主动重新开启';
     changed();
   }
 
+  /// Retires this immutable conversation runtime; failures retain cancellation identities.
+  Future<bool> retire() async {
+    writable = false;
+    foreground = false;
+    voiceOn = false;
+    _openingVoice = null;
+    epoch++;
+    _discardTurnAudio = true;
+    try {
+      await stop().timeout(const Duration(seconds: 6));
+      if (_httpTurn != null || _synthesis != null) {
+        throw StateError(error.isEmpty ? '生成取消尚未确认' : error);
+      }
+      await Future.wait(_voiceStarting.toList())
+          .timeout(const Duration(seconds: 6));
+      await _captureStarting?.timeout(const Duration(seconds: 6));
+      for (final playback in _retiringPlaybacks.toList()) {
+        try {
+          await playback.starting?.timeout(const Duration(seconds: 6));
+        } on TimeoutException {
+          rethrow;
+        } catch (_) {
+          /* A failed start still requires explicit resource cleanup. */
+        }
+        if (!await playback.dispose().timeout(const Duration(seconds: 6))) {
+          throw StateError('旧播放器未释放，请重试清理');
+        }
+        _retiringPlaybacks.remove(playback);
+      }
+      final oldSocket = socket;
+      // Detach before close so late events can never modify a retired runtime.
+      socket = null;
+      session = null;
+      turn = null;
+      await oldSocket?.sink.close().timeout(const Duration(seconds: 6));
+      await journal?.retry();
+      cleanupError = '';
+      busy = false;
+      return true;
+    } catch (e) {
+      cleanupError = '旧会话清理未确认：$e';
+      return false;
+    } finally {
+      changed();
+    }
+  }
+
   Future<void> fail(String message) async {
     if (_closed) return;
+    unawaited(
+      _finishTurn(_httpTurn ?? turn, GenerationStatus.failed, reason: message),
+    );
     epoch++;
     error = message;
     voiceOn = false;
     _awaitCapture = false;
     _waitingCompletion = false;
+    _libraryTurn = null;
     _discardTurnAudio = true;
     await _stopCapture();
     playing = false;
@@ -949,6 +1191,9 @@ class _Playback {
   _Playback(this.player);
   final AudioPlayer player;
   final subscriptions = <StreamSubscription<dynamic>>[];
+  Future<void>? starting;
+  bool startFinished = false;
+  bool _disposed = false;
 
   Future<void> stopLateStart() async {
     try {
@@ -958,15 +1203,20 @@ class _Playback {
     }
   }
 
-  Future<void> dispose() async {
-    for (final subscription in subscriptions) {
-      await subscription.cancel();
-    }
-    await stopLateStart();
+  Future<bool> dispose() async {
+    if (_disposed) return true;
     try {
+      for (final subscription in subscriptions) {
+        await subscription.cancel();
+      }
+      subscriptions.clear();
+      await player.stop();
+      if (!startFinished) return false;
       await player.dispose();
+      _disposed = true;
+      return true;
     } catch (_) {
-      /* Cleanup must not lock the UI. */
+      return false;
     }
   }
 }

@@ -1,0 +1,122 @@
+[
+  {
+    "name": "vc14_runtime",
+    "version": "14.51.36247",
+    "file": "vc14_runtime-14.51.36247-hb06f545_44.conda",
+    "subdir": "win-64",
+    "sha256": "8221fe78686f3b11586a7585f902f1403c923fb3a5040cff59a16db27782db8d",
+    "url": "https://conda.anaconda.org/conda-forge/win-64/vc14_runtime-14.51.36247-hb06f545_44.conda"
+  },
+  {
+    "name": "vcomp14",
+    "version": "14.51.36247",
+    "file": "vcomp14-14.51.36247-h1c3f1cb_44.conda",
+    "subdir": "win-64",
+    "sha256": "81490037bc6d4843fc83d16019bc113be60c849d21614caa3e2f8ff4389fefca",
+    "url": "https://conda.anaconda.org/conda-forge/win-64/vcomp14-14.51.36247-h1c3f1cb_44.conda"
+  },
+  {
+    "name": "libiconv",
+    "version": "1.18",
+    "file": "libiconv-1.18-hc1393d2_3.conda",
+    "subdir": "win-64",
+    "sha256": "35e04e3ddac7720fc7c550a1c9f998604299d6a7bd1f3ec9b2825d825061daa2",
+    "url": "https://conda.anaconda.org/conda-forge/win-64/libiconv-1.18-hc1393d2_3.conda"
+  },
+  {
+    "name": "vc",
+    "version": "14.5",
+    "file": "vc-14.5-hda273ae_44.conda",
+    "subdir": "win-64",
+    "sha256": "2db82e4c8848e34728776539e0cd40b1eea12858c6135e92326b8e083f204fe4",
+    "url": "https://conda.anaconda.org/conda-forge/win-64/vc-14.5-hda273ae_44.conda"
+  },
+  {
+    "name": "openssl",
+    "version": "3.6.5",
+    "file": "openssl-3.6.5-hf411b9b_0.conda",
+    "subdir": "win-64",
+    "sha256": "bc44625e0c6d83f3e02b5f6adc01e0e3ca7001d3d94e24959591a57f5a011b9a",
+    "url": "https://conda.anaconda.org/conda-forge/win-64/openssl-3.6.5-hf411b9b_0.conda"
+  },
+  {
+    "name": "krb5",
+    "version": "1.22.2",
+    "file": "krb5-1.22.2-h719d79b_2.conda",
+    "subdir": "win-64",
+    "sha256": "63ff03324e903eb01a715ccf357df56d66224e61952fd6615d86490ebefb3285",
+    "url": "https://conda.anaconda.org/conda-forge/win-64/krb5-1.22.2-h719d79b_2.conda"
+  },
+  {
+    "name": "libxml2-16",
+    "version": "2.15.4",
+    "file": "libxml2-16-2.15.4-h692994f_1.conda",
+    "subdir": "win-64",
+    "sha256": "cc29c32dc77e6654af4f0e48c8b7ac055af1d31c7f6264a63681aa53403ee419",
+    "url": "https://conda.anaconda.org/conda-forge/win-64/libxml2-16-2.15.4-h692994f_1.conda"
+  },
+  {
+    "name": "libxml2",
+    "version": "2.15.4",
+    "file": "libxml2-2.15.4-h661ae93_1.conda",
+    "subdir": "win-64",
+    "sha256": "809103c899914d1f9f131a71916ab08fa8f633f99c2492a0f6e3267e9d9264d8",
+    "url": "https://conda.anaconda.org/conda-forge/win-64/libxml2-2.15.4-h661ae93_1.conda"
+  },
+  {
+    "name": "postgresql",
+    "version": "16.15",
+    "file": "postgresql-16.15-he837cf3_0.conda",
+    "subdir": "win-64",
+    "sha256": "4196f32d39459af329869c376fc616f6505af090cc63f713adb2a182033be14a",
+    "url": "https://conda.anaconda.org/conda-forge/win-64/postgresql-16.15-he837cf3_0.conda"
+  },
+  {
+    "name": "ucrt",
+    "version": "10.0.26100.0",
+    "file": "ucrt-10.0.26100.0-h57928b3_0.conda",
+    "subdir": "win-64",
+    "sha256": "3005729dce6f3d3f5ec91dfc49fc75a0095f9cd23bab49efb899657297ac91a5",
+    "url": "https://conda.anaconda.org/conda-forge/win-64/ucrt-10.0.26100.0-h57928b3_0.conda"
+  },
+  {
+    "name": "libpq",
+    "version": "16.15",
+    "file": "libpq-16.15-h43e12c5_0.conda",
+    "subdir": "win-64",
+    "sha256": "888a85aae50559ed390d8f1dd78ec708ca8f8a854327c795e2656a1de6ad850d",
+    "url": "https://conda.anaconda.org/conda-forge/win-64/libpq-16.15-h43e12c5_0.conda"
+  },
+  {
+    "name": "ca-certificates",
+    "version": "2026.10.23",
+    "file": "ca-certificates-2026.10.23-h4c7d964_0.conda",
+    "subdir": "noarch",
+    "sha256": "f1d280d2618de987204102090e83733089c092dc2dd45686fd3dcbe809034f6a",
+    "url": "https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.10.23-h4c7d964_0.conda"
+  },
+  {
+    "name": "pgvector",
+    "version": "0.8.6",
+    "file": "pgvector-0.8.6-h2466b09_0.conda",
+    "subdir": "win-64",
+    "sha256": "5730998991a2b7349c4253ed7881f339bd43d005949b655edc616cca8caf21dd",
+    "url": "https://conda.anaconda.org/conda-forge/win-64/pgvector-0.8.6-h2466b09_0.conda"
+  },
+  {
+    "name": "libzlib",
+    "version": "1.3.2",
+    "file": "libzlib-1.3.2-hfd05255_3.conda",
+    "subdir": "win-64",
+    "sha256": "0629c2cc0404d3bb29d6baa7b4ba62da80797015e86de050db81ea5a07050527",
+    "url": "https://conda.anaconda.org/conda-forge/win-64/libzlib-1.3.2-hfd05255_3.conda"
+  },
+  {
+    "name": "liblzma",
+    "version": "5.8.3",
+    "file": "liblzma-5.8.3-hfd05255_1.conda",
+    "subdir": "win-64",
+    "sha256": "d36c4a1e1f80fd08e18a407e03622ff2f34dfdd022da6488ad19603dea19e6d5",
+    "url": "https://conda.anaconda.org/conda-forge/win-64/liblzma-5.8.3-hfd05255_1.conda"
+  }
+]

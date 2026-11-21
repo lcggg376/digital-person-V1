@@ -137,6 +137,7 @@ class TestSocket implements WebSocketChannel {
     DemoController demo,
     String event, [
     Map<String, dynamic> payload = const {},
+    String? turnId,
   ]) {
     incoming.add(
       jsonEncode({
@@ -145,7 +146,7 @@ class TestSocket implements WebSocketChannel {
         'event': event,
         'session_id': 'session',
         'conversation_id': demo.conversation,
-        'turn_id': demo.turn,
+        'turn_id': turnId ?? demo.turn,
         'payload': {
           if (event == 'session.ready') 'capabilities': ['sentence_cues'],
           ...payload,
@@ -538,6 +539,25 @@ void main() {
     expect(recorder.starts, 1);
     expect(demo.gated, isTrue);
   });
+
+  test(
+    'retiring a temporary conversation preserves a previous generation failure',
+    () async {
+      demo = DemoController(
+        recorder: recorder,
+        client: MockClient(
+          (_) async => http.Response('{"error":{"message":"服务暂不可用"}}', 503),
+        ),
+      );
+      await demo.sendText('失败的问题');
+
+      expect(await demo.retire(), isTrue);
+
+      final question = demo.messages.single;
+      expect(question['generation_status'], 'failed');
+      expect(question['generation_error'], contains('服务暂不可用'));
+    },
+  );
 
   test(
     'stop preserves voice intent but waits for cleanup and permission recheck',

@@ -1,0 +1,139 @@
+from dataclasses import replace
+from io import BytesIO
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+from test_knowledge_repository import repository as repository
+
+from app.knowledge import api
+from app.knowledge.api import KnowledgeService
+from app.knowledge.files import KnowledgeFiles
+from app.knowledge.worker import DocumentWorker
+from app.main import create_app
+
+
+def test_upload_query_preview_metadata_and_confirmed_deletion(repository, tmp_path):
+    application = create_app()
+    files = KnowledgeFiles(tmp_path)
+    application.state.knowledge_service = KnowledgeService(repository, files)
+    client = TestClient(application)
+    base = "/api/v1/knowledge"
+    capability = client.get(base + "/capabilities")
+    assert capability.status_code == 200
+    assert capability.headers["cache-control"] == "no-store"
+    key = str(uuid4())
+    payload = "# 生物\n\n细胞膜控制物质进出细胞。".encode()
+    response = client.post(
+        base + "/documents",
+        data={"requestId": key},
+        files={"file": ("生物.md", BytesIO(payload), "text/markdown")},
+    )
+    assert response.status_code == 201, response.text
+    document = response.json()
+    assert document["status"] == "queued"
+    assert document["file_size"] == len(payload)
+    assert client.get(base + "/imports/" + key).json()["id"] == document["id"]
+    again = client.post(
+        base + "/documents",
+        data={"requestId": key},
+        files={"file": ("生物.md", payload, "text/markdown")},
+    )
+    assert again.json()["id"] == document["id"]
+    assert DocumentWorker(repository, files).run_once()
+    detail = client.get(base + "/documents/" + document["id"]).json()
+    assert detail["status"] == "ready"
+    assert detail["stage"] == "ready"
+    assert detail["job_id"] == document["job_id"]
+    assert detail["active_parse_version"]
+    assert (
+        client.patch(
+            base + "/documents/" + document["id"],
+            json={"display_name": "细胞结构", "subject": "生物"},
+        ).status_code
+        == 200
+    )
+    listing = client.get(base + "/documents", params={"subject": "生物"}).json()
+    assert listing["total"] == 1
+    assert listing["items"][0]["display_name"] == "细胞结构"
+    content = client.get(base + "/documents/" + document["id"] + "/content").json()
+    assert content["items"][1]["locator"]["heading_path"] == ["生物"]
+    assert "text" not in listing["items"][0]
+    assert "sha256" not in listing["items"][0]
+    assert client.delete(base + "/documents/" + document["id"]).status_code == 200
+    assert client.get(base + "/documents/" + document["id"] + "/content").status_code == 404
+    assert (
+        client.get(base + "/documents/" + document["id"] + "/deletion").json()["cleanup_pending"]
+        is False
+    )
+
+
+def test_invalid_file_and_body_budget_are_rejected_with_safe_errors(repository, tmp_path):
+    application = create_app()
+    application.state.knowledge_service = KnowledgeService(repository, KnowledgeFiles(tmp_path))
+    client = TestClient(application)
+    base = "/api/v1/knowledge"
+    response = client.post(
+        base + "/documents",
+        data={"requestId": str(uuid4())},
+        files={"file": ("fake.pdf", b"not a pdf", "application/pdf")},
+    )
+    assert response.status_code == 400
+    assert "error" in response.json()
+    assert response.headers["cache-control"] == "no-store"
+    assert client.get(base + "/documents").json()["total"] == 0
+    response = client.post(
+        base + "/documents",
+        content=b"x",
+        headers={"content-length": "999999999", "content-type": "application/octet-stream"},
+    )
+    assert response.status_code == 413
+
+
+def test_chunked_upload_limit_uses_same_error_contract_without_accepting_file(
+    repository, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(api, "LIMITS", replace(api.LIMITS, file_bytes=64))
+    application = create_app()
+    application.state.knowledge_service = KnowledgeService(repository, KnowledgeFiles(tmp_path))
+    client = TestClient(application)
+    boundary = "testboundary"
+
+    def chunks():
+        yield (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+            'filename="sample.md"\r\n\r\n'
+        ).encode()
+        yield b"a" * 70000
+        yield f"\r\n--{boundary}--\r\n".encode()
+
+    response = client.post(
+        "/api/v1/knowledge/documents",
+        content=chunks(),
+        headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+    )
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "FILE_TOO_LARGE"
+    assert repository.list_documents()["total"] == 0
+
+
+def test_knowledge_unavailable_does_not_block_chat_or_websocket(monkeypatch):
+    import httpx2 as httpx
+    from test_demo import client_with, question
+    from test_realtime import command
+
+    from app.knowledge.repository import KnowledgeError
+
+    def unavailable():
+        raise KnowledgeError("KNOWLEDGE_STORAGE", "本机资料数据库暂不可用", 503)
+
+    monkeypatch.setattr(api, "project_connection", unavailable)
+    with client_with(
+        lambda request: httpx.Response(
+            200, json={"choices": [{"message": {"content": "普通聊天正常"}}]}
+        )
+    ) as client:
+        assert not client.get("/api/v1/knowledge/capabilities").json()["status"]["database"]
+        assert client.post("/api/v1/chat/respond", json=question()).status_code == 200
+        with client.websocket_connect("/api/v1/realtime") as socket:
+            socket.send_json(command("session.init", str(uuid4())))
+            assert socket.receive_json()["event"] == "session.ready"
