@@ -7,6 +7,7 @@ import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
@@ -17,6 +18,7 @@ from starlette.formparsers import MultiPartException
 
 from app.knowledge.files import KnowledgeFiles
 from app.knowledge.limits import LIMITS
+from app.knowledge.organization_store import OrganizationStore
 from app.knowledge.parsing import validate_docx
 from app.knowledge.repository import KnowledgeError, KnowledgeRepository, project_connection
 
@@ -366,3 +368,65 @@ def deletion(identity: UUID, current=Depends(service)):
 @router.post("/documents/{identity}/cleanup")
 def cleanup(identity: UUID, current=Depends(service)):
     return current.cleanup(identity)
+
+
+class OrganizationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: UUID
+    chapter_id: UUID | None = None
+
+
+class OrganizationClassification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    subject: str = Field(default="", max_length=100)
+    course: str = Field(default="", max_length=100)
+    topic: str = Field(default="", max_length=100)
+
+
+class OrganizationRelation(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    type: Literal["prerequisite", "contains", "related"]
+    from_id: UUID = Field(alias="from")
+    to: UUID
+
+
+class OrganizationReview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["accept", "edit", "reject"]
+    title: str = Field(default="", max_length=240)
+    body: str = Field(default="", max_length=12000)
+    classification: OrganizationClassification | None = None
+    relation: OrganizationRelation | None = None
+    personal_note: str = Field(default="", max_length=12000)
+    evidence_ids: list[UUID] = Field(default_factory=list, max_length=5000)
+
+
+@router.get("/organization")
+def organization_documents(current=Depends(service)):
+    return OrganizationStore(current.repository).list_documents()
+
+
+@router.get("/organization/{identity}")
+def organization_detail(identity: UUID, current=Depends(service)):
+    return OrganizationStore(current.repository).detail(identity)
+
+
+@router.post("/organization/{identity}/jobs", status_code=202)
+def start_organization(identity: UUID, values: OrganizationRequest, current=Depends(service)):
+    return OrganizationStore(current.repository).enqueue(
+        identity, values.chapter_id, values.request_id
+    )
+
+
+@router.get("/organization/{identity}/jobs/{job_id}")
+def organization_job(identity: UUID, job_id: UUID, current=Depends(service)):
+    return OrganizationStore(current.repository).job_status(identity, job_id)
+
+
+@router.patch("/organization/{identity}/suggestions/{suggestion_id}")
+def review_organization(
+    identity: UUID, suggestion_id: UUID, values: OrganizationReview, current=Depends(service)
+):
+    return OrganizationStore(current.repository).review(
+        identity, suggestion_id, values.model_dump(mode="json", exclude_unset=True, by_alias=True)
+    )

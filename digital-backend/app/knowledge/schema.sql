@@ -45,3 +45,47 @@ CREATE TABLE IF NOT EXISTS worker_runs (
     owner UUID PRIMARY KEY, started_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), state TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS organization_jobs (
+    id UUID PRIMARY KEY, document_id UUID NOT NULL REFERENCES documents(id),
+    parse_version UUID NOT NULL, chapter_id UUID,
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','succeeded','failed')),
+    owner UUID, lease_until TIMESTAMPTZ, message TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX IF NOT EXISTS organization_jobs_queue
+    ON organization_jobs(created_at) WHERE status='queued';
+CREATE INDEX IF NOT EXISTS organization_jobs_document
+    ON organization_jobs(document_id,created_at DESC);
+CREATE TABLE IF NOT EXISTS organization_suggestions (
+    id UUID PRIMARY KEY, document_id UUID NOT NULL REFERENCES documents(id),
+    parse_version UUID NOT NULL, fingerprint TEXT NOT NULL, chapter_id UUID,
+    kind TEXT NOT NULL CHECK (kind IN ('chapter','summary','point','relation','classification')),
+    title TEXT NOT NULL, body TEXT NOT NULL, classification JSONB, relation JSONB,
+    sources JSONB NOT NULL, personal_note TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','rejected')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE (document_id,fingerprint)
+);
+ALTER TABLE organization_suggestions ADD COLUMN IF NOT EXISTS reviewed_chapter_ids UUID[];
+CREATE TABLE IF NOT EXISTS organization_scope_suggestions (
+    document_id UUID NOT NULL REFERENCES documents(id), chapter_key TEXT NOT NULL,
+    suggestion_id UUID NOT NULL REFERENCES organization_suggestions(id) ON DELETE CASCADE,
+    PRIMARY KEY (document_id,chapter_key,suggestion_id)
+);
+ALTER TABLE organization_scope_suggestions ADD COLUMN IF NOT EXISTS chapter_ids UUID[];
+CREATE INDEX IF NOT EXISTS organization_suggestion_scopes
+    ON organization_scope_suggestions(suggestion_id);
+-- Legacy rows only stored one chapter on the suggestion. Chapter jobs also
+-- recorded their original chapter on the scope, which recovers shared links.
+UPDATE organization_scope_suggestions p SET chapter_ids=array_remove(
+    ARRAY[COALESCE(NULLIF(p.chapter_key, '')::uuid, s.chapter_id)], NULL
+)
+FROM organization_suggestions s WHERE s.id=p.suggestion_id AND p.chapter_ids IS NULL;
+UPDATE organization_suggestions s SET reviewed_chapter_ids=ARRAY(
+    SELECT DISTINCT c.id FROM (
+        SELECT s.chapter_id AS id
+        UNION ALL
+        SELECT unnest(p.chapter_ids) FROM organization_scope_suggestions p WHERE p.suggestion_id=s.id
+    ) c WHERE c.id IS NOT NULL ORDER BY c.id
+)
+WHERE s.status='accepted' AND s.reviewed_chapter_ids IS NULL;

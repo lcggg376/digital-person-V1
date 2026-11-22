@@ -61,17 +61,20 @@ def _json_message(mimo, response):
         raise DemoError("UPSTREAM_INVALID", "资料问答结果格式无效，请重试", 502, True) from exc
 
 
-async def _call_json(mimo, system, payload):
-    response = await mimo.call(
-        {
-            "model": mimo.settings.mimo_chat_model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-            ],
-            "max_completion_tokens": 4096,
-        }
-    )
+async def _call_json(mimo, system, payload, *, disable_thinking=False, temperature=None):
+    body = {
+        "model": mimo.settings.mimo_chat_model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ],
+        "max_completion_tokens": 4096,
+    }
+    if disable_thinking:
+        body["thinking"] = {"type": "disabled"}
+    if temperature is not None:
+        body["temperature"] = temperature
+    response = await mimo.call(body)
     return _json_message(mimo, response)
 
 

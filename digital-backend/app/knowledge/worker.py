@@ -1,14 +1,20 @@
 """Independent local document worker; API processes never perform inference."""
 
+import asyncio
 import json
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from uuid import uuid4
 
+from app.core.config import Settings
+from app.demo import MiMo
 from app.knowledge.files import KnowledgeFiles
 from app.knowledge.limits import LIMITS
+from app.knowledge.organization_store import OrganizationStore
+from app.knowledge.organization_worker import OrganizationWorker
 from app.knowledge.process_budget import terminate_with_parent
 from app.knowledge.repository import (
     PROJECT_ROOT,
@@ -138,7 +144,15 @@ def main():
     repository = KnowledgeRepository(project_connection())
     repository.migrate()
     worker = DocumentWorker(repository, KnowledgeFiles())
-    print("资料 Worker 已启动（并发 1，本机解析与向量化）", flush=True)
+    stop = threading.Event()
+    organization = OrganizationWorker(OrganizationStore(repository), MiMo(Settings()))
+    organizer = threading.Thread(
+        target=lambda: asyncio.run(organization.run(stop)),
+        name="knowledge-organization",
+        daemon=True,
+    )
+    organizer.start()
+    print("资料 Worker 已启动（本机解析、向量化及按需整理）", flush=True)
     try:
         while True:
             try:
@@ -150,6 +164,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        stop.set()
         try:
             repository.worker_heartbeat(worker.owner, "stopped")
         except KnowledgeError:
