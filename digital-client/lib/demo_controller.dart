@@ -71,6 +71,7 @@ class DemoController extends ChangeNotifier {
   Map<String, String>? _synthesis;
   Future<void>? _speechCancellation;
   List<_SpeechCue> _cues = [];
+  final List<String> _remainingReadSegments = [];
   dynamic _incomingCues;
   String _incomingSpeechText = '';
   String status = '安静待机', error = '', subtitle = '';
@@ -84,6 +85,7 @@ class DemoController extends ChangeNotifier {
   bool _discardTurnAudio = false;
   bool _turnAudioStarted = false;
   bool _awaitCapture = false;
+  bool _supportsDocumentQa = false;
   Object? _openingVoice;
   int seq = 0, frameSeq = 0, audioSeq = 0, expectedBytes = 0, epoch = 0;
   int _serverSeq = 0;
@@ -94,7 +96,13 @@ class DemoController extends ChangeNotifier {
   int _sampleOffset = 0, _sampleRate = 16000, _channels = 1, _sampleLength = 0;
 
   List<Map<String, String>> get history {
-    if (journal != null) return validContext(journal!.records, conversation);
+    if (journal != null) {
+      return validContext(
+        journal!.records,
+        conversation,
+        scopeEpoch: journal!.scopeEpoch,
+      );
+    }
     final result = <Map<String, String>>[];
     Map<String, String>? question;
     for (final message in messages) {
@@ -127,14 +135,18 @@ class DemoController extends ChangeNotifier {
     if (!_closed) notifyListeners();
   }
 
-  Future<http.Response> _post(String path, Map<String, dynamic> body) async {
+  Future<http.Response> _post(
+    String path,
+    Map<String, dynamic> body, {
+    Duration? timeout,
+  }) async {
     final response = await client
         .post(
           Uri.parse('$api/api/v1/$path'),
           headers: {'Content-Type': 'application/json'},
           body: jsonEncode(body),
         )
-        .timeout(requestTimeout);
+        .timeout(timeout ?? requestTimeout);
     if (response.statusCode != 200) {
       throw Exception(
         jsonDecode(utf8.decode(response.bodyBytes))['error']['message'],
@@ -148,6 +160,9 @@ class DemoController extends ChangeNotifier {
     GenerationStatus status, {
     String? answer,
     String? reason,
+    List<Map<String, dynamic>>? citations,
+    List<Map<String, dynamic>>? segments,
+    String? speechText,
   }) async {
     if (id == null) return;
     final question = messages
@@ -165,10 +180,37 @@ class DemoController extends ChangeNotifier {
       question.remove('pending');
       messages.add({'role': 'assistant', 'content': answer!, 'turn_id': id});
     }
-    await journal?.finish(id, status, answer: answer, reason: reason);
+    await journal?.finish(
+      id,
+      status,
+      answer: answer,
+      reason: reason,
+      citations: citations,
+      segments: segments,
+      speechText: speechText,
+    );
   }
 
-  Future<void> sendText(String text) async {
+  Future<bool> _checkScope(int current) async {
+    final scope = journal?.scope;
+    if (scope == null) return true;
+    final scopeEpoch = journal!.scopeEpoch;
+    try {
+      final response = await _post('knowledge/scopes/validate', scope);
+      final value = jsonDecode(utf8.decode(response.bodyBytes));
+      if (value is! Map || value['valid'] != true) throw Exception('资料状态暂不可确认');
+      return !_closed && current == epoch && journal!.scopeEpoch == scopeEpoch;
+    } catch (e) {
+      if (!_closed && current == epoch) {
+        error = '资料范围不可用，请重选或稍后重试：$e';
+        status = '资料状态需要确认';
+        changed();
+      }
+      return false;
+    }
+  }
+
+  Future<void> sendText(String text, {VoidCallback? onAccepted}) async {
     if (!writable || inLibrary || busy || text.trim().isEmpty) return;
     if (text.trim().length > 4000) {
       error = '问题最多4000字';
@@ -178,10 +220,21 @@ class DemoController extends ChangeNotifier {
     final current = ++epoch;
     final autoSpeak = textAutoSpeak && audioAvailable;
     busy = true;
+    if (journal?.scope != null) status = '正在确认资料范围';
+    error = '';
+    changed();
+    if (!await _checkScope(current)) {
+      if (current == epoch && !_closed) {
+        busy = false;
+        changed();
+      }
+      return;
+    }
     await closeVoice();
     if (_closed || current != epoch) return;
+    onAccepted?.call();
     busy = true;
-    status = '正在思考';
+    status = journal?.scope == null ? '正在思考' : '正在检索资料并生成回答';
     error = '';
     changed();
     final past = history;
@@ -212,20 +265,38 @@ class DemoController extends ChangeNotifier {
         'turn_id': requestTurn,
         'user_text': text.trim(),
         'history': past,
-      });
+        if (journal?.scope != null) 'scope': journal!.scope,
+      }, timeout: journal?.scope == null ? null : const Duration(seconds: 180));
       if (current != epoch || _closed) return;
-      final answer =
-          jsonDecode(utf8.decode(response.bodyBytes))['assistant_text']
-              as String;
+      final result = jsonDecode(utf8.decode(response.bodyBytes));
+      final answer = result['assistant_text'] as String;
+      if (journal?.scope != null &&
+          (result['citations'] is! List || result['speech_text'] is! String)) {
+        throw Exception('请更新本机服务以支持资料问答');
+      }
+      final citations = result['citations'] is List
+          ? List<Map<String, dynamic>>.from(result['citations'])
+          : <Map<String, dynamic>>[];
       _httpTurn = null;
       await _finishTurn(
         requestTurn,
         GenerationStatus.completed,
         answer: answer,
+        citations: citations,
+        segments: result['segments'] is List
+            ? List<Map<String, dynamic>>.from(result['segments'])
+            : null,
+        speechText: result['speech_text'] as String?,
       );
       if (current != epoch || _closed) return;
       status = '安静待机';
-      if (autoSpeak) await _render(answer, requestTurn, current);
+      if (autoSpeak) {
+        await _render(
+          result['speech_text'] as String? ?? answer,
+          requestTurn,
+          current,
+        );
+      }
     } catch (e) {
       if (current == epoch) {
         await _finishTurn(requestTurn, GenerationStatus.failed, reason: '$e');
@@ -254,7 +325,24 @@ class DemoController extends ChangeNotifier {
     busy = true;
     await closeVoice();
     if (_closed || current != epoch) return;
-    await _render(text, _uuid.v4(), current);
+    final characters = text.trim().runes.toList();
+    _remainingReadSegments.clear();
+    var start = 0;
+    var punctuation = 0;
+    for (var index = 0; index < characters.length; index++) {
+      if ('。！？!?.'.runes.contains(characters[index])) punctuation++;
+      if (index - start + 1 == 3800 || punctuation == 50) {
+        final part = String.fromCharCodes(characters.sublist(start, index + 1));
+        if (part.trim().isNotEmpty) _remainingReadSegments.add(part);
+        start = index + 1;
+        punctuation = 0;
+      }
+    }
+    if (start < characters.length) {
+      final part = String.fromCharCodes(characters.sublist(start));
+      if (part.trim().isNotEmpty) _remainingReadSegments.add(part);
+    }
+    await _render(_remainingReadSegments.removeAt(0), _uuid.v4(), current);
   }
 
   Future<void> _render(String text, String requestTurn, int current) async {
@@ -387,6 +475,13 @@ class DemoController extends ChangeNotifier {
     changed();
     WebSocketChannel? openingChannel;
     try {
+      if (!await _checkScope(current)) {
+        if (isCurrent()) {
+          busy = false;
+          changed();
+        }
+        return;
+      }
       final permission = await recorder.hasPermission();
       if (!isCurrent()) return;
       if (!permission) throw Exception('麦克风权限未授予，可改用文字');
@@ -418,7 +513,7 @@ class DemoController extends ChangeNotifier {
             );
         voiceOn = true;
         command('session.init', {
-          'capabilities': ['sentence_cues'],
+          'capabilities': ['sentence_cues', 'document_qa'],
         });
       } else {
         voiceOn = true;
@@ -450,6 +545,10 @@ class DemoController extends ChangeNotifier {
 
   Future<void> _startTurn() async {
     if (!voiceOn || !foreground || _closed) return;
+    if (journal?.scope != null && !_supportsDocumentQa) {
+      await fail('请更新本机服务以支持资料语音问答');
+      return;
+    }
     turn = _uuid.v4();
     _libraryTurn = null;
     frameSeq = 0;
@@ -462,7 +561,10 @@ class DemoController extends ChangeNotifier {
     _awaitCapture = true;
     outputAudio = BytesBuilder(copy: false);
     audioSeq = expectedBytes = 0;
-    command('voice.start', {'history': history});
+    command('voice.start', {
+      'history': history,
+      if (journal?.scope != null) 'scope': journal!.scope,
+    });
   }
 
   Future<void> _capture() => _captureStarting ??= _captureImpl().whenComplete(
@@ -586,6 +688,13 @@ class DemoController extends ChangeNotifier {
         await fail('请更新本机服务以支持逐句字幕，可继续文字交流');
         return;
       }
+      _supportsDocumentQa = (payload['capabilities'] as List).contains(
+        'document_qa',
+      );
+      if (journal?.scope != null && !_supportsDocumentQa) {
+        await fail('请更新本机服务以支持资料语音问答');
+        return;
+      }
       session = data['session_id'];
       await _startTurn();
       return;
@@ -617,6 +726,7 @@ class DemoController extends ChangeNotifier {
         break;
       case 'asr.final':
         if ((payload['text'] as String).trim().isEmpty) break;
+        if (journal?.scope != null) status = '正在检索资料并生成回答';
         if (messages.any((m) => m['role'] == 'user' && m['turn_id'] == turn))
           break;
         messages.add({
@@ -630,11 +740,22 @@ class DemoController extends ChangeNotifier {
         unawaited(journal?.begin(turn!, payload['text'], TurnSource.voice));
         break;
       case 'llm.done':
+        if (journal?.scope != null && payload['citations'] is! List) {
+          await fail('本机服务未返回资料出处');
+          return;
+        }
         unawaited(
           _finishTurn(
             turn,
             GenerationStatus.completed,
             answer: payload['text'],
+            citations: payload['citations'] is List
+                ? List<Map<String, dynamic>>.from(payload['citations'])
+                : null,
+            segments: payload['segments'] is List
+                ? List<Map<String, dynamic>>.from(payload['segments'])
+                : null,
+            speechText: payload['speech_text'] as String?,
           ),
         );
         _stopLibraryPlayback();
@@ -772,6 +893,10 @@ class DemoController extends ChangeNotifier {
     subtitle = '';
     await _stopPlayback();
     if (_closed || current != epoch) return;
+    if (_remainingReadSegments.isNotEmpty) {
+      await _render(_remainingReadSegments.removeAt(0), _uuid.v4(), current);
+      return;
+    }
     if (turn != null) {
       _waitingCompletion = true;
       command('playback.finished');
@@ -813,6 +938,7 @@ class DemoController extends ChangeNotifier {
 
   /// Browsing documents stops audio but preserves the accepted answer in this runtime.
   Future<void> enterLibrary() async {
+    _remainingReadSegments.clear();
     inLibrary = true;
     _silencedEpoch = epoch;
     // voice.stop discards a capture, but the server may already have accepted
@@ -881,6 +1007,7 @@ class DemoController extends ChangeNotifier {
   }
 
   Future<void> stop() async {
+    _remainingReadSegments.clear();
     epoch++;
     unawaited(
       _finishTurn(_httpTurn ?? turn, GenerationStatus.cancelled, reason: '已取消'),
@@ -1011,6 +1138,7 @@ class DemoController extends ChangeNotifier {
 
   Future<void> fail(String message) async {
     if (_closed) return;
+    _remainingReadSegments.clear();
     unawaited(
       _finishTurn(_httpTurn ?? turn, GenerationStatus.failed, reason: message),
     );

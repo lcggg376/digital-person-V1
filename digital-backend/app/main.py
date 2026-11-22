@@ -9,6 +9,7 @@ from app.api.router import api_router
 from app.core.config import Settings
 from app.demo import DemoError, MiMo
 from app.demo import router as demo_router
+from app.knowledge.active_turns import ActiveTurns
 from app.knowledge.api import KnowledgeBodyLimit
 from app.knowledge.api import router as knowledge_router
 from app.realtime import router as realtime_router
@@ -26,6 +27,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.speech_finished = OrderedDict()
     application.state.voice_factory = VoiceInput
     application.state.knowledge_service = None
+    application.state.qa_registry = ActiveTurns()
     application.add_middleware(KnowledgeBodyLimit)
 
     @application.exception_handler(DemoError)

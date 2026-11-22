@@ -11,14 +11,21 @@ class ConversationJournal {
     required this.owner,
     required this.revision,
     required List<TurnRecord> restored,
+    this.scope,
+    this.learningTopic,
+    this.scopeEpoch = 0,
   }) : records = List.of(restored);
   final ConversationRepository repository;
   final String conversationId, owner;
   int revision;
+  Map<String, dynamic>? scope;
+  String? learningTopic;
+  int scopeEpoch;
   final List<TurnRecord> records;
   final Map<String, TurnRecord> _unsaved = {};
   final List<TurnRecord> _localCopies = [];
   Future<void>? _saving;
+  bool _contextChanging = false;
   void Function()? onChanged;
   String _saveError = '';
   bool conflicted = false;
@@ -34,7 +41,13 @@ class ConversationJournal {
     await _saving;
   }
 
-  void reload(int storedRevision, List<TurnRecord> restored) {
+  void reload(
+    int storedRevision,
+    List<TurnRecord> restored, {
+    Map<String, dynamic>? storedScope,
+    String? storedTopic,
+    int storedScopeEpoch = 0,
+  }) {
     final pendingWrites = _unsaved.values.toList();
     final storedById = {for (final turn in restored) turn.id: turn};
     records
@@ -42,6 +55,9 @@ class ConversationJournal {
       ..addAll(restored);
     _unsaved.clear();
     revision = storedRevision;
+    scope = storedScope;
+    learningTopic = storedTopic;
+    scopeEpoch = storedScopeEpoch;
     conflicted = false;
 
     for (final pending in pendingWrites) {
@@ -71,6 +87,9 @@ class ConversationJournal {
   }
 
   Future<void> begin(String id, String text, TurnSource source) {
+    if (_contextChanging) {
+      return Future.error(const ConversationConflict('正在保存资料范围，请稍后再提问'));
+    }
     if (text.trim().isEmpty || records.any((r) => r.id == id))
       return Future.value();
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -83,6 +102,7 @@ class ConversationJournal {
       status: GenerationStatus.pending,
       createdAt: now,
       updatedAt: now,
+      scopeEpoch: scopeEpoch,
     );
     records.add(record);
     return _queue(record);
@@ -93,6 +113,9 @@ class ConversationJournal {
     GenerationStatus status, {
     String? answer,
     String? reason,
+    List<Map<String, dynamic>>? citations,
+    List<Map<String, dynamic>>? segments,
+    String? speechText,
   }) {
     final index = records.indexWhere((r) => r.id == id);
     if (index < 0 || records[index].status != GenerationStatus.pending)
@@ -101,6 +124,9 @@ class ConversationJournal {
       status,
       answer: answer,
       reason: reason,
+      citations: citations,
+      segments: segments,
+      speechText: speechText,
       at: DateTime.now().millisecondsSinceEpoch,
     );
     records[index] = record;
@@ -111,6 +137,57 @@ class ConversationJournal {
     _unsaved[record.id] = record;
     onChanged?.call();
     return retry();
+  }
+
+  Future<void> changeScope(Map<String, dynamic>? value) async {
+    if (_contextChanging) throw const ConversationConflict('正在保存资料范围');
+    _contextChanging = true;
+    try {
+      await waitForSave();
+      if (hasUnsaved ||
+          records.any((record) => record.status == GenerationStatus.pending)) {
+        throw const ConversationConflict('请先结束当前问答并保存消息');
+      }
+      final nextEpoch = scopeEpoch + 1;
+      revision = await repository.updateContext(
+        conversationId,
+        owner,
+        revision,
+        scope: value,
+        learningTopic: learningTopic,
+        scopeEpoch: nextEpoch,
+      );
+      scope = value;
+      scopeEpoch = nextEpoch;
+      onChanged?.call();
+    } finally {
+      _contextChanging = false;
+    }
+  }
+
+  Future<void> setLearningTopic(String? value) async {
+    if (_contextChanging) throw const ConversationConflict('正在保存资料范围');
+    _contextChanging = true;
+    try {
+      await waitForSave();
+      if (hasUnsaved ||
+          records.any((record) => record.status == GenerationStatus.pending)) {
+        throw const ConversationConflict('请先结束当前问答并保存消息');
+      }
+      final topic = value?.trim();
+      revision = await repository.updateContext(
+        conversationId,
+        owner,
+        revision,
+        scope: scope,
+        learningTopic: topic == null || topic.isEmpty ? null : topic,
+        scopeEpoch: scopeEpoch,
+      );
+      learningTopic = topic == null || topic.isEmpty ? null : topic;
+      onChanged?.call();
+    } finally {
+      _contextChanging = false;
+    }
   }
 
   Future<void> retry() =>

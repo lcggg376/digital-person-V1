@@ -12,6 +12,8 @@ import 'conversations/models.dart';
 import 'conversations/repository.dart';
 import 'library/controller.dart';
 import 'library/page.dart';
+import 'library/scope_dialog.dart';
+import 'library/source_answer.dart';
 import 'conversations/open_stub.dart'
     if (dart.library.js_interop) 'conversations/open_web.dart'
     as storage;
@@ -30,10 +32,12 @@ class DemoPage extends StatefulWidget {
     this.controller,
     this.preferences,
     this.coordinator,
+    this.library,
   });
   final DemoController? controller;
   final CompanionPreferences? preferences;
   final ConversationCoordinator? coordinator;
+  final LibraryController? library;
 
   @override
   State<DemoPage> createState() => _DemoPageState();
@@ -56,6 +60,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   bool exchangeCollapsed = false;
   late final LibraryController library;
   bool libraryOpen = false;
+  int scopeStatusRevision = 0;
   bool get managesConversations =>
       widget.controller == null || widget.coordinator != null;
 
@@ -63,7 +68,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     demo = widget.controller ?? DemoController();
-    library = LibraryController(api: demo.api);
+    library = widget.library ?? LibraryController(api: demo.api);
     placeholder = demo;
     preferences = widget.preferences ?? CompanionPreferences();
     demo.audioAvailable = ![
@@ -165,7 +170,10 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   void closeLibrary() {
     library.pause();
     demo.leaveLibrary();
-    setState(() => libraryOpen = false);
+    setState(() {
+      libraryOpen = false;
+      scopeStatusRevision++;
+    });
   }
 
   void preferencesChanged() {
@@ -222,7 +230,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
-    library.dispose();
+    if (widget.library == null) library.dispose();
     WidgetsBinding.instance.removeObserver(this);
     preferences.removeListener(preferencesChanged);
     if (widget.preferences == null) preferences.dispose();
@@ -350,8 +358,16 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
         input.text.trim().isEmpty)
       return;
     final text = input.text;
-    input.clear();
-    unawaited(demo.sendText(text));
+    final runtime = demo;
+    unawaited(
+      runtime.sendText(
+        text,
+        onAccepted: () {
+          if (mounted && identical(runtime, demo) && input.text == text)
+            input.clear();
+        },
+      ),
+    );
   }
 
   Widget action(String tooltip, IconData icon, VoidCallback? onPressed) =>
@@ -605,6 +621,81 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     };
   }
 
+  Future<void> changeScope(Map<String, dynamic>? scope) async {
+    final runtime = demo;
+    final journal = runtime.journal;
+    if (journal == null || !runtime.writable) return;
+    runtime.writable = false;
+    try {
+      await runtime.closeVoice();
+      await runtime.stop();
+      await journal.waitForSave();
+      if (runtime.busy || runtime.cleanupError.isNotEmpty) {
+        throw StateError('当前话轮尚未完成清理');
+      }
+      await journal.changeScope(scope);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('资料范围未保存：$e')));
+      }
+    } finally {
+      if (!journal.conflicted && identical(runtime, demo))
+        runtime.writable = true;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> selectScope() async {
+    final runtime = demo;
+    final scope = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (_) => ScopeDialog(library: library),
+    );
+    if (!mounted || scope == null || !identical(runtime, demo)) return;
+    await changeScope(scope);
+  }
+
+  Future<void> editLearningTopic() async {
+    final runtime = demo;
+    final journal = runtime.journal;
+    if (journal == null || !runtime.writable) return;
+    final controller = TextEditingController(text: journal.learningTopic ?? '');
+    final result = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('学习主题'),
+        content: TextField(
+          controller: controller,
+          maxLength: 200,
+          decoration: const InputDecoration(hintText: '可选'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, controller.text),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (!mounted || result == null || !identical(runtime, demo)) return;
+    try {
+      await journal.setLearningTopic(
+        result.trim().isEmpty ? null : result.trim(),
+      );
+    } catch (e) {
+      if (mounted)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('学习主题未保存：$e')));
+    }
+    if (mounted) setState(() {});
+  }
+
   Widget messages() => LayoutBuilder(
     builder: (context, constraints) => Column(
       children: [
@@ -627,6 +718,38 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
               ),
             ],
           ),
+        if (demo.journal != null && constraints.maxHeight >= 180)
+          Wrap(
+            alignment: WrapAlignment.center,
+            children: [
+              TextButton.icon(
+                onPressed: demo.writable ? selectScope : null,
+                icon: const Icon(Icons.library_books_outlined),
+                label: demo.journal!.scope == null
+                    ? const Text('选择资料')
+                    : ScopeSummary(
+                        key: ValueKey(
+                          '${demo.conversation}-${demo.journal!.scopeEpoch}-$scopeStatusRevision',
+                        ),
+                        library: library,
+                        scope: demo.journal!.scope!,
+                      ),
+              ),
+              if (demo.journal!.scope != null)
+                TextButton(
+                  onPressed: demo.writable ? () => changeScope(null) : null,
+                  child: const Text('清除范围'),
+                ),
+              TextButton(
+                onPressed: demo.writable ? editLearningTopic : null,
+                child: Text(
+                  demo.journal!.learningTopic == null
+                      ? '学习主题'
+                      : '主题：${demo.journal!.learningTopic}',
+                ),
+              ),
+            ],
+          ),
         Expanded(child: messageList()),
       ],
     ),
@@ -642,6 +765,11 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
           itemBuilder: (_, index) {
             final message = demo.messages[demo.messages.length - 1 - index];
             final assistant = message['role'] == 'assistant';
+            final record = assistant
+                ? demo.journal?.records
+                      .where((r) => r.id == message['turn_id'])
+                      .firstOrNull
+                : null;
             return Card(
               margin: const EdgeInsets.symmetric(vertical: 4),
               child: Padding(
@@ -654,11 +782,18 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                       style: const TextStyle(fontSize: 12),
                     ),
                     const SizedBox(height: 4),
-                    SelectableText(
-                      '${message['content']}${messageStatus(message)}',
-                      semanticsLabel:
-                          '${message['content']}${messageStatus(message)}',
-                    ),
+                    if (record != null && record.segments.isNotEmpty)
+                      SourceAnswer(
+                        key: ValueKey('${record.id}-$scopeStatusRevision'),
+                        record: record,
+                        library: library,
+                      )
+                    else
+                      SelectableText(
+                        '${message['content']}${messageStatus(message)}',
+                        semanticsLabel:
+                            '${message['content']}${messageStatus(message)}',
+                      ),
                     if (assistant)
                       Align(
                         alignment: Alignment.centerRight,
@@ -667,7 +802,9 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                           Icons.volume_up_outlined,
                           demo.busy || demo.audioBlocked || !demo.audioAvailable
                               ? null
-                              : () => demo.readAnswer(message['content']!),
+                              : () => demo.readAnswer(
+                                  record?.speechText ?? message['content']!,
+                                ),
                         ),
                       ),
                   ],
@@ -701,6 +838,31 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
 
   String exchangeText(Map<String, String> message) =>
       '${message['role'] == 'user' ? '你' : '小七'}：${message['content']}${messageStatus(message, showPending: false)}';
+
+  Widget exchangeItem(Map<String, String> message) {
+    final record = message['role'] == 'assistant'
+        ? demo.journal?.records
+              .where((r) => r.id == message['turn_id'])
+              .firstOrNull
+        : null;
+    if (record != null && record.segments.isNotEmpty) {
+      return Column(
+        key: const ValueKey('current-answer'),
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('小七：', style: exchangeStyle),
+          SourceAnswer(record: record, library: library),
+        ],
+      );
+    }
+    return Text(
+      exchangeText(message),
+      style: exchangeStyle,
+      key: ValueKey(
+        message['role'] == 'user' ? 'current-question' : 'current-answer',
+      ),
+    );
+  }
 
   Widget feedback(double maxHeight) {
     final exchange = currentExchange;
@@ -746,15 +908,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                           children: [
                             for (var i = 0; i < exchange.length; i++) ...[
                               if (i > 0) const SizedBox(height: 6),
-                              Text(
-                                exchangeText(exchange[i]),
-                                style: exchangeStyle,
-                                key: ValueKey(
-                                  exchange[i]['role'] == 'user'
-                                      ? 'current-question'
-                                      : 'current-answer',
-                                ),
-                              ),
+                              exchangeItem(exchange[i]),
                             ],
                           ],
                         ),

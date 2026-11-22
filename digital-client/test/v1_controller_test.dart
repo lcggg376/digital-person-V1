@@ -393,6 +393,7 @@ void main() {
       await demo.toggleVoice();
       expect(socket.commands.single['payload']['capabilities'], [
         'sentence_cues',
+        'document_qa',
       ]);
       socket.event(demo, 'session.ready', {'capabilities': []});
       await fixture.flush();

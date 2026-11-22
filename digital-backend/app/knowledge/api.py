@@ -11,7 +11,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.formparsers import MultiPartException
 
@@ -208,7 +208,7 @@ def capabilities(request: Request):
         "limitations": [
             "仅提取可读取文字，不支持扫描 OCR、图片理解或复杂公式识别",
             "HTML/Markdown 不执行代码、不加载外部资源",
-            "资料可使用表示正文与向量均已准备，本批尚未接入资料问答",
+            "资料可使用表示正文与向量均已准备，可选择用于资料问答",
         ],
     }
 
@@ -262,6 +262,60 @@ def content(
     return current.repository.content(identity, offset=offset, limit=limit, block_id=blockId)
 
 
+class ScopeDocument(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    document_id: UUID
+    parse_version: UUID
+    chapter_id: UUID | None = None
+
+
+class Scope(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    documents: list[ScopeDocument] = Field(min_length=1, max_length=1000)
+
+
+class SourceStatusQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    document_ids: list[UUID] = Field(min_length=1, max_length=1000)
+
+
+@router.post("/sources/status")
+def source_status(query: SourceStatusQuery, current=Depends(service)):
+    with current.repository.transaction() as connection:
+        rows = connection.execute(
+            """SELECT d.id,d.display_name,d.deleted_at,
+            EXISTS (SELECT 1 FROM documents other
+                    WHERE other.id <> d.id AND other.deleted_at IS NULL
+                    AND other.display_name = d.display_name) AS name_collision
+            FROM documents d WHERE d.id = ANY(%s)""",
+            [query.document_ids],
+        ).fetchall()
+    by_id = {row["id"]: row for row in rows}
+    items = []
+    for identity in query.document_ids:
+        row = by_id.get(identity)
+        status = "missing" if row is None else "deleted" if row["deleted_at"] else "available"
+        items.append(
+            {
+                "document_id": identity,
+                "status": status,
+                "display_name": row["display_name"] if row else None,
+                "name_collision": bool(row["name_collision"]) if status == "available" else False,
+            }
+        )
+    return {"items": items}
+
+
+@router.post("/scopes/validate")
+def validate_scope(scope: Scope, current=Depends(service)):
+    return current.repository.validate_scope(scope.model_dump())
+
+
+@router.get("/documents/{identity}/chapters")
+def chapters(identity: UUID, current=Depends(service)):
+    return current.repository.chapters(identity)
+
+
 class Metadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
     display_name: str | None = None
@@ -281,9 +335,20 @@ def retry(identity: UUID, current=Depends(service)):
 
 
 @router.delete("/documents/{identity}")
-def delete(identity: UUID, current=Depends(service)):
-    current.repository.delete(identity)
-    return current.cleanup(identity)
+async def delete(identity: UUID, request: Request, current=Depends(service)):
+    registry = request.app.state.qa_registry
+    async with registry.lock:
+        deletion = asyncio.create_task(run_in_threadpool(current.repository.delete, identity))
+        try:
+            await asyncio.shield(deletion)
+        except asyncio.CancelledError:
+            # The thread can still commit after a client disconnect. Observe its
+            # outcome before releasing the publication lock.
+            await deletion
+            registry.invalidate(identity)
+            raise
+        registry.invalidate(identity)
+    return await run_in_threadpool(current.cleanup, identity)
 
 
 @router.get("/deletions")

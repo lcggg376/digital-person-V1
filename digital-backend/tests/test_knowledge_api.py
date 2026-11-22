@@ -59,12 +59,60 @@ def test_upload_query_preview_metadata_and_confirmed_deletion(repository, tmp_pa
     assert content["items"][1]["locator"]["heading_path"] == ["生物"]
     assert "text" not in listing["items"][0]
     assert "sha256" not in listing["items"][0]
+    missing = str(uuid4())
+    status = client.post(
+        base + "/sources/status", json={"document_ids": [document["id"], missing]}
+    ).json()["items"]
+    assert status == [
+        {
+            "document_id": document["id"],
+            "status": "available",
+            "display_name": "细胞结构",
+            "name_collision": False,
+        },
+        {
+            "document_id": missing,
+            "status": "missing",
+            "display_name": None,
+            "name_collision": False,
+        },
+    ]
     assert client.delete(base + "/documents/" + document["id"]).status_code == 200
+    status = client.post(base + "/sources/status", json={"document_ids": [document["id"]]}).json()[
+        "items"
+    ]
+    assert status[0]["status"] == "deleted"
     assert client.get(base + "/documents/" + document["id"] + "/content").status_code == 404
     assert (
         client.get(base + "/documents/" + document["id"] + "/deletion").json()["cleanup_pending"]
         is False
     )
+
+
+def test_source_name_collision_reflects_rename_outside_requested_batch(repository, tmp_path):
+    application = create_app()
+    application.state.knowledge_service = KnowledgeService(repository, KnowledgeFiles(tmp_path))
+    client = TestClient(application)
+    first = repository.import_document(uuid4(), "first.md", "markdown", 1, "a" * 64)["id"]
+    second = repository.import_document(uuid4(), "second.md", "markdown", 1, "b" * 64)["id"]
+    endpoint = "/api/v1/knowledge/sources/status"
+
+    def status(identity):
+        response = client.post(endpoint, json={"document_ids": [str(identity)]})
+        assert response.status_code == 200
+        return response.json()["items"][0]
+
+    assert status(first)["name_collision"] is False
+    repository.update_metadata(second, {"display_name": "first.md"})
+    assert status(first)["name_collision"] is True
+    assert status(second)["name_collision"] is True
+    repository.update_metadata(first, {"display_name": "renamed.md"})
+    assert status(first)["display_name"] == "renamed.md"
+    assert status(second)["name_collision"] is False
+    repository.update_metadata(first, {"display_name": "first.md"})
+    repository.delete(first)
+    assert status(second)["name_collision"] is False
+    assert status(first)["status"] == "deleted"
 
 
 def test_invalid_file_and_body_budget_are_rejected_with_safe_errors(repository, tmp_path):

@@ -45,6 +45,10 @@ void main() {
             'error',
             'createdAt',
             'updatedAt',
+            'scopeEpoch',
+            'citations',
+            'segments',
+            'speechText',
           ]),
         );
       }

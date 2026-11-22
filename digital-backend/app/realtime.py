@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from app.demo import ChatInput, DemoError
+from app.demo import ChatInput, DemoError, answer_turn, parse_answer_scope, validate_answer_scope
 from app.speech import render_speech
 
 router = APIRouter()
@@ -35,6 +35,9 @@ async def realtime(socket: WebSocket):
     seen = set()
     output, incoming = asyncio.Queue(maxsize=8), asyncio.Queue(maxsize=64)
     context = []
+    scope = None
+    scope_token = None
+    registry = socket.app.state.qa_registry
     sentence_cues = False
 
     async def emit(event, payload=None):
@@ -42,27 +45,42 @@ async def realtime(socket: WebSocket):
         output_seq += 1
         await asyncio.wait_for(
             output.put(
-                {
-                    "version": 1,
-                    "event": event,
-                    "session_id": session,
-                    "conversation_id": str(conversation) if conversation else None,
-                    "turn_id": str(turn) if turn else None,
-                    "seq": output_seq,
-                    "payload": payload or {},
-                }
+                (
+                    scope_token,
+                    {
+                        "version": 1,
+                        "event": event,
+                        "session_id": session,
+                        "conversation_id": str(conversation) if conversation else None,
+                        "turn_id": str(turn) if turn else None,
+                        "seq": output_seq,
+                        "payload": payload or {},
+                    },
+                )
             ),
             5,
         )
 
     async def sender():
-        while True:
-            value = await output.get()
+        async def send(value):
             if isinstance(value, bytes):
                 if UUID(bytes=value[4:20]) == turn:
                     await asyncio.wait_for(socket.send_bytes(value), 5)
             elif value["turn_id"] in (None, str(turn)):
                 await asyncio.wait_for(socket.send_json(value), 5)
+
+        while True:
+            queued_token, value = await output.get()
+            if queued_token is None or (
+                isinstance(value, dict) and value.get("event") == "turn.error"
+            ):
+                await send(value)
+            else:
+                try:
+                    async with registry.guard(queued_token):
+                        await send(value)
+                except DemoError:
+                    continue
 
     async def receiver():
         while True:
@@ -72,7 +90,7 @@ async def realtime(socket: WebSocket):
             await asyncio.wait_for(incoming.put(message), 5)
 
     async def cancel():
-        nonlocal worker, detector, phase
+        nonlocal worker, detector, phase, scope_token
         if worker:
             worker.cancel()
             with suppress(asyncio.CancelledError):
@@ -81,14 +99,27 @@ async def realtime(socket: WebSocket):
         phase = "idle"
         while not output.empty():
             output.get_nowait()
+        if scope_token is not None:
+            registry.unregister(scope_token)
+            scope_token = None
 
-    async def answer(audio, captured_turn, history):
+    async def scope_deleted(token):
+        if scope_token is not token:
+            return
+        await cancel()
+        await emit("turn.error", {"code": "SCOPE_INVALID", "message": "所选资料已删除，请重新选择"})
+
+    async def answer(audio, captured_turn, history, captured_scope):
         nonlocal phase
         try:
             text = await socket.app.state.mimo.transcribe(audio)
             await emit("asr.final", {"text": text})
-            answer_text = await socket.app.state.mimo.chat(text, history)
-            await emit("llm.done", {"text": answer_text})
+            result = await answer_turn(socket.app, socket, text, history, captured_scope)
+            answer_text = result["speech_text"]
+            payload = {"text": result["assistant_text"]}
+            if captured_scope is not None:
+                payload.update(result)
+            await emit("llm.done", payload)
             if sentence_cues:
                 audio, cues = await render_speech(socket.app.state.mimo, answer_text)
             else:
@@ -107,7 +138,7 @@ async def realtime(socket: WebSocket):
             for index, start in enumerate(range(0, len(audio), 65536)):
                 chunk = audio[start : start + 65536]
                 packet = HEADER.pack(b"DP01", captured_turn.bytes, 1, index, len(chunk)) + chunk
-                await asyncio.wait_for(output.put(packet), 5)
+                await asyncio.wait_for(output.put((scope_token, packet)), 5)
             await emit("tts.segment_end", {"segment_id": 1})
             phase = "playback"
             await emit("tts.done")
@@ -158,7 +189,9 @@ async def realtime(socket: WebSocket):
                         await emit("vad.speech_end", {"valid": True})
                         await emit("turn.input_committed")
                         await emit("capture.pause")
-                        worker = asyncio.create_task(answer(audio, turn, context))
+                        worker = asyncio.create_task(answer(audio, turn, context, scope))
+                        if scope_token is not None:
+                            scope_token.task = worker
                     continue
                 raw = message.get("text", "")
                 if len(raw) > 100000:
@@ -202,7 +235,11 @@ async def realtime(socket: WebSocket):
                             "frame_samples": 512,
                             "encoding": "pcm16le",
                             "tail_ms": 300,
-                            "capabilities": ["sentence_cues"] if sentence_cues else [],
+                            "capabilities": [
+                                value
+                                for value in ("sentence_cues", "document_qa")
+                                if value in capabilities
+                            ],
                         },
                     )
                     continue
@@ -223,9 +260,21 @@ async def realtime(socket: WebSocket):
                         turn_id=requested_turn,
                         user_text="语音输入",
                         history=payload.get("history", []),
+                        scope=payload.get("scope"),
                     )
+                    if validated.scope is not None:
+                        validated.scope = parse_answer_scope(validated.scope)
+                        scope_token = registry.register(validated.scope)
+                        captured_token = scope_token
+                        scope_token.on_invalidate = lambda token=captured_token: (
+                            asyncio.create_task(scope_deleted(token))
+                        )
+                        _, validated.scope = await validate_answer_scope(socket, validated.scope)
+                        if scope_token is not captured_token or captured_token.invalid:
+                            continue
                     detector = socket.app.state.voice_factory()
                     context = validated.history
+                    scope = validated.scope
                     phase, binary_seq = "capture", 0
                     await emit("capture.resume")
                 elif requested_turn != turn:

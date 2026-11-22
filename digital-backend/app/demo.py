@@ -12,7 +12,7 @@ from uuid import UUID
 
 import httpx2 as httpx
 from fastapi import APIRouter, File, Request, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.config import Settings
@@ -63,6 +63,35 @@ class HttpTurn:
     turn_id: UUID
     task: asyncio.Task
     cancelled: bool = False
+    scoped: bool = False
+
+
+class ScopedChatResponse(JSONResponse):
+    def __init__(self, content, registry, token, current, active, conversation_id):
+        super().__init__(content)
+        self.registry, self.token, self.current = registry, token, current
+        self.active, self.conversation_id = active, conversation_id
+
+    async def __call__(self, scope, receive, send):
+        try:
+            async with self.registry.lock:
+                if self.token.invalid:
+                    error = DemoError("SCOPE_INVALID", "所选资料已删除，请重新选择", 409)
+                    response = JSONResponse({"error": error.payload()}, status_code=error.status)
+                elif self.current.cancelled:
+                    error = DemoError("TURN_CANCELLED", "本次文字请求已取消", 409)
+                    response = JSONResponse({"error": error.payload()}, status_code=error.status)
+                else:
+                    response = self
+                async with asyncio.timeout(5):
+                    if response is self:
+                        await super().__call__(scope, receive, send)
+                    else:
+                        await response(scope, receive, send)
+        finally:
+            self.registry.unregister(self.token)
+            if self.active.get(self.conversation_id) is self.current:
+                del self.active[self.conversation_id]
 
 
 class ChatInput(BaseModel):
@@ -70,6 +99,7 @@ class ChatInput(BaseModel):
     turn_id: UUID
     user_text: str = Field(min_length=1, max_length=4000)
     history: list[Message] = Field(default_factory=list, max_length=20)
+    scope: dict | None = None
 
     @model_validator(mode="after")
     def valid_context(self):
@@ -218,6 +248,38 @@ class MiMo:
 router = APIRouter(prefix="/api/v1")
 
 
+def parse_answer_scope(scope):
+    from pydantic import ValidationError
+
+    from app.knowledge.api import Scope
+
+    try:
+        scope = Scope.model_validate(scope).model_dump(mode="json")
+    except ValidationError as error:
+        raise DemoError("SCOPE_INVALID", "资料范围无效，请重新选择", 422) from error
+    return scope
+
+
+async def validate_answer_scope(request, scope):
+    from app.knowledge.answer import _run_local
+    from app.knowledge.api import service
+
+    scope = parse_answer_scope(scope)
+    current = await _run_local(service, request)
+    await _run_local(current.repository.validate_scope, scope)
+    return current.repository, scope
+
+
+async def answer_turn(app, request, question, history, scope):
+    if scope is None:
+        text = await app.state.mimo.chat(question, history)
+        return {"assistant_text": text, "speech_text": text}
+    from app.knowledge.answer import answer
+
+    current_repository, scope = await validate_answer_scope(request, scope)
+    return await answer(app.state.mimo, current_repository, question, history, scope)
+
+
 @router.get("/health")
 def health(request: Request):
     return {
@@ -236,26 +298,45 @@ async def respond(body: ChatInput, request: Request):
     # Runtime IDs are unguessable UUIDs; no conversation text is stored server-side.
     if body.conversation_id in active:
         raise DemoError("TURN_BUSY", "当前会话已有请求，请等待或取消", 409)
+    scope = parse_answer_scope(body.scope) if body.scope is not None else None
+    registry = request.app.state.qa_registry
+    token = registry.register(scope) if scope is not None else None
     current = HttpTurn(
         body.turn_id,
-        asyncio.create_task(request.app.state.mimo.chat(body.user_text, body.history)),
+        asyncio.create_task(answer_turn(request.app, request, body.user_text, body.history, scope)),
+        scoped=token is not None,
     )
+    if token is not None:
+        token.task = current.task
     active[body.conversation_id] = current
+    response_owns_cleanup = False
     try:
-        answer = await current.task
+        result = await current.task
         if current.cancelled:
             raise DemoError("TURN_CANCELLED", "本次文字请求已取消", 409)
-        return {
+        response = {
             "conversation_id": str(body.conversation_id),
             "turn_id": str(body.turn_id),
-            "assistant_text": answer,
+            "assistant_text": result["assistant_text"],
         }
+        if token is not None:
+            response.update(result)
+            scoped_response = ScopedChatResponse(
+                response, registry, token, current, active, body.conversation_id
+            )
+            response_owns_cleanup = True
+            return scoped_response
+        return response
     except asyncio.CancelledError:
+        if token is not None and token.invalid:
+            raise DemoError("SCOPE_INVALID", "所选资料已删除，请重新选择", 409) from None
         if current.cancelled:
             raise DemoError("TURN_CANCELLED", "本次文字请求已取消", 409) from None
         raise
     finally:
-        if active.get(body.conversation_id) is current:
+        if token is not None and not response_owns_cleanup:
+            registry.unregister(token)
+        if not response_owns_cleanup and active.get(body.conversation_id) is current:
             del active[body.conversation_id]
 
 
@@ -279,6 +360,9 @@ async def cancel_chat(body: ChatCancellation, request: Request):
         except asyncio.CancelledError:
             if not current.task.done():
                 raise
+        if current.scoped:
+            async with request.app.state.qa_registry.lock:
+                pass
         if active.get(body.conversation_id) is current:
             del active[body.conversation_id]
     return {

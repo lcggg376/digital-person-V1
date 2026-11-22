@@ -89,6 +89,9 @@ class ConversationCoordinator extends ChangeNotifier {
         owner: owner,
         revision: record.revision,
         restored: await repository.turns(id),
+        scope: record.scope,
+        learningTopic: record.learningTopic,
+        scopeEpoch: record.scopeEpoch,
       );
       final activeJournal = journal;
       journal.onChanged = () => _journalChanged(activeJournal);
@@ -195,8 +198,17 @@ class ConversationCoordinator extends ChangeNotifier {
             owner: owner,
             revision: record.revision,
             restored: restored,
+            scope: record.scope,
+            learningTopic: record.learningTopic,
+            scopeEpoch: record.scopeEpoch,
           );
-      retained?.reload(record.revision, restored);
+      retained?.reload(
+        record.revision,
+        restored,
+        storedScope: record.scope,
+        storedTopic: record.learningTopic,
+        storedScopeEpoch: record.scopeEpoch,
+      );
       if (owned && journal.hasPendingWrites) await journal.retry();
       if (owned) _journals[id] = journal;
       journal.onChanged = () => _journalChanged(journal);

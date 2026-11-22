@@ -571,6 +571,179 @@ class KnowledgeRepository:
             ).fetchall()
 
     @staticmethod
+    def _chapters(blocks, format):
+        headings = [block for block in blocks if block["kind"] == "heading"]
+        result = []
+        for index, heading in enumerate(headings):
+            following = next(
+                (
+                    item
+                    for item in headings[index + 1 :]
+                    if item["heading_level"] <= heading["heading_level"]
+                ),
+                None,
+            )
+            start = heading["ordinal"]
+            end = following["ordinal"] if following else len(blocks)
+            available = True
+            if format == "pdf":
+                page = heading["locator"]["page"]
+                same_page = [item for item in headings if item["locator"]["page"] == page]
+                body = [
+                    item
+                    for item in blocks
+                    if item["locator"]["page"] == page and item["kind"] != "heading"
+                ]
+                available = (
+                    len(same_page) == 1
+                    and bool(body)
+                    and body[0]["text"].strip().startswith(heading["text"].strip())
+                )
+                if following:
+                    next_page = following["locator"]["page"]
+                    next_body = [
+                        item
+                        for item in blocks
+                        if item["locator"]["page"] == next_page and item["kind"] != "heading"
+                    ]
+                    available = (
+                        available
+                        and next_page > page
+                        and bool(next_body)
+                        and next_body[0]["text"].strip().startswith(following["text"].strip())
+                    )
+            result.append(
+                {
+                    "id": heading["id"],
+                    "title": heading["text"],
+                    "level": heading["heading_level"],
+                    "available": available,
+                    "start": start,
+                    "end": end,
+                }
+            )
+        return result
+
+    @staticmethod
+    def _blocks(connection, document):
+        return connection.execute(
+            "SELECT * FROM document_blocks WHERE document_id=%s AND parse_version=%s "
+            "ORDER BY ordinal",
+            [document["id"], document["active_parse_version"]],
+        ).fetchall()
+
+    def chapters(self, document_id):
+        with self.transaction() as connection:
+            document = self._document(connection, document_id)
+            if document["status"] != "ready" or not document["active_parse_version"]:
+                raise KnowledgeError("SCOPE_INVALID", "资料尚未准备完成，请重新选择", 409)
+            return {
+                "document_id": document["id"],
+                "parse_version": document["active_parse_version"],
+                "items": self._chapters(self._blocks(connection, document), document["format"]),
+            }
+
+    def _scope_bounds(self, connection, scope):
+        documents = scope.get("documents", [])
+        if not documents or len(documents) > 1000:
+            raise KnowledgeError("SCOPE_INVALID", "请选择有效资料范围", 422)
+        bounds = []
+        seen = set()
+        for item in documents:
+            identity = UUID(str(item["document_id"]))
+            version = UUID(str(item["parse_version"]))
+            if identity in seen:
+                raise KnowledgeError("SCOPE_INVALID", "资料范围包含重复资料", 422)
+            seen.add(identity)
+            document = self._document(connection, identity)
+            if document["status"] != "ready" or document["active_parse_version"] != version:
+                raise KnowledgeError("SCOPE_INVALID", "所选资料已失效，请重新选择", 409)
+            blocks = self._blocks(connection, document)
+            start, end = 0, len(blocks)
+            chapter_id = item.get("chapter_id")
+            if chapter_id:
+                chapter = next(
+                    (
+                        chapter
+                        for chapter in self._chapters(blocks, document["format"])
+                        if chapter["id"] == UUID(str(chapter_id))
+                    ),
+                    None,
+                )
+                if not chapter or not chapter["available"]:
+                    raise KnowledgeError("SCOPE_INVALID", "章节范围已失效，请重新选择", 409)
+                start, end = chapter["start"], chapter["end"]
+            bounds.append((document, blocks, start, end))
+        return bounds
+
+    def validate_scope(self, scope):
+        with self.transaction() as connection:
+            bounds = self._scope_bounds(connection, scope)
+            return {"valid": True, "documents": [self.public(item[0]) for item in bounds]}
+
+    def search_scope(self, vector, scope, *, limit=12):
+        import numpy as np
+
+        from app.knowledge.embedding import DIMENSIONS, MODEL_ID, MODEL_REVISION
+
+        values = np.asarray(vector, dtype=np.float32)
+        if (
+            values.shape != (DIMENSIONS,)
+            or not np.isfinite(values).all()
+            or not np.isclose(np.linalg.norm(values), 1, atol=0.001)
+        ):
+            raise KnowledgeError("INVALID_EMBEDDING", "查询向量维度或数值无效", 422)
+        encoded = json.dumps(values.tolist())
+        results = []
+        with self.transaction() as connection:
+            for document, blocks, start, end in self._scope_bounds(connection, scope):
+                positions, paragraph_count = {}, 0
+                for block in blocks:
+                    locator = dict(block["locator"])
+                    if block["kind"] == "paragraph" and document["format"] != "pdf":
+                        paragraph_count += 1
+                        locator["paragraph"] = locator.get("paragraph") or paragraph_count
+                    positions[block["id"]] = locator
+                rows = connection.execute(
+                    """SELECT c.id,c.document_id,c.block_id,c.parse_version,c.text,
+                    c.start_offset,c.end_offset,b.kind,d.format,d.display_name,
+                    1-(c.embedding<=>%s::vector) AS score FROM document_chunks c
+                    JOIN documents d ON d.id=c.document_id
+                    JOIN document_blocks b ON b.id=c.block_id
+                    WHERE d.id=%s AND d.deleted_at IS NULL AND d.status='ready'
+                    AND c.parse_version=d.active_parse_version AND c.parse_version=%s
+                    AND b.ordinal >= %s AND b.ordinal < %s
+                    AND (d.format <> 'pdf' OR b.kind <> 'heading')
+                    AND c.model_id=%s AND c.model_revision=%s
+                    ORDER BY c.embedding<=>%s::vector LIMIT %s""",
+                    [
+                        encoded,
+                        document["id"],
+                        document["active_parse_version"],
+                        start,
+                        end,
+                        MODEL_ID,
+                        MODEL_REVISION,
+                        encoded,
+                        max(1, min(limit, 20)),
+                    ],
+                ).fetchall()
+                for row in rows:
+                    row["locator"] = positions[row["block_id"]]
+                results.extend(rows)
+        results.sort(key=lambda row: row["score"], reverse=True)
+        diverse = []
+        remaining = []
+        seen_documents = set()
+        for row in results:
+            if row["document_id"] in seen_documents:
+                remaining.append(row)
+            else:
+                seen_documents.add(row["document_id"])
+                diverse.append(row)
+        return (diverse + remaining)[: max(1, min(limit, 20))]
+
+    @staticmethod
     def _deletion(row):
         return {
             key: row[key]

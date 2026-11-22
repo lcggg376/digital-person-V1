@@ -9,9 +9,14 @@ class ConversationRecord {
     required this.createdAt,
     required this.updatedAt,
     required this.revision,
+    this.scope,
+    this.learningTopic,
+    this.scopeEpoch = 0,
   });
   final String id, title;
-  final int createdAt, updatedAt, revision;
+  final int createdAt, updatedAt, revision, scopeEpoch;
+  final Map<String, dynamic>? scope;
+  final String? learningTopic;
 }
 
 /// Only durable conversation data. Audio and connection state belong to a runtime.
@@ -27,10 +32,17 @@ class TurnRecord {
     this.error,
     required this.createdAt,
     required this.updatedAt,
+    this.scopeEpoch = 0,
+    this.citations = const [],
+    this.segments = const [],
+    this.speechText,
   });
   final String id, conversationId, userText;
   final String? assistantText, error;
-  final int ordinal, createdAt, updatedAt;
+  final String? speechText;
+  final int ordinal, createdAt, updatedAt, scopeEpoch;
+  final List<Map<String, dynamic>> citations;
+  final List<Map<String, dynamic>> segments;
   final TurnSource source;
   final GenerationStatus status;
 
@@ -45,6 +57,10 @@ class TurnRecord {
     'error': error,
     'createdAt': createdAt,
     'updatedAt': updatedAt,
+    'scopeEpoch': scopeEpoch,
+    'citations': citations,
+    'segments': segments,
+    'speechText': speechText,
   };
 
   factory TurnRecord.fromJson(Map<String, dynamic> json) {
@@ -60,10 +76,19 @@ class TurnRecord {
         error: json['error'] as String?,
         createdAt: json['createdAt'] as int,
         updatedAt: json['updatedAt'] as int,
+        scopeEpoch: (json['scopeEpoch'] ?? 0) as int,
+        citations: ((json['citations'] ?? []) as List)
+            .map((item) => Map<String, dynamic>.from(item as Map))
+            .toList(),
+        segments: ((json['segments'] ?? []) as List)
+            .map((item) => Map<String, dynamic>.from(item as Map))
+            .toList(),
+        speechText: json['speechText'] as String?,
       );
       if (record.id.isEmpty ||
           record.conversationId.isEmpty ||
           record.ordinal < 0 ||
+          record.scopeEpoch < 0 ||
           record.userText.trim().isEmpty ||
           record.status == GenerationStatus.completed &&
               (record.assistantText?.trim().isEmpty ?? true)) {
@@ -81,6 +106,9 @@ class TurnRecord {
     GenerationStatus state, {
     String? answer,
     String? reason,
+    List<Map<String, dynamic>>? citations,
+    List<Map<String, dynamic>>? segments,
+    String? speechText,
     required int at,
   }) => TurnRecord(
     id: id,
@@ -93,6 +121,10 @@ class TurnRecord {
     error: reason,
     createdAt: createdAt,
     updatedAt: at,
+    scopeEpoch: scopeEpoch,
+    citations: citations ?? this.citations,
+    segments: segments ?? this.segments,
+    speechText: speechText ?? this.speechText,
   );
 }
 
@@ -101,17 +133,24 @@ List<Map<String, String>> validContext(
   String conversationId, {
   int maxMessages = 20,
   int maxCharacters = 16000,
+  int? scopeEpoch,
 }) {
   final result = <Map<String, String>>[];
   for (final turn in turns) {
     if (turn.conversationId != conversationId ||
+        (scopeEpoch != null && turn.scopeEpoch != scopeEpoch) ||
         turn.status != GenerationStatus.completed ||
         turn.userText.trim().isEmpty ||
         (turn.assistantText?.trim().isEmpty ?? true))
       continue;
     result.addAll([
       {'role': 'user', 'content': turn.userText},
-      {'role': 'assistant', 'content': turn.assistantText!},
+      {
+        'role': 'assistant',
+        'content': turn.assistantText!.runes.length > 4000
+            ? '${String.fromCharCodes(turn.assistantText!.runes.take(3999))}…'
+            : turn.assistantText!,
+      },
     ]);
   }
   while (result.isNotEmpty &&

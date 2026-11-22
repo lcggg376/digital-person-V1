@@ -23,6 +23,14 @@ abstract interface class ConversationRepository {
   Future<void> renew(String id, String owner);
   Future<void> release(String id, String owner);
   Future<int> saveTurn(TurnRecord turn, String owner, int revision);
+  Future<int> updateContext(
+    String id,
+    String owner,
+    int revision, {
+    required Map<String, dynamic>? scope,
+    required String? learningTopic,
+    required int scopeEpoch,
+  });
   Future<void> delete(String id, {String? owner});
   Future<String?> preferences();
   Future<bool> preferencesMigrated();
@@ -34,16 +42,19 @@ abstract interface class ConversationRepository {
 class _ConversationDatabase extends GeneratedDatabase {
   _ConversationDatabase(super.executor);
   @override
-  int get schemaVersion => 1;
+  int get schemaVersion => 2;
   @override
   Iterable<TableInfo> get allTables => const [];
   @override
   MigrationStrategy get migration => MigrationStrategy(
     onCreate: (_) => transaction(() async {
-      await customStatement('''CREATE TABLE conversations (
+      await customStatement(
+        '''CREATE TABLE conversations (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
-        owner TEXT, lease_until INTEGER NOT NULL DEFAULT 0)''');
+        owner TEXT, lease_until INTEGER NOT NULL DEFAULT 0,
+        scope_json TEXT, learning_topic TEXT, scope_epoch INTEGER NOT NULL DEFAULT 0)''',
+      );
       await customStatement('''CREATE TABLE turns (
         id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
         ordinal INTEGER NOT NULL, payload TEXT NOT NULL,
@@ -55,8 +66,22 @@ class _ConversationDatabase extends GeneratedDatabase {
         'CREATE TABLE preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)',
       );
     }),
-    onUpgrade: (_, from, to) async =>
-        throw FormatException('不支持的会话数据库版本 $from → $to；原数据已保留'),
+    onUpgrade: (_, from, to) async {
+      if (from != 1 || to != 2) {
+        throw FormatException('不支持的会话数据库版本 $from → $to；原数据已保留');
+      }
+      await transaction(() async {
+        await customStatement(
+          'ALTER TABLE conversations ADD COLUMN scope_json TEXT',
+        );
+        await customStatement(
+          'ALTER TABLE conversations ADD COLUMN learning_topic TEXT',
+        );
+        await customStatement(
+          'ALTER TABLE conversations ADD COLUMN scope_epoch INTEGER NOT NULL DEFAULT 0',
+        );
+      });
+    },
     beforeOpen: (_) async => customStatement('PRAGMA foreign_keys = ON'),
   );
 }
@@ -103,6 +128,13 @@ class DriftConversationRepository implements ConversationRepository {
     createdAt: row.read<int>('created_at'),
     updatedAt: row.read<int>('updated_at'),
     revision: row.read<int>('revision'),
+    scope: row.readNullable<String>('scope_json') == null
+        ? null
+        : Map<String, dynamic>.from(
+            jsonDecode(row.read<String>('scope_json')) as Map,
+          ),
+    learningTopic: row.readNullable<String>('learning_topic'),
+    scopeEpoch: row.read<int>('scope_epoch'),
   );
 
   @override
@@ -231,7 +263,7 @@ class DriftConversationRepository implements ConversationRepository {
     final now = _clock();
     if (await _write(
           '''UPDATE conversations SET revision=revision+1,updated_at=?,lease_until=?
-      WHERE id=? AND owner=? AND lease_until>? AND revision=?''',
+      WHERE id=? AND owner=? AND lease_until>? AND revision=? AND scope_epoch=?''',
           [
             now,
             now + leaseMilliseconds,
@@ -239,6 +271,7 @@ class DriftConversationRepository implements ConversationRepository {
             owner,
             now,
             revision,
+            turn.scopeEpoch,
           ],
         ) !=
         1)
@@ -254,6 +287,7 @@ class DriftConversationRepository implements ConversationRepository {
       );
       if (old.conversationId != turn.conversationId ||
           old.ordinal != turn.ordinal ||
+          old.scopeEpoch != turn.scopeEpoch ||
           old.userText != turn.userText ||
           old.status != GenerationStatus.pending &&
               jsonEncode(old.toJson()) != jsonEncode(turn.toJson())) {
@@ -275,6 +309,41 @@ class DriftConversationRepository implements ConversationRepository {
         String.fromCharCodes(title.runes.take(32)),
         turn.conversationId,
       ]);
+    }
+    return revision + 1;
+  });
+
+  @override
+  Future<int> updateContext(
+    String id,
+    String owner,
+    int revision, {
+    required Map<String, dynamic>? scope,
+    required String? learningTopic,
+    required int scopeEpoch,
+  }) => _db.transaction(() async {
+    if (scopeEpoch < 0) throw const FormatException('资料范围版本无效');
+    final now = _clock();
+    if (await _write(
+          '''UPDATE conversations SET scope_json=?,learning_topic=?,scope_epoch=?,
+             revision=revision+1,updated_at=?,lease_until=?
+             WHERE id=? AND owner=? AND lease_until>? AND revision=?
+             AND scope_epoch<=?''',
+          [
+            scope == null ? null : jsonEncode(scope),
+            learningTopic,
+            scopeEpoch,
+            now,
+            now + leaseMilliseconds,
+            id,
+            owner,
+            now,
+            revision,
+            scopeEpoch,
+          ],
+        ) !=
+        1) {
+      throw const ConversationConflict();
     }
     return revision + 1;
   });

@@ -44,6 +44,47 @@ void main() {
   });
 
   test(
+    'context updates are revision checked and reject old scope turns',
+    () async {
+      final conversation = await repository.create();
+      await repository.claim(conversation.id, 'owner');
+      final scope = {
+        'documents': [
+          {'document_id': 'd', 'parse_version': 'v'},
+        ],
+      };
+      final revision = await repository.updateContext(
+        conversation.id,
+        'owner',
+        0,
+        scope: scope,
+        learningTopic: '排序',
+        scopeEpoch: 1,
+      );
+      final restored = (await repository.list()).single;
+      expect(restored.scope, scope);
+      expect(restored.learningTopic, '排序');
+      expect(restored.scopeEpoch, 1);
+      await expectLater(
+        repository.saveTurn(question(conversation.id), 'owner', revision),
+        throwsA(isA<ConversationConflict>()),
+      );
+      await expectLater(
+        repository.updateContext(
+          conversation.id,
+          'other',
+          revision,
+          scope: null,
+          learningTopic: null,
+          scopeEpoch: 2,
+        ),
+        throwsA(isA<ConversationConflict>()),
+      );
+      expect((await repository.list()).single.revision, revision);
+    },
+  );
+
+  test(
     'deletion respects a foreign lease and leaves the selected history intact',
     () async {
       final record = await repository.create();
@@ -209,6 +250,48 @@ void main() {
       database.close();
     },
   );
+
+  test('version one history migrates without losing messages', () async {
+    final database = sqlite.sqlite3.openInMemory();
+    database.execute(
+      'CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0, owner TEXT, lease_until INTEGER NOT NULL DEFAULT 0)',
+    );
+    database.execute(
+      'CREATE TABLE turns (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, ordinal INTEGER NOT NULL, payload TEXT NOT NULL, UNIQUE(conversation_id,ordinal))',
+    );
+    database.execute(
+      'CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+    );
+    database.execute(
+      'CREATE TABLE preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)',
+    );
+    database.execute(
+      "INSERT INTO conversations VALUES('old','历史',1,1,0,NULL,0)",
+    );
+    database.execute('INSERT INTO turns VALUES(?,?,?,?)', [
+      'old-turn',
+      'old',
+      0,
+      '{"id":"old-turn","conversationId":"old","ordinal":0,"source":"text","userText":"问题","assistantText":"回答","status":"completed","createdAt":1,"updatedAt":1}',
+    ]);
+    database.execute('PRAGMA user_version=1');
+    final migrated = DriftConversationRepository(
+      NativeDatabase.opened(database, closeUnderlyingOnClose: false),
+    );
+    final old = (await migrated.list()).single;
+    expect(old.id, 'old');
+    expect(old.scope, isNull);
+    expect(old.scopeEpoch, 0);
+    final turns = await migrated.turns('old');
+    expect(turns.single.assistantText, '回答');
+    expect(turns.single.scopeEpoch, 0);
+    expect(turns.single.citations, isEmpty);
+    expect(turns.single.segments, isEmpty);
+    expect(turns.single.speechText, isNull);
+    expect(database.userVersion, 2);
+    await migrated.close();
+    database.close();
+  });
 
   test(
     'unsafe concurrent storage remains readable and rejects every write',
