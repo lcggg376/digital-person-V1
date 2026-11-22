@@ -226,13 +226,19 @@ class KnowledgeRepository:
             cleaned[key] = value.strip()
         with self.transaction() as connection:
             self._document(connection, document_id, lock=True)
-            fields = ",".join(f"{name}=%s" for name in cleaned)
-            row = connection.execute(
-                f"UPDATE documents SET {fields},updated_at=clock_timestamp() "
-                "WHERE id=%s RETURNING *",
-                [*cleaned.values(), document_id],
-            ).fetchone()
-            return self.public(row)
+            return self.public(self._write_metadata(connection, document_id, cleaned))
+
+    @staticmethod
+    def _write_metadata(connection, document_id, changes):
+        fields = sql.SQL(",").join(
+            sql.SQL("{}=%s").format(sql.Identifier(name)) for name in changes
+        )
+        return connection.execute(
+            sql.SQL(
+                "UPDATE documents SET {},updated_at=clock_timestamp() WHERE id=%s RETURNING *"
+            ).format(fields),
+            [*changes.values(), document_id],
+        ).fetchone()
 
     @staticmethod
     def _recover(connection):
@@ -772,6 +778,17 @@ class KnowledgeRepository:
                 )
                 connection.execute(
                     "DELETE FROM document_blocks WHERE document_id=%s", [document_id]
+                )
+                connection.execute(
+                    """UPDATE organization_jobs SET status='failed',message='资料已删除',
+                       owner=NULL,lease_until=NULL
+                       WHERE document_id=%s AND status IN ('queued','running')""",
+                    [document_id],
+                )
+                connection.execute(
+                    "DELETE FROM organization_suggestions "
+                    "WHERE document_id=%s AND status='pending'",
+                    [document_id],
                 )
             return self._deletion(row)
 

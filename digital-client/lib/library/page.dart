@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'controller.dart';
+import 'organization_page.dart';
+import 'source_location.dart';
 
 class LibraryPane extends StatefulWidget {
   const LibraryPane({
@@ -41,18 +43,13 @@ class _LibraryPaneState extends State<LibraryPane> {
     return s.length > 8 ? s.substring(0, 8) : s;
   }
 
-  String locator(Map<String, dynamic> value) {
-    if (value['kind'] == 'pdf')
-      return 'PDF 第 ${value['page']} 页 · 第 ${value['block']} 块';
-    final parts = <String>[
-      if ((value['heading_path'] as List? ?? []).isNotEmpty)
-        (value['heading_path'] as List).join(' / '),
-      if (value['paragraph'] != null) '第 ${value['paragraph']} 段',
-      if (value['table'] != null) '表 ${value['table']} · 第 ${value['row']} 行',
-      '第 ${value['block']} 块',
-      if (value['line'] != null) '第 ${value['line']} 行',
-    ];
-    return parts.join(' · ');
+  Future<void> openOrganization([String? documentId]) async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => OrganizationPage(library: c, documentId: documentId),
+      ),
+    );
+    if (mounted) await c.refresh();
   }
 
   Future<void> editMetadata() async {
@@ -217,7 +214,8 @@ class _LibraryPaneState extends State<LibraryPane> {
         scrollable: true,
         title: const Text('删除资料？'),
         content: Text(
-          '“${document['display_name']}”将移出资料库，并清理文件和解析内容。正在处理的任务也会停止。',
+          '“${document['display_name']}”将移出资料库，并清理文件和解析内容。正在处理的任务也会停止。'
+          '已确认或修改过的内容仍可在知识整理中查看。',
         ),
         actions: [
           TextButton(
@@ -366,6 +364,11 @@ class _LibraryPaneState extends State<LibraryPane> {
           onPressed: c.busy ? null : filters,
           child: const Text('筛选'),
         ),
+        OutlinedButton.icon(
+          onPressed: openOrganization,
+          icon: const Icon(Icons.auto_awesome_outlined),
+          label: const Text('知识整理'),
+        ),
         if (c.filters.isNotEmpty)
           TextButton(
             onPressed: () => c.applyFilters({}),
@@ -468,6 +471,11 @@ class _LibraryPaneState extends State<LibraryPane> {
       Wrap(
         spacing: 8,
         children: [
+          OutlinedButton.icon(
+            onPressed: () => openOrganization(document['id'] as String),
+            icon: const Icon(Icons.auto_awesome_outlined),
+            label: const Text('知识整理'),
+          ),
           TextButton(
             onPressed: c.busy ? null : editMetadata,
             child: const Text('改名与分类'),
@@ -521,7 +529,7 @@ class _LibraryPaneState extends State<LibraryPane> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    locator(Map<String, dynamic>.from(block['locator'])),
+                    sourceLocation(Map<String, dynamic>.from(block['locator'])),
                     style: Theme.of(context).textTheme.labelSmall,
                   ),
                   const SizedBox(height: 8),
