@@ -1,9 +1,12 @@
+import 'dart:convert';
+
 import 'package:digital_companion_demo/companion_preferences.dart';
 import 'package:digital_companion_demo/conversations/coordinator.dart';
 import 'package:digital_companion_demo/conversations/models.dart';
 import 'package:digital_companion_demo/conversations/repository.dart';
 import 'package:digital_companion_demo/demo_controller.dart';
 import 'package:digital_companion_demo/main.dart';
+import 'package:digital_companion_demo/library/controller.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -33,6 +36,435 @@ void main() {
       const MethodChannel('com.llfbandit.record/messages'),
       (_) async => null,
     );
+  });
+  testWidgets('原聊天与资料已删除后资料库仍能回看失效来源', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final repository = DriftConversationRepository(NativeDatabase.memory());
+    final manager = ConversationCoordinator(
+      repository,
+      createRuntime: (id, journal) => DemoController(
+        conversationId: id,
+        journal: journal,
+        recorder: fixture.TestRecorder(),
+      ),
+    );
+    final preferences = CompanionPreferences(
+      storage: PreferenceStorage(read: () => null, write: (_) {}),
+    );
+    final source = {
+      'document_id': 'deleted-document',
+      'block_id': 'deleted-block',
+      'locator': {'kind': 'markdown', 'paragraph': 1},
+    };
+    final preserved = {
+      'id': 'record',
+      'document_id': 'deleted-document',
+      'document_name': '已删除资料',
+      'status': 'finished',
+      'revision': 3,
+      'source_available': false,
+      'state': {
+        'title': '保留的学习记录',
+        'phase': 'ended',
+        'started': true,
+        'current_stage_id': 'stage',
+        'stages': [
+          {
+            'id': 'stage',
+            'title': '学习阶段',
+            'goal': '练习',
+            'started': true,
+            'readings': [],
+            'points': [],
+            'assessment': {
+              'position': 1,
+              'questions': [
+                {'id': 'q1', 'text': '保存的考题', 'source': source},
+              ],
+              'results': {
+                'q1': {
+                  'status': 'answered',
+                  'answer': '保存的回答',
+                  'rating': '答对',
+                  'feedback': '反馈',
+                  'source': source,
+                },
+              },
+            },
+          },
+        ],
+        'summary': {
+          'assistant_text': '保存的总结',
+          'citations': [source],
+        },
+      },
+    };
+    final requests = <String>[];
+    final client = MockClient((request) async {
+      final path = request.url.path;
+      requests.add(path);
+      Object value;
+      if (path.endsWith('/learning/records')) {
+        value = {
+          'items': [preserved],
+          'total': 1,
+        };
+      } else if (path.endsWith('/learning/records/record')) {
+        value = preserved;
+      } else if (path.endsWith('/knowledge/documents') ||
+          path.endsWith('/knowledge/deletions')) {
+        value = {'items': [], 'total': 0};
+      } else {
+        value = {};
+      }
+      return http.Response(
+        jsonEncode(value),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    });
+    final library = LibraryController(api: 'http://local', client: client);
+    late String deletedChat;
+    await tester.runAsync(() async {
+      await manager.initialize();
+      deletedChat = manager.current!.conversation;
+      final journal = manager.current!.journal!;
+      await repository.addLearningReference(
+        deletedChat,
+        journal.owner,
+        'record',
+      );
+      await manager.create();
+      await manager.delete(deletedChat);
+    });
+    Future<void> settle() async {
+      await tester.runAsync(fixture.flush);
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DemoPage(
+          coordinator: manager,
+          preferences: preferences,
+          library: library,
+        ),
+      ),
+    );
+    await settle();
+    await settle();
+    expect(
+      await tester.runAsync(() => repository.learningReferences(deletedChat)),
+      isEmpty,
+    );
+    await tester.tap(find.byTooltip('资料库'));
+    await settle();
+    await settle();
+    await tester.tap(find.text('学习记录'));
+    await settle();
+    await settle();
+    await tester.tap(find.text('保留的学习记录'));
+    await settle();
+    await settle();
+    expect(find.text('保存的总结'), findsOneWidget);
+    expect(find.text('保存的考题'), findsNothing);
+    expect(find.textContaining('保存的考题'), findsOneWidget);
+    final sourceButtons = tester
+        .widgetList<TextButton>(find.widgetWithText(TextButton, '来源已失效'))
+        .toList();
+    expect(sourceButtons, isNotEmpty);
+    expect(sourceButtons.every((button) => button.onPressed == null), isTrue);
+    expect(
+      requests.any(
+        (path) =>
+            path.contains('/knowledge/documents/deleted-document/content'),
+      ),
+      isFalse,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    manager.dispose();
+    preferences.dispose();
+    library.dispose();
+    await tester.runAsync(repository.close);
+  });
+  testWidgets('删除原聊天后在新聊天续学原题且普通消息不复活', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final repository = DriftConversationRepository(NativeDatabase.memory());
+    final sharedRecord = {
+      'id': 'record',
+      'document_id': 'document',
+      'parse_version': 'version',
+      'chapter_id': null,
+      'status': 'active',
+      'revision': 2,
+      'source_available': true,
+      'state': {
+        'title': '保存的学习规划',
+        'phase': 'assessment',
+        'started': true,
+        'current_stage_id': 'stage',
+        'stages': [
+          {
+            'id': 'stage',
+            'title': '第一阶段',
+            'started': true,
+            'goal': '复习',
+            'readings': [],
+            'points': [],
+            'assessment': {
+              'position': 2,
+              'questions': [
+                {'id': 'q1', 'text': '原第一题'},
+                {'id': 'q2', 'text': '原第二题'},
+                {'id': 'q3', 'text': '原第三题'},
+              ],
+              'results': {
+                'q1': {'status': 'answered', 'answer': '第一题答案', 'rating': '答对'},
+                'q2': {'status': 'skipped'},
+              },
+            },
+          },
+        ],
+      },
+    };
+    final scope = {
+      'documents': [
+        {
+          'document_id': 'document',
+          'parse_version': 'version',
+          'chapter_id': null,
+        },
+      ],
+    };
+    final client = MockClient((request) async {
+      final path = request.url.path;
+      Object value;
+      if (path.endsWith('/chat/respond')) {
+        value = {'assistant_text': '原普通回答'};
+      } else if (path.endsWith('/learning/prepare')) {
+        value = {'active_record': sharedRecord, 'prompt': '你现在会什么？'};
+      } else if (path.endsWith('/learning/records/record')) {
+        value = sharedRecord;
+      } else if (path.endsWith('/knowledge/scopes/validate')) {
+        value = {};
+      } else {
+        value = {};
+      }
+      return http.Response(
+        jsonEncode(value),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    });
+    final manager = ConversationCoordinator(
+      repository,
+      createRuntime: (id, journal) => DemoController(
+        conversationId: id,
+        journal: journal,
+        recorder: fixture.TestRecorder(),
+        client: client,
+      ),
+    );
+    final preferences = CompanionPreferences(
+      storage: PreferenceStorage(read: () => null, write: (_) {}),
+    );
+    final library = LibraryController(api: 'http://local', client: client);
+    late String first;
+    await tester.runAsync(() async {
+      await manager.initialize();
+      first = manager.current!.conversation;
+      await manager.current!.sendText('原普通聊天问题');
+      final oldJournal = manager.current!.journal!;
+      await oldJournal.changeScope(scope);
+      await repository.addLearningReference(first, oldJournal.owner, 'record');
+      await manager.create();
+      await manager.current!.journal!.changeScope(scope);
+      await manager.delete(first);
+    });
+    Future<void> settle() async {
+      await tester.runAsync(fixture.flush);
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DemoPage(
+          coordinator: manager,
+          preferences: preferences,
+          library: library,
+        ),
+      ),
+    );
+    await settle();
+    await settle();
+    await tester.tap(find.byTooltip('查看对话'));
+    await settle();
+    expect(find.text('原普通聊天问题'), findsNothing);
+    expect(find.text('原普通回答'), findsNothing);
+    await tester.tap(find.text('带我学习'));
+    await settle();
+    await settle();
+    await tester.tap(find.text('继续上次学习'));
+    await settle();
+    await settle();
+    await tester.ensureVisible(find.text('原第三题'));
+    expect(find.text('原第三题'), findsOneWidget);
+    expect(find.text('第 3 题 / 5'), findsOneWidget);
+    expect(find.text('原普通聊天问题'), findsNothing);
+    expect(await tester.runAsync(() => repository.turns(first)), isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    manager.dispose();
+    preferences.dispose();
+    library.dispose();
+    await tester.runAsync(repository.close);
+  });
+  testWidgets('删除学习记录后聊天重新查询并移除相应入口', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final repository = DriftConversationRepository(NativeDatabase.memory());
+    final manager = ConversationCoordinator(
+      repository,
+      createRuntime: (id, journal) => DemoController(
+        conversationId: id,
+        journal: journal,
+        recorder: fixture.TestRecorder(),
+      ),
+    );
+    final preferences = CompanionPreferences(
+      storage: PreferenceStorage(read: () => null, write: (_) {}),
+    );
+    final records = <String, Map<String, dynamic>>{
+      'first': {
+        'id': 'first',
+        'document_name': '资料甲',
+        'state': {'title': '第一次学习'},
+        'source_available': true,
+      },
+      'second': {
+        'id': 'second',
+        'document_name': '资料甲',
+        'state': {'title': '第二次学习'},
+        'source_available': true,
+      },
+    };
+    final requests = <String>[];
+    final client = MockClient((request) async {
+      final path = request.url.path;
+      requests.add('${request.method} $path');
+      if (request.method == 'DELETE' &&
+          path.endsWith('/learning/records/first')) {
+        records.remove('first');
+        return http.Response('', 204);
+      }
+      if (path.endsWith('/learning/records'))
+        return http.Response(
+          jsonEncode({
+            'items': records.values.toList(),
+            'total': records.length,
+          }),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      if (path.contains('/learning/records/')) {
+        final item = records[request.url.pathSegments.last];
+        return http.Response(
+          jsonEncode(
+            item ??
+                {
+                  'error': {'message': '已删除'},
+                },
+          ),
+          item == null ? 404 : 200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      }
+      if (path.endsWith('/capabilities')) return http.Response('{}', 200);
+      if (path.endsWith('/documents') || path.endsWith('/deletions'))
+        return http.Response('{"items":[],"total":0}', 200);
+      return http.Response('{}', 404);
+    });
+    final library = LibraryController(api: 'http://local', client: client);
+    await tester.runAsync(() async {
+      await manager.initialize();
+      final journal = manager.current!.journal!;
+      await repository.addLearningReference(
+        journal.conversationId,
+        journal.owner,
+        'first',
+      );
+      await repository.addLearningReference(
+        journal.conversationId,
+        journal.owner,
+        'second',
+      );
+    });
+    Future<void> settle() async {
+      await tester.runAsync(fixture.flush);
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DemoPage(
+          coordinator: manager,
+          preferences: preferences,
+          library: library,
+        ),
+      ),
+    );
+    await settle();
+    await settle();
+    await tester.tap(find.byTooltip('查看对话'));
+    await settle();
+    expect(find.text('查看学习记录'), findsNWidgets(2));
+    await tester.tap(find.byTooltip('资料库'));
+    await settle();
+    await settle();
+    await tester.tap(find.text('学习记录'));
+    await settle();
+    await settle();
+    expect(
+      find.byTooltip('删除本次记录'),
+      findsNWidgets(2),
+      reason:
+          '$requests | ${tester.widgetList<Text>(find.byType(Text)).map((widget) => widget.data).join(' / ')}',
+    );
+    await tester.tap(find.byTooltip('删除本次记录').first);
+    await settle();
+    await tester.tap(find.text('取消'));
+    await settle();
+    expect(records.length, 2);
+    await tester.tap(find.byTooltip('删除本次记录').first);
+    await settle();
+    await tester.tap(find.text('确认删除'));
+    await settle();
+    expect(records.keys, ['second']);
+    await tester.pageBack();
+    await settle();
+    await settle();
+    await tester.tap(find.byTooltip('返回聊天'));
+    await settle();
+    await settle();
+    expect(find.text('查看学习记录'), findsOneWidget);
+    expect(
+      await tester.runAsync(
+        () => repository.learningReferences(manager.current!.conversation),
+      ),
+      ['second'],
+    );
+    expect(
+      requests
+          .where((path) => path == 'DELETE /api/v1/learning/records/first')
+          .length,
+      1,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    manager.dispose();
+    preferences.dispose();
+    library.dispose();
+    await tester.runAsync(repository.close);
   });
   testWidgets(
     'recovering storage retires a temporary runtime before any transcript',

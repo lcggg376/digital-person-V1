@@ -166,7 +166,7 @@ class _SourceAnswerState extends State<SourceAnswer> {
             );
           }
         }
-        final prefix = segment['kind'] == 'general' ? '一般知识补充：' : '';
+        final prefix = segment['kind'] == 'general' ? '模型补充：' : '';
         lines.add(
           '$prefix$text${references.isEmpty ? '' : '（${references.join('；')}）'}',
         );

@@ -1,6 +1,11 @@
 import 'package:digital_companion_demo/main.dart';
 import 'package:digital_companion_demo/demo_controller.dart';
 import 'package:digital_companion_demo/companion_preferences.dart';
+import 'package:digital_companion_demo/conversations/journal.dart';
+import 'package:digital_companion_demo/conversations/models.dart';
+import 'package:digital_companion_demo/conversations/repository.dart';
+import 'package:digital_companion_demo/library/page.dart';
+import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -113,6 +118,11 @@ void main() {
       addTearDown(tester.view.reset);
       await tester.pumpWidget(const MaterialApp(home: DemoPage()));
       await tester.pump();
+      expect(find.byTooltip('运行体检').hitTestable(), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('workspace-reading-room')),
+        findsOneWidget,
+      );
       await tester.tap(find.byTooltip('文字输入'));
       await tester.pump();
 
@@ -165,7 +175,81 @@ void main() {
     });
   }
 
-  testWidgets('desktop chat shifts a visible avatar without resizing it', (
+  testWidgets('desktop uses three rails and reports the current turn source', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1268, 713);
+    addTearDown(tester.view.reset);
+    final repository = DriftConversationRepository(NativeDatabase.memory());
+    final journal = ConversationJournal(
+      repository: repository,
+      conversationId: 'sample',
+      owner: 'test',
+      revision: 0,
+      learningTopic: '函数练习',
+      restored: const [
+        TurnRecord(
+          id: 'turn',
+          conversationId: 'sample',
+          ordinal: 0,
+          source: TurnSource.text,
+          userText: '怎样求和？',
+          assistantText: '选择合适的范围。',
+          status: GenerationStatus.completed,
+          createdAt: 1000,
+          updatedAt: 2500,
+          citations: [
+            {
+              'document_id': 'example',
+              'display_name': '函数讲义.pdf',
+              'locator': {'kind': 'pdf', 'page': 12, 'block': 3},
+            },
+          ],
+        ),
+      ],
+    );
+    final demo = DemoController(journal: journal);
+    await tester.pumpWidget(MaterialApp(home: DemoPage(controller: demo)));
+    await tester.pump();
+    final left = tester.getRect(
+      find.byKey(const ValueKey('workspace-learning')),
+    );
+    final center = tester.getRect(
+      find.byKey(const ValueKey('workspace-stage')),
+    );
+    final right = tester.getRect(
+      find.byKey(const ValueKey('workspace-context')),
+    );
+    expect(left.right, lessThan(center.left));
+    expect(center.right, lessThan(right.left));
+    expect(center.width, greaterThan(left.width + right.width));
+    final learningCard = tester.getRect(
+      find.byKey(const ValueKey('workspace-learning-card')),
+    );
+    final statusCard = tester.getRect(
+      find.byKey(const ValueKey('workspace-turn-card')),
+    );
+    expect(learningCard.height, lessThan(left.height));
+    expect(statusCard.height, lessThan(right.height));
+    final backdrop = find.byKey(const ValueKey('workspace-reading-room'));
+    expect(tester.widget<Image>(backdrop).fit, BoxFit.cover);
+    expect(find.text('主题：函数练习'), findsOneWidget);
+    expect(find.text('回答完成'), findsOneWidget);
+    expect(find.text('话轮耗时 1.5 秒'), findsOneWidget);
+    expect(find.text('函数讲义.pdf'), findsOneWidget);
+    expect(find.text('PDF 第 12 页 · 第 3 块'), findsOneWidget);
+    expect(find.byTooltip('运行体检').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    demo.dispose();
+    await tester.runAsync(repository.close);
+  });
+
+  testWidgets('desktop history keeps the avatar visible and adapts to mobile', (
     tester,
   ) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
@@ -179,7 +263,7 @@ void main() {
     await tester.tap(find.byTooltip('查看对话'));
     await tester.pump();
     final after = tester.getRect(find.byKey(const ValueKey('avatar-stage')));
-    expect(after.size, before.size);
+    expect(after.height, before.height);
     expect(after.center.dx, lessThan(before.center.dx));
     expect(find.byKey(const ValueKey('chat-panel')), findsOneWidget);
     expect(
@@ -198,6 +282,159 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
+  });
+
+  testWidgets('desktop chat panel can be resized within the available stage', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 720);
+    addTearDown(tester.view.reset);
+    final demo = DemoController();
+    await tester.pumpWidget(MaterialApp(home: DemoPage(controller: demo)));
+    await tester.pump();
+    final avatar = find.byKey(const ValueKey('avatar-stage'));
+    final originalSize = tester.getSize(avatar);
+    await tester.tap(find.byTooltip('查看对话'));
+    await tester.pump();
+    final panel = find.byKey(const ValueKey('chat-panel'));
+    final handle = find.byKey(const ValueKey('chat-resize-handle'));
+    final originalWidth = tester.getSize(panel).width;
+    await tester.drag(handle, const Offset(-100, 0));
+    await tester.pump();
+    expect(tester.getSize(panel).width, greaterThan(originalWidth));
+    expect(tester.getSize(avatar).height, originalSize.height);
+    await tester.drag(handle, const Offset(-2000, 0));
+    await tester.pump();
+    expect(
+      tester.getRect(avatar).right,
+      lessThanOrEqualTo(tester.getRect(panel).left),
+    );
+    expect(tester.getSize(avatar).height, originalSize.height);
+    expect(tester.getSize(avatar).width, greaterThan(330));
+    await tester.drag(handle, const Offset(2000, 0));
+    await tester.pump();
+    expect(tester.getSize(panel).width, originalWidth);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    demo.dispose();
+  });
+
+  testWidgets(
+    'recent exchange overlays the avatar without resizing the stage',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.reset);
+      final demo = DemoController();
+      await tester.pumpWidget(MaterialApp(home: DemoPage(controller: demo)));
+      await tester.pump();
+      final stage = find.byKey(const ValueKey('avatar-stage'));
+      final before = tester.getRect(stage);
+      demo.messages.addAll([
+        {'role': 'user', 'content': '你好'},
+        {'role': 'assistant', 'content': '你好，我是小七。'},
+      ]);
+      demo.changed();
+      await tester.pump();
+      expect(tester.getRect(stage), before);
+      final question = tester.getRect(
+        find.byKey(const ValueKey('current-question')),
+      );
+      final answer = tester.getRect(
+        find.byKey(const ValueKey('current-answer')),
+      );
+      expect(question.center.dx, greaterThan(answer.center.dx));
+      expect(tester.getRect(stage).overlaps(answer), isTrue);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      demo.dispose();
+    },
+  );
+
+  testWidgets('restored messages stay in history until a new exchange', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final demo = DemoController();
+    demo.messages.addAll([
+      {'role': 'user', 'content': '以前的问题'},
+      {'role': 'assistant', 'content': '以前的回答'},
+    ]);
+    await tester.pumpWidget(MaterialApp(home: DemoPage(controller: demo)));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('current-exchange-card')), findsNothing);
+
+    await tester.tap(find.byTooltip('查看对话'));
+    await tester.pump();
+    expect(find.text('以前的问题'), findsOneWidget);
+    expect(find.text('以前的回答'), findsOneWidget);
+    await tester.tap(find.byTooltip('返回人物'));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('current-exchange-card')), findsNothing);
+
+    demo.messages.add({'role': 'user', 'content': '现在的问题'});
+    demo.changed();
+    await tester.pump();
+    expect(find.text('你：现在的问题'), findsOneWidget);
+    expect(find.text('小七：以前的回答'), findsNothing);
+    demo.messages.add({'role': 'assistant', 'content': '现在的回答'});
+    demo.changed();
+    await tester.pump();
+    expect(find.text('小七：现在的回答'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    await tester.pumpWidget(MaterialApp(home: DemoPage(controller: demo)));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('current-exchange-card')), findsNothing);
+    await tester.tap(find.byTooltip('查看对话'));
+    await tester.pump();
+    expect(find.text('现在的问题'), findsOneWidget);
+    expect(find.text('现在的回答'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    demo.dispose();
+  });
+
+  testWidgets('returning from the full-page library preserves the draft', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 720);
+    addTearDown(tester.view.reset);
+    final demo = DemoController();
+    await tester.pumpWidget(MaterialApp(home: DemoPage(controller: demo)));
+    await tester.pump();
+    await tester.tap(find.byTooltip('文字输入'));
+    await tester.pump();
+    await tester.enterText(find.byType(TextField), '保留这段草稿');
+    await tester.tap(find.byTooltip('资料库'));
+    await tester.pump();
+    final returnAction = find.byTooltip('返回聊天');
+    expect(returnAction.hitTestable(), findsOneWidget);
+    final libraryBounds = tester.getRect(find.byType(LibraryPane));
+    expect(libraryBounds.width, 1280);
+    expect(
+      tester.getCenter(returnAction).dx,
+      greaterThan(libraryBounds.center.dx),
+    );
+    await tester.tap(returnAction);
+    await tester.pump();
+    expect(find.text('保留这段草稿'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    demo.dispose();
   });
 
   testWidgets('settings restore without audio and remain usable on mobile', (
@@ -259,8 +496,13 @@ void main() {
       debugDefaultTargetPlatformOverride = TargetPlatform.linux;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
       final demo = DemoController();
-      demo.messages.add({'role': 'assistant', 'content': '这是已经完成的答案。'});
       await tester.pumpWidget(MaterialApp(home: DemoPage(controller: demo)));
+      await tester.pump();
+      demo.messages.addAll([
+        {'role': 'user', 'content': '请回答'},
+        {'role': 'assistant', 'content': '这是已经完成的答案。'},
+      ]);
+      demo.changed();
       await tester.pump();
       expect(find.byKey(const ValueKey('current-answer')), findsOneWidget);
       await tester.tap(find.byTooltip('文字输入'));
@@ -304,8 +546,10 @@ void main() {
       tester.view.physicalSize = const Size(1280, 900);
       addTearDown(tester.view.reset);
       final demo = DemoController();
-      demo.messages.add({'role': 'user', 'content': '你是谁', 'pending': 'true'});
       await tester.pumpWidget(MaterialApp(home: DemoPage(controller: demo)));
+      await tester.pump();
+      demo.messages.add({'role': 'user', 'content': '你是谁', 'pending': 'true'});
+      demo.changed();
       await tester.pump();
       expect(find.text('你：你是谁'), findsOneWidget);
       expect(find.byKey(const ValueKey('current-answer')), findsNothing);

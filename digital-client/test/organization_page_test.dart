@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:digital_companion_demo/library/controller.dart';
@@ -20,6 +21,17 @@ const _source = {
   'available': true,
   'supports_content': true,
   'locator': {'kind': 'markdown', 'block': 1},
+};
+const _incompleteBatch = {
+  'number': 10,
+  'chapter_number': 2,
+  'chapter_title': '第 3 章 检索',
+  'status': 'incomplete',
+  'stage': '生成建议',
+  'reason': '引用了 13 个事实，上限为 12 个',
+  'sources': [
+    {..._source, 'start_offset': 2, 'end_offset': 7},
+  ],
 };
 
 http.Response _json(Object value, [int status = 200]) => http.Response(
@@ -74,6 +86,546 @@ Future<void> _tap(WidgetTester tester, Finder finder) async {
 }
 
 void main() {
+  for (final status in ['queued', 'running']) {
+    testWidgets('stops a $status job and keeps old suggestions', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final pendingStop = Completer<http.Response>();
+      final pendingPoll = Completer<http.Response>();
+      var stopped = false;
+      var stopRequests = 0;
+      var pollRequests = 0;
+      var startRequests = 0;
+      final activeJob = {
+        'id': 'j1',
+        'chapter_id': null,
+        'status': status,
+        if (status == 'running') ...{
+          'total_batches': 3,
+          'completed_batches': 1,
+          'incomplete_batches': 0,
+        },
+      };
+      final stoppedJob = {
+        ...activeJob,
+        'status': 'stopped',
+        'message': '整理已停止',
+      };
+      final library = _library((req) async {
+        if (req.method == 'POST' && req.url.path.endsWith('/jobs/j1/stop')) {
+          stopRequests++;
+          return pendingStop.future;
+        }
+        if (req.method == 'GET' && req.url.path.endsWith('/jobs/j1')) {
+          pollRequests++;
+          return pendingPoll.future;
+        }
+        if (req.method == 'POST' && req.url.path.endsWith('/jobs')) {
+          startRequests++;
+          expect(jsonDecode(req.body)['request_id'], isA<String>());
+          return _json({'id': 'j2', 'chapter_id': null, 'status': 'queued'});
+        }
+        return _json(
+          _detail(
+            jobs: [stopped ? stoppedJob : activeJob],
+            suggestions: [_suggestion('old', '以前的整理建议')],
+          ),
+        );
+      });
+      addTearDown(library.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OrganizationPage(library: library, documentId: 'document-1'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      if (status == 'running') {
+        await tester.pump(const Duration(seconds: 2));
+        expect(pollRequests, 1);
+      }
+
+      await tester.tap(find.text('停止整理'));
+      await tester.pump();
+      final stopping = find.widgetWithText(OutlinedButton, '正在停止…');
+      expect(tester.widget<OutlinedButton>(stopping).onPressed, isNull);
+      await tester.tap(stopping);
+      await tester.pump(const Duration(seconds: 3));
+      expect(stopRequests, 1);
+      expect(pollRequests, status == 'running' ? 1 : 0);
+
+      stopped = true;
+      pendingStop.complete(_json(stoppedJob));
+      await tester.pumpAndSettle();
+      if (status == 'running') {
+        pendingPoll.complete(_json(activeJob));
+        await tester.pumpAndSettle();
+        expect(find.text('全文 3 批，完成 1 批，0 批未完成'), findsOneWidget);
+      }
+      expect(find.text('整理已停止'), findsOneWidget);
+      expect(find.text('停止整理'), findsNothing);
+      expect(find.text('以前的整理建议'), findsOneWidget);
+      expect(startRequests, 0);
+      await _tap(tester, find.text('开始整理'));
+      expect(startRequests, 1);
+      expect(find.text('等待整理'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('stop leaves a job that already succeeded readable', (
+    tester,
+  ) async {
+    const activeJob = {'id': 'j1', 'chapter_id': null, 'status': 'running'};
+    final completedJob = {
+      ...activeJob,
+      'status': 'succeeded',
+      'verified_count': 1,
+      'candidate_count': 1,
+      'total_batches': 1,
+      'completed_batches': 1,
+      'incomplete_batches': 0,
+    };
+    var completed = false;
+    final library = _library((req) async {
+      if (req.method == 'POST' && req.url.path.endsWith('/jobs/j1/stop')) {
+        completed = true;
+        return _json(completedJob);
+      }
+      return _json(
+        _detail(
+          jobs: [completed ? completedJob : activeJob],
+          suggestions: [if (completed) _suggestion('j1-p1', '本轮整理建议')],
+        ),
+      );
+    });
+    addTearDown(library.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: OrganizationPage(library: library, documentId: 'document-1'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('停止整理'));
+    expect(completed, isTrue);
+    expect(find.text('整理已停止'), findsNothing);
+    expect(find.text('全文 1 批，完成 1 批，0 批未完成'), findsOneWidget);
+    expect(find.text('共 1 条建议，核对通过 1 条（100%），待核对 0 条'), findsOneWidget);
+    expect(find.text('本轮整理建议'), findsOneWidget);
+  });
+
+  testWidgets('stopping an active chapter job displays its terminal status', (
+    tester,
+  ) async {
+    const activeJob = {'id': 'j1', 'chapter_id': 'c1', 'status': 'running'};
+    final stoppedJob = {...activeJob, 'status': 'stopped'};
+    var stopped = false;
+    final library = _library((req) async {
+      if (req.method == 'POST' && req.url.path.endsWith('/jobs/j1/stop')) {
+        stopped = true;
+        return _json(stoppedJob);
+      }
+      return _json(
+        _detail(
+          chapters: [
+            {'id': 'c1', 'title': '第一章', 'available': true},
+          ],
+          jobs: [stopped ? stoppedJob : activeJob],
+        ),
+      );
+    });
+    addTearDown(library.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: OrganizationPage(library: library, documentId: 'document-1'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('停止整理'));
+    expect(find.text('整理已停止'), findsOneWidget);
+    expect(
+      tester
+          .widget<DropdownButton<String>>(
+            find.byType(DropdownButton<String>).first,
+          )
+          .value,
+      'c1',
+    );
+  });
+
+  testWidgets('unverified relation sources do not claim a supported relation', (
+    tester,
+  ) async {
+    final library = _library(
+      (req) async => _json(
+        _detail(
+          suggestions: [
+            {
+              ..._suggestion(
+                'r1',
+                '未经验证的关系',
+                kind: 'relation',
+                relation: {'type': 'related', 'from': 'p1', 'to': 'p2'},
+                sources: [
+                  {..._source, 'context_type': 'relation_endpoint'},
+                ],
+              ),
+              'verification_status': 'unverified',
+            },
+          ],
+        ),
+      ),
+    );
+    addTearDown(library.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: OrganizationPage(library: library, documentId: 'document-1'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('以下为关联知识点的原文，不代表已证实它们之间的关系。'), findsOneWidget);
+    expect(find.textContaining('待核对出处'), findsOneWidget);
+    expect(find.text('未经验证的关系'), findsNothing);
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '接受'))
+          .onPressed,
+      isNull,
+    );
+  });
+
+  testWidgets('desktop shows actual 70 percent and opens failed batch source', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 850);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    var contentRequests = 0;
+    final library = _library((req) async {
+      if (req.url.path.endsWith('/content')) {
+        contentRequests++;
+        expect(req.url.queryParameters['blockId'], 'b1');
+        return _json({
+          'items': [
+            {'id': 'b1', 'text': '失败批次的原始正文'},
+          ],
+        });
+      }
+      return _json(
+        _detail(
+          jobs: [
+            {
+              'id': 'j1',
+              'status': 'succeeded',
+              'chapter_id': null,
+              'verified_count': 21,
+              'candidate_count': 30,
+              'total_batches': 18,
+              'completed_batches': 17,
+              'incomplete_batches': 1,
+              'batches': [_incompleteBatch],
+            },
+          ],
+        ),
+      );
+    });
+    addTearDown(library.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: OrganizationPage(library: library, documentId: 'document-1'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('全文 18 批，完成 17 批，1 批未完成'), findsOneWidget);
+    expect(find.text('共 30 条建议，核对通过 21 条（70%），待核对 9 条'), findsOneWidget);
+    expect(find.text('第 3 章 检索 · 第 2 批（全文第 10 批）'), findsOneWidget);
+    expect(find.text('生成建议 · 引用了 13 个事实，上限为 12 个'), findsOneWidget);
+    await _tap(tester, find.text('批次原文 · 第 1 块 · 第 3–7 字符'));
+    expect(contentRequests, 1);
+    expect(find.text('失败批次的原始正文'), findsOneWidget);
+  });
+
+  testWidgets('mobile refresh distinguishes 0 percent from zero suggestions', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    var candidates = 2;
+    final library = _library(
+      (req) async => _json(
+        _detail(
+          jobs: [
+            {
+              'id': 'j1',
+              'status': 'succeeded',
+              'chapter_id': null,
+              'verified_count': 0,
+              'candidate_count': candidates,
+              'total_batches': 10,
+              'completed_batches': 9,
+              'incomplete_batches': 1,
+              'batches': [_incompleteBatch],
+            },
+          ],
+        ),
+      ),
+    );
+    addTearDown(library.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: OrganizationPage(library: library, documentId: 'document-1'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('共 2 条建议，核对通过 0 条（0%），待核对 2 条'), findsOneWidget);
+    candidates = 0;
+    await _tap(tester, find.byTooltip('刷新整理结果'));
+    expect(find.text('共 0 条建议，无建议可核对'), findsOneWidget);
+    expect(find.textContaining('（0%）'), findsNothing);
+    expect(find.text('全文 10 批，完成 9 批，1 批未完成'), findsOneWidget);
+    expect(find.text('生成建议 · 引用了 13 个事实，上限为 12 个'), findsOneWidget);
+  });
+
+  testWidgets(
+    'running whole-document job updates batch coverage while polling',
+    (tester) async {
+      const runningJob = {
+        'id': 'j1',
+        'status': 'running',
+        'chapter_id': null,
+        'total_batches': 18,
+        'completed_batches': 9,
+        'incomplete_batches': 0,
+      };
+      final library = _library((req) async {
+        if (req.url.path.endsWith('/jobs/j1')) {
+          return _json({
+            ...runningJob,
+            'incomplete_batches': 1,
+            'batches': [_incompleteBatch],
+          });
+        }
+        return _json(_detail(jobs: [runningJob]));
+      });
+      addTearDown(library.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OrganizationPage(library: library, documentId: 'document-1'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('全文 18 批，完成 9 批，0 批未完成'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+      expect(find.text('全文 18 批，完成 9 批，1 批未完成'), findsOneWidget);
+      expect(find.text('生成建议 · 引用了 13 个事实，上限为 12 个'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('deleted batch history keeps its reason without a source link', (
+    tester,
+  ) async {
+    final library = _library(
+      (req) async => _json(
+        _detail(
+          document: {..._document, 'deleted': true},
+          jobs: [
+            {
+              'id': 'j1',
+              'status': 'succeeded',
+              'chapter_id': null,
+              'verified_count': 0,
+              'candidate_count': 0,
+              'total_batches': 10,
+              'completed_batches': 9,
+              'incomplete_batches': 1,
+              'batches': [_incompleteBatch],
+            },
+          ],
+        ),
+      ),
+    );
+    addTearDown(library.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: OrganizationPage(library: library, documentId: 'document-1'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('生成建议 · 引用了 13 个事实，上限为 12 个'), findsOneWidget);
+    const source = '来源已失效 · 第 1 块 · 第 3–7 字符';
+    expect(find.text(source), findsOneWidget);
+    expect(find.widgetWithText(TextButton, source), findsNothing);
+  });
+
+  testWidgets('unverified deleted source cannot be opened', (tester) async {
+    var contentRequests = 0;
+    final library = _library((req) async {
+      if (req.url.path.endsWith('/content')) contentRequests++;
+      return _json(
+        _detail(
+          suggestions: [
+            {
+              ..._suggestion(
+                'u3',
+                '不能确认的内容',
+                sources: [
+                  {..._source, 'available': false},
+                ],
+              ),
+              'verification_status': 'unverified',
+            },
+          ],
+        ),
+      );
+    });
+    addTearDown(library.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: OrganizationPage(library: library, documentId: 'document-1'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('来源已失效'), findsOneWidget);
+    expect(find.widgetWithText(TextButton, '来源已失效'), findsNothing);
+    expect(contentRequests, 0);
+  });
+
+  testWidgets('unknown verification status cannot be accepted', (tester) async {
+    final library = _library(
+      (req) async => _json(
+        _detail(
+          suggestions: [
+            {
+              ..._suggestion('u2', '未识别的内容'),
+              'verification_status': 'future-status',
+            },
+          ],
+        ),
+      ),
+    );
+    addTearDown(library.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: OrganizationPage(library: library, documentId: 'document-1'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('待核对原文'), findsOneWidget);
+    expect(find.text('未识别的内容'), findsNothing);
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '接受'))
+          .onPressed,
+      isNull,
+    );
+  });
+
+  testWidgets(
+    'shows per-job verification counts only for complete valid summaries',
+    (tester) async {
+      var includeCounts = true;
+      final library = _library(
+        (req) async => _json(
+          _detail(
+            jobs: [
+              {
+                'id': 'j1',
+                'status': 'succeeded',
+                'chapter_id': null,
+                if (includeCounts) ...{
+                  'verified_count': 8,
+                  'candidate_count': 10,
+                },
+              },
+            ],
+          ),
+        ),
+      );
+      addTearDown(library.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OrganizationPage(library: library, documentId: 'document-1'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('建议核对：已通过 8/10，待核对 2'), findsOneWidget);
+      includeCounts = false;
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OrganizationPage(library: library, documentId: 'document-1'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('建议核对：'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'unverified suggestion only exposes source and cannot be accepted',
+    (tester) async {
+      var contentRequests = 0;
+      final library = _library((req) async {
+        if (req.url.path.endsWith('/content')) {
+          contentRequests++;
+          expect(req.url.queryParameters['blockId'], 'b1');
+          return _json({
+            'items': [
+              {'id': 'b1', 'text': '原文中的事实'},
+            ],
+          });
+        }
+        return _json(
+          _detail(
+            suggestions: [
+              {
+                ..._suggestion('u1', '不能确认的标题'),
+                'body': '不能确认的模型表述',
+                'verification_status': 'unverified',
+              },
+            ],
+          ),
+        );
+      });
+      addTearDown(library.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OrganizationPage(library: library, documentId: 'document-1'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('待核对原文'), findsOneWidget);
+      expect(find.textContaining('该建议尚未通过原文核对'), findsOneWidget);
+      expect(find.text('不能确认的标题'), findsNothing);
+      expect(find.text('不能确认的模型表述'), findsNothing);
+      expect(
+        tester
+            .widget<FilledButton>(find.widgetWithText(FilledButton, '接受'))
+            .onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<OutlinedButton>(
+              find.widgetWithText(OutlinedButton, '修改后确认'),
+            )
+            .onPressed,
+        isNull,
+      );
+      await _tap(tester, find.textContaining('待核对出处'));
+      expect(contentRequests, 1);
+      expect(find.text('原文中的事实'), findsOneWidget);
+    },
+  );
+
   testWidgets(
     'library entry uses manual generation and AI chapters for browsing',
     (tester) async {

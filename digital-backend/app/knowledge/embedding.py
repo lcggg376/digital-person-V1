@@ -1,6 +1,7 @@
 """Pinned local Chinese BGE ONNX inference; no network or placeholder vectors."""
 
 import hashlib
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid5
@@ -10,6 +11,7 @@ import onnxruntime as ort
 from tokenizers import Tokenizer
 
 from app.knowledge.contracts import SourceBlock
+from app.knowledge.headings import pdf_heading_reliable
 from app.knowledge.limits import LIMITS
 
 MODEL_ID = "Xenova/bge-small-zh-v1.5"
@@ -24,6 +26,19 @@ MODEL_FILES = {
     "tokenizer.json": "48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26",
 }
 
+# Historical imports may have persisted Markdown image placeholders as text.
+# Only exclude blocks made entirely of placeholders; keep surrounding prose.
+_IMAGE_PLACEHOLDER_ONLY = re.compile(r"(?:\s*\[图片：[^\]\r\n]*\]\s*)+")
+
+
+@dataclass(frozen=True)
+class ChunkSource:
+    block_id: UUID
+    start: int
+    end: int
+    chunk_start: int
+    chunk_end: int
+
 
 @dataclass(frozen=True)
 class Chunk:
@@ -32,28 +47,97 @@ class Chunk:
     start: int
     end: int
     text: str
+    sources: tuple[ChunkSource, ...] = ()
 
 
 def make_chunks(blocks: list[SourceBlock]) -> list[Chunk]:
     chunks = []
-    for block in blocks:
+
+    def append(block, start, end):
+        text = block.text[start:end]
+        chunks.append(
+            Chunk(
+                uuid5(block.parse_version, f"{block.id}:{start}:{end}"),
+                block.id,
+                start,
+                end,
+                text,
+                (ChunkSource(block.id, start, end, 0, len(text)),),
+            )
+        )
+
+    def split(block):
         start = 0
         while start < len(block.text):
             end = min(start + 350, len(block.text))
-            chunks.append(
-                Chunk(
-                    uuid5(block.parse_version, f"{block.id}:{start}:{end}"),
-                    block.id,
-                    start,
-                    end,
-                    block.text[start:end],
-                )
-            )
+            append(block, start, end)
             if len(chunks) > LIMITS.chunks:
                 raise ValueError("资料分块数量超过限制")
             if end == len(block.text):
                 break
             start = end - 40
+
+    def section(group, reliable):
+        if not group:
+            return
+        text = "\n".join(b.text for b in group)
+        if reliable and len(group) > 1 and len(text) <= 350:
+            sources, position = [], 0
+            for block in group:
+                sources.append(
+                    ChunkSource(block.id, 0, len(block.text), position, position + len(block.text))
+                )
+                position += len(block.text) + 1
+            first = group[0]
+            identity = ":".join(str(b.id) for b in group)
+            chunks.append(
+                Chunk(
+                    uuid5(first.parse_version, f"section:{identity}"),
+                    first.id,
+                    0,
+                    len(first.text),
+                    text,
+                    tuple(sources),
+                )
+            )
+        else:
+            for block in group:
+                split(block)
+
+    group = []
+    reliable = False
+    pdf_blocks = [b.model_dump(mode="python") for b in blocks if b.locator.kind == "pdf"]
+    pdf_headings = [b for b in pdf_blocks if b["kind"] == "heading"]
+    reliable_pdf = set()
+    for index, heading in enumerate(pdf_headings):
+        following = next(
+            (
+                h
+                for h in pdf_headings[index + 1 :]
+                if h["heading_level"] <= heading["heading_level"]
+            ),
+            None,
+        )
+        if pdf_heading_reliable(pdf_blocks, heading, following):
+            reliable_pdf.add(heading["id"])
+    for block in blocks:
+        if block.kind == "heading":
+            section(group, reliable)
+            reliable = not _IMAGE_PLACEHOLDER_ONLY.fullmatch(block.text) and (
+                block.locator.kind != "pdf" or block.id in reliable_pdf
+            )
+            group = [block] if reliable else []
+            if not reliable and not _IMAGE_PLACEHOLDER_ONLY.fullmatch(block.text):
+                split(block)
+        elif _IMAGE_PLACEHOLDER_ONLY.fullmatch(block.text):
+            continue
+        elif reliable:
+            group.append(block)
+        else:
+            split(block)
+    section(group, reliable)
+    if len(chunks) > LIMITS.chunks:
+        raise ValueError("资料分块数量超过限制")
     return chunks
 
 

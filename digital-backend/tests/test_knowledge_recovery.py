@@ -95,11 +95,14 @@ def test_publication_commit_failure_rolls_back_all_content_and_rejects_incomplet
 ):
     doc = repository.import_document(uuid4(), "test.md", "markdown", 20, "b" * 64)
     path = tmp_path / "test.md"
-    path.write_text("# 课程\n\n细胞膜控制物质进出。", encoding="utf-8")
+    path.write_text(
+        "# 课程\n\n细胞膜控制物质进出。\n\n## 第二节\n\n细胞核保存遗传信息。", encoding="utf-8"
+    )
     owner = uuid4()
     job = repository.claim(owner)
     result = parse_document(path, "markdown", doc["id"], uuid4())
     chunks = make_chunks(result.blocks)
+    assert len(chunks) >= 2
     vectors = LocalEmbedding().embed([c.text for c in chunks])
     with pytest.raises(KnowledgeError, match="不完整"):
         repository.publish(job["id"], owner, result, chunks[:1], vectors[:1])

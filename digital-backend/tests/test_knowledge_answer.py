@@ -66,7 +66,8 @@ def test_citations_validate_quote_and_support_and_keep_speech_clean(monkeypatch)
     assert "《讲义.pdf》第 12 页 解析文本块 4" in result["assistant_text"]
     assert "paragraph" not in result["citations"][0]["locator"]
     assert "先进先出" not in result["assistant_text"]
-    assert "证据不足" in result["assistant_text"]
+    assert "部分补充内容缺少可靠依据，已省略。" in result["assistant_text"]
+    assert "部分补充内容缺少可靠依据，已省略。" in result["speech_text"]
     assert "讲义" not in result["speech_text"]
     assert len(result["citations"]) == 1
     assert repository.validations == 3
@@ -74,11 +75,73 @@ def test_citations_validate_quote_and_support_and_keep_speech_clean(monkeypatch)
     assert len(request["evidence"]) == 1
 
 
+def test_partial_answer_distinguishes_filtered_claims_from_model_uncertainty(monkeypatch):
+    monkeypatch.setattr(answer, "_vectorize", lambda query: [1])
+    mimo = Mimo(
+        [
+            {
+                "claims": [
+                    {"text": "栈后进先出。", "evidence_id": "E1", "quote": "后进先出"},
+                    {"text": "无依据的补充。", "evidence_id": "E1", "quote": "不存在"},
+                ],
+                "insufficient": True,
+                "general": "",
+            },
+            {"supported": [True]},
+        ]
+    )
+    result = asyncio.run(answer.answer(mimo, Repository(), "栈如何工作？", [], {}))
+    assert "栈后进先出" in result["assistant_text"]
+    assert "无依据的补充" not in result["assistant_text"]
+    assert "部分补充内容缺少可靠依据，已省略。" in result["assistant_text"]
+    assert "所选资料对问题的部分内容证据不足。" in result["assistant_text"]
+    assert "部分补充内容缺少可靠依据，已省略。" in result["speech_text"]
+    assert "讲义" not in result["speech_text"]
+
+
+def test_partial_answer_with_model_uncertainty_keeps_insufficiency_notice(monkeypatch):
+    monkeypatch.setattr(answer, "_vectorize", lambda query: [1])
+    mimo = Mimo(
+        [
+            {
+                "claims": [{"text": "栈后进先出。", "evidence_id": "E1", "quote": "后进先出"}],
+                "insufficient": True,
+                "general": "",
+            },
+            {"supported": [True]},
+        ]
+    )
+    result = asyncio.run(answer.answer(mimo, Repository(), "栈如何工作？", [], {}))
+    assert "所选资料对问题的部分内容证据不足。" in result["assistant_text"]
+    assert "已省略" not in result["assistant_text"]
+
+
 def test_materials_only_suppresses_general_even_if_model_ignores_instruction(monkeypatch):
     monkeypatch.setattr(answer, "_vectorize", lambda query: [1])
     mimo = Mimo([{"claims": [], "insufficient": True, "general": "一般解释"}])
     result = asyncio.run(answer.answer(mimo, Repository(), "请只依据资料回答", [], {}))
     assert "一般解释" not in result["assistant_text"]
+
+
+def test_model_supplement_is_labelled_and_does_not_claim_document_source(monkeypatch):
+    monkeypatch.setattr(answer, "_vectorize", lambda query: [1])
+    mimo = Mimo([{"claims": [], "insufficient": True, "general": "这是模型的补充说明。"}])
+    result = asyncio.run(answer.answer(mimo, Repository(), "资料没说明的内容是什么？", [], {}))
+    assert "所选资料的证据不足" in result["assistant_text"]
+    assert "模型补充：这是模型的补充说明。" in result["assistant_text"]
+    assert "模型补充，" in result["speech_text"]
+    assert result["citations"] == []
+    assert result["segments"][-1]["kind"] == "general"
+    assert "资料不足以回答问题时" in mimo.calls[0]["messages"][0]["content"]
+
+
+def test_model_supplement_without_claims_still_discloses_lack_of_evidence(monkeypatch):
+    monkeypatch.setattr(answer, "_vectorize", lambda query: [1])
+    mimo = Mimo([{"claims": [], "insufficient": False, "general": "补充信息。"}])
+    result = asyncio.run(answer.answer(mimo, Repository(), "请解释", [], {}))
+    assert "证据不足" in result["assistant_text"]
+    assert "模型补充：补充信息。" in result["assistant_text"]
+    assert result["citations"] == []
 
 
 def test_invalid_verifier_response_fails(monkeypatch):

@@ -77,6 +77,7 @@ def test_organization_generation_review_retry_and_deleted_source(repository, tmp
     worker = OrganizationWorker(OrganizationStore(repository), app.state.mimo)
     assert asyncio.run(worker.run_once())
     assert client.get(job_url).json()["status"] == "succeeded"
+    assert client.post(f"{job_url}/stop").json()["status"] == "succeeded"
     overview = client.get(organize).json()
     assert overview["jobs"][0]["status"] == "succeeded"
     assert len(overview["suggestions"]) == 1
@@ -114,6 +115,58 @@ def test_organization_generation_review_retry_and_deleted_source(repository, tmp
     assert client.get(organize).json()["suggestions"] == [point]
     assert any(job["status"] == "failed" for job in client.get(organize).json()["jobs"])
 
+    whole = client.post(f"{organize}/jobs", json={"request_id": str(uuid4())})
+    assert whole.status_code == 202, whole.text
+    round_id = whole.json()["id"]
+    round_owner = uuid4()
+    store = OrganizationStore(repository)
+    assert str(store.claim(round_owner)["id"]) == round_id
+    store.record_batch(
+        round_id,
+        round_owner,
+        {
+            "number": 1,
+            "chapter_number": 1,
+            "chapter_title": "一元方程",
+            "status": "incomplete",
+            "stage": "生成建议",
+            "reason": "模型请求超时",
+            "sources": [{"block_id": source["block_id"]}],
+        },
+        total_batches=1,
+    )
+    whole_url = f"{organize}/jobs/{round_id}"
+    assert client.get(whole_url).json()["incomplete_batches"] == 1
+    store.publish(round_id, round_owner, [], batch_report={"total_batches": 1})
+    whole_job = client.get(whole_url).json()
+    assert whole_job["status"] == "succeeded"
+    assert whole_job["candidate_count"] == 0
+    assert whole_job["suggestions"] == []
+    failure_source = whole_job["batches"][0]["sources"][0]
+    assert failure_source["available"]
+    assert (
+        client.get(
+            f"{BASE}/documents/{identity}/content", params={"blockId": failure_source["block_id"]}
+        ).json()["items"][0]["text"]
+        == "移项后合并同类项。"
+    )
+    listed_job = next(job for job in client.get(organize).json()["jobs"] if job["id"] == round_id)
+    assert listed_job["batches"] == whole_job["batches"]
+    assert client.post(f"{whole_url}/stop").json() == whole_job
+
+    pending = client.post(f"{organize}/jobs", json={"request_id": str(uuid4())})
+    assert pending.status_code == 202, pending.text
+    pending_url = f"{organize}/jobs/{pending.json()['id']}"
+    stopped = client.post(f"{pending_url}/stop")
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json()["status"] == "stopped"
+    assert stopped.json()["message"] == "整理已停止"
+    assert client.post(f"{pending_url}/stop").json() == stopped.json()
+    assert client.get(pending_url).json() == stopped.json()
+    assert client.post(f"{organize}/jobs/{uuid4()}/stop").status_code == 404
+    assert store.claim(uuid4()) is None
+    assert client.get(organize).json()["suggestions"] == [point]
+
     assert client.delete(f"{BASE}/documents/{identity}").status_code == 200
     assert client.get(f"{BASE}/documents/{identity}/content").status_code == 404
     assert client.get(f"{BASE}/organization").json()["items"][0]["deleted"]
@@ -122,3 +175,7 @@ def test_organization_generation_review_retry_and_deleted_source(repository, tmp
     assert retained["personal_note"] == point["personal_note"]
     assert not retained["sources"][0]["available"]
     assert not retained["sources"][0]["supports_content"]
+    failed_batch = client.get(whole_url).json()["batches"][0]
+    assert failed_batch["reason"] == "模型请求超时"
+    assert not failed_batch["sources"][0]["available"]
+    assert not failed_batch["sources"][0]["supports_content"]

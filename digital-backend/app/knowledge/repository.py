@@ -59,6 +59,10 @@ class KnowledgeRepository:
             ) from error
 
     def migrate(self):
+        from collections import Counter
+
+        from app.knowledge.lexical import tokenize
+
         with self.transaction() as connection:
             connection.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", [self.schema]
@@ -79,6 +83,22 @@ class KnowledgeRepository:
                         "SCHEMA_VERSION", "资料数据库版本不兼容，原数据已保留", 503
                     )
             connection.execute(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
+            missing = connection.execute(
+                "SELECT id,text FROM document_chunks WHERE token_count IS NULL"
+            ).fetchall()
+            with connection.cursor() as cursor:
+                for row in missing:
+                    terms = Counter(tokenize(row["text"]))
+                    if terms:
+                        cursor.executemany(
+                            "INSERT INTO document_chunk_terms(chunk_id,term,frequency) "
+                            "VALUES(%s,%s,%s)",
+                            [(row["id"], term, count) for term, count in terms.items()],
+                        )
+                    cursor.execute(
+                        "UPDATE document_chunks SET token_count=%s WHERE id=%s",
+                        [sum(terms.values()), row["id"]],
+                    )
 
     def drop_test_schema(self):
         if not self.schema.startswith("knowledge_test_"):
@@ -409,9 +429,12 @@ class KnowledgeRepository:
             files.recover(documents, live_jobs)
 
     def publish(self, job_id, owner, result, chunks, vectors):
+        from collections import Counter
+
         import numpy as np
 
         from app.knowledge.embedding import DIMENSIONS, MODEL_ID, MODEL_REVISION, make_chunks
+        from app.knowledge.lexical import tokenize
         from app.knowledge.limits import LIMITS
 
         values = np.asarray(vectors, dtype=np.float32)
@@ -432,13 +455,15 @@ class KnowledgeRepository:
             raise KnowledgeError("INVALID_SOURCE", "正文与分块不完整，不能发布资料", 422)
         version = result.blocks[0].parse_version
         for chunk in chunks:
-            block = blocks.get(chunk.block_id)
-            if (
-                not block
-                or not 0 <= chunk.start < chunk.end <= len(block.text)
-                or chunk.text != block.text[chunk.start : chunk.end]
-            ):
-                raise KnowledgeError("INVALID_SOURCE", "分块来源位置无效，不能发布资料", 422)
+            for source in chunk.sources:
+                block = blocks.get(source.block_id)
+                if (
+                    not block
+                    or not 0 <= source.start < source.end <= len(block.text)
+                    or chunk.text[source.chunk_start : source.chunk_end]
+                    != block.text[source.start : source.end]
+                ):
+                    raise KnowledgeError("INVALID_SOURCE", "分块来源位置无效，不能发布资料", 422)
         with self.transaction() as connection:
             job, _ = self._owned_job(connection, job_id, owner)
             if any(
@@ -487,6 +512,28 @@ class KnowledgeRepository:
                         for c, v in zip(chunks, values, strict=True)
                     ],
                 )
+                cursor.executemany(
+                    """INSERT INTO document_chunk_sources
+                    (chunk_id,block_id,start_offset,end_offset,chunk_start,chunk_end,ordinal)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s)""",
+                    [
+                        (c.id, s.block_id, s.start, s.end, s.chunk_start, s.chunk_end, i)
+                        for c in chunks
+                        for i, s in enumerate(c.sources)
+                    ],
+                )
+                for chunk in chunks:
+                    terms = Counter(tokenize(chunk.text))
+                    cursor.execute(
+                        "UPDATE document_chunks SET token_count=%s WHERE id=%s",
+                        [sum(terms.values()), chunk.id],
+                    )
+                    if terms:
+                        cursor.executemany(
+                            "INSERT INTO document_chunk_terms(chunk_id,term,frequency) "
+                            "VALUES(%s,%s,%s)",
+                            [(chunk.id, term, count) for term, count in terms.items()],
+                        )
             connection.execute(
                 """UPDATE documents SET status='ready',active_parse_version=%s,
                 quality=%s,warnings=%s,
@@ -557,7 +604,7 @@ class KnowledgeRepository:
         if not allowed_ids:
             return []
         with self.transaction() as connection:
-            return connection.execute(
+            rows = connection.execute(
                 """SELECT c.id,c.document_id,c.block_id,c.parse_version,c.text,
                 c.start_offset,c.end_offset,b.locator,d.display_name,
                 1-(c.embedding<=>%s::vector) AS score FROM document_chunks c
@@ -575,6 +622,27 @@ class KnowledgeRepository:
                     max(1, min(limit, 20)),
                 ],
             ).fetchall()
+            expanded = []
+            for row in rows:
+                sources = connection.execute(
+                    """SELECT s.block_id,s.start_offset,s.end_offset,b.text,b.locator,b.kind
+                    FROM document_chunk_sources s JOIN document_blocks b ON b.id=s.block_id
+                    WHERE s.chunk_id=%s ORDER BY s.ordinal""",
+                    [row["id"]],
+                ).fetchall()
+                for source in sources:
+                    if source["kind"] == "heading":
+                        continue
+                    item = dict(row)
+                    item.update(
+                        {
+                            key: source[key]
+                            for key in ("block_id", "start_offset", "end_offset", "locator")
+                        }
+                    )
+                    item["text"] = source["text"][source["start_offset"] : source["end_offset"]]
+                    expanded.append(item)
+            return expanded[: max(1, min(limit, 20))]
 
     @staticmethod
     def _chapters(blocks, format):
@@ -593,31 +661,9 @@ class KnowledgeRepository:
             end = following["ordinal"] if following else len(blocks)
             available = True
             if format == "pdf":
-                page = heading["locator"]["page"]
-                same_page = [item for item in headings if item["locator"]["page"] == page]
-                body = [
-                    item
-                    for item in blocks
-                    if item["locator"]["page"] == page and item["kind"] != "heading"
-                ]
-                available = (
-                    len(same_page) == 1
-                    and bool(body)
-                    and body[0]["text"].strip().startswith(heading["text"].strip())
-                )
-                if following:
-                    next_page = following["locator"]["page"]
-                    next_body = [
-                        item
-                        for item in blocks
-                        if item["locator"]["page"] == next_page and item["kind"] != "heading"
-                    ]
-                    available = (
-                        available
-                        and next_page > page
-                        and bool(next_body)
-                        and next_body[0]["text"].strip().startswith(following["text"].strip())
-                    )
+                from app.knowledge.headings import pdf_heading_reliable
+
+                available = pdf_heading_reliable(blocks, heading, following)
             result.append(
                 {
                     "id": heading["id"],
@@ -687,67 +733,13 @@ class KnowledgeRepository:
             bounds = self._scope_bounds(connection, scope)
             return {"valid": True, "documents": [self.public(item[0]) for item in bounds]}
 
+    def search_hybrid(self, query, vector, scope, *, mode="hybrid", limit=12):
+        from app.knowledge.retrieval import search_hybrid
+
+        return search_hybrid(self, query, vector, scope, mode=mode, limit=limit)
+
     def search_scope(self, vector, scope, *, limit=12):
-        import numpy as np
-
-        from app.knowledge.embedding import DIMENSIONS, MODEL_ID, MODEL_REVISION
-
-        values = np.asarray(vector, dtype=np.float32)
-        if (
-            values.shape != (DIMENSIONS,)
-            or not np.isfinite(values).all()
-            or not np.isclose(np.linalg.norm(values), 1, atol=0.001)
-        ):
-            raise KnowledgeError("INVALID_EMBEDDING", "查询向量维度或数值无效", 422)
-        encoded = json.dumps(values.tolist())
-        results = []
-        with self.transaction() as connection:
-            for document, blocks, start, end in self._scope_bounds(connection, scope):
-                positions, paragraph_count = {}, 0
-                for block in blocks:
-                    locator = dict(block["locator"])
-                    if block["kind"] == "paragraph" and document["format"] != "pdf":
-                        paragraph_count += 1
-                        locator["paragraph"] = locator.get("paragraph") or paragraph_count
-                    positions[block["id"]] = locator
-                rows = connection.execute(
-                    """SELECT c.id,c.document_id,c.block_id,c.parse_version,c.text,
-                    c.start_offset,c.end_offset,b.kind,d.format,d.display_name,
-                    1-(c.embedding<=>%s::vector) AS score FROM document_chunks c
-                    JOIN documents d ON d.id=c.document_id
-                    JOIN document_blocks b ON b.id=c.block_id
-                    WHERE d.id=%s AND d.deleted_at IS NULL AND d.status='ready'
-                    AND c.parse_version=d.active_parse_version AND c.parse_version=%s
-                    AND b.ordinal >= %s AND b.ordinal < %s
-                    AND (d.format <> 'pdf' OR b.kind <> 'heading')
-                    AND c.model_id=%s AND c.model_revision=%s
-                    ORDER BY c.embedding<=>%s::vector LIMIT %s""",
-                    [
-                        encoded,
-                        document["id"],
-                        document["active_parse_version"],
-                        start,
-                        end,
-                        MODEL_ID,
-                        MODEL_REVISION,
-                        encoded,
-                        max(1, min(limit, 20)),
-                    ],
-                ).fetchall()
-                for row in rows:
-                    row["locator"] = positions[row["block_id"]]
-                results.extend(rows)
-        results.sort(key=lambda row: row["score"], reverse=True)
-        diverse = []
-        remaining = []
-        seen_documents = set()
-        for row in results:
-            if row["document_id"] in seen_documents:
-                remaining.append(row)
-            else:
-                seen_documents.add(row["document_id"])
-                diverse.append(row)
-        return (diverse + remaining)[: max(1, min(limit, 20))]
+        return self.search_hybrid("", vector, scope, mode="vector", limit=max(1, min(limit, 20)))
 
     @staticmethod
     def _deletion(row):
@@ -790,7 +782,32 @@ class KnowledgeRepository:
                     "WHERE document_id=%s AND status='pending'",
                     [document_id],
                 )
+                self._remove_learning_assessment_evidence(connection, document_id)
             return self._deletion(row)
+
+    @staticmethod
+    def _remove_learning_assessment_evidence(connection, document_id):
+        records = connection.execute(
+            """SELECT id,state FROM learning_records WHERE document_id=%s
+                AND state @? '$.stages[*].assessment.questions[*].source' FOR UPDATE""",
+            [document_id],
+        ).fetchall()
+        for record in records:
+            state = record["state"]
+            changed = False
+            for stage in state.get("stages", []):
+                for question in (stage.get("assessment") or {}).get("questions", []):
+                    if question.get("source") and ("quote" in question or "criterion" in question):
+                        # The display question, response and citation locator remain in history.
+                        question.pop("quote", None)
+                        question.pop("criterion", None)
+                        changed = True
+            if changed:
+                connection.execute(
+                    """UPDATE learning_records SET state=%s,revision=revision+1,
+                        updated_at=clock_timestamp() WHERE id=%s""",
+                    [Jsonb(state), record["id"]],
+                )
 
     def get_deletion(self, document_id):
         with self.transaction() as connection:

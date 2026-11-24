@@ -72,6 +72,462 @@ def _suggestions(store, document):
     return {row["title"]: row for row in store.detail(document)["suggestions"]}
 
 
+def _batch(number, block, *, incomplete=False):
+    return {
+        "number": number,
+        "chapter_number": number,
+        "chapter_title": "主题",
+        "status": "incomplete" if incomplete else "completed",
+        "stage": "生成建议" if incomplete else None,
+        "reason": "表述引用了 13 个事实，上限为 12 个" if incomplete else None,
+        "sources": [{"block_id": str(block), "start_offset": 0, "end_offset": 4}],
+    }
+
+
+def test_stop_releases_active_scope_and_preserves_reports_and_existing_suggestions(repository):
+    store = OrganizationStore(repository)
+    document, (chapter, block) = _document(
+        repository, ("heading", "主题"), ("paragraph", "原有事实")
+    )
+    other_document, _ = _document(repository, ("paragraph", "另一份资料"))
+    old_job, owner = _claim(store, document)
+    previous = _item("previous", "point", "之前的建议", block, chapter=chapter)
+    store.publish(old_job, owner, [previous])
+    old_results = store.detail(document)["suggestions"]
+
+    queued = uuid4()
+    store.enqueue(document, None, queued)
+    with pytest.raises(KnowledgeError, match="整理任务不存在"):
+        store.stop_job(other_document, queued)
+    queued_result = store.stop_job(document, queued)
+    assert queued_result["status"] == "stopped"
+    assert queued_result["message"] == "整理已停止"
+    assert store.stop_job(document, queued) == queued_result
+    assert store.enqueue(document, None, queued) == queued_result
+    assert store.claim(uuid4()) is None
+
+    running, owner = _claim(store, document)
+    batch = _batch(1, block, incomplete=True)
+    current = store.record_batch(running, owner, batch, total_batches=2)
+    stopped = store.stop_job(document, running)
+    assert stopped["status"] == "stopped"
+    assert stopped["message"] == "整理已停止"
+    assert stopped["batches"] == current["batches"]
+    assert stopped["total_batches"] == 2
+    assert stopped["incomplete_batches"] == 1
+    assert store.job_status(document, running) == stopped
+    with repository.transaction() as connection:
+        lease = connection.execute(
+            "SELECT owner,lease_until FROM organization_jobs WHERE id=%s", [running]
+        ).fetchone()
+    assert lease == {"owner": None, "lease_until": None}
+    with pytest.raises(KnowledgeError, match="已结束"):
+        store.read_input(running, owner)
+    with pytest.raises(KnowledgeError, match="已结束"):
+        store.heartbeat(running, owner)
+    with pytest.raises(KnowledgeError, match="已结束"):
+        store.record_batch(running, owner, _batch(2, block), total_batches=2)
+    with pytest.raises(KnowledgeError, match="已结束"):
+        store.publish(running, owner, [previous], batch_report={"total_batches": 2})
+    with pytest.raises(KnowledgeError, match="已结束"):
+        store.fail(running, owner, "迟到的错误")
+
+    assert store.stop_job(document, old_job)["status"] == "succeeded"
+    assert store.detail(document)["suggestions"] == old_results
+    failed, owner = _claim(store, document)
+    failure = store.fail(failed, owner, "模型请求超时")
+    assert store.stop_job(document, failed) == failure
+    repository.delete(document)
+    after_delete = store.stop_job(document, running)
+    assert after_delete["status"] == "stopped"
+    assert after_delete["batches"][0]["sources"][0]["available"] is False
+
+
+def test_stop_migrates_existing_job_status_check(repository):
+    store = OrganizationStore(repository)
+    document, _ = _document(repository, ("paragraph", "原有事实"))
+    job = uuid4()
+    store.enqueue(document, None, job)
+    with repository.transaction() as connection:
+        connection.execute(
+            """ALTER TABLE organization_jobs DROP CONSTRAINT organization_jobs_status_check,
+               ADD CONSTRAINT organization_jobs_status_check
+                   CHECK (status IN ('queued','running','succeeded','failed'))"""
+        )
+    repository.migrate()
+    assert store.stop_job(document, job)["status"] == "stopped"
+    repository.migrate()
+    assert store.job_status(document, job)["status"] == "stopped"
+
+
+def test_whole_round_reports_partial_progress_and_counts_below_threshold(repository):
+    store = OrganizationStore(repository)
+    document, (heading, first, second) = _document(
+        repository,
+        ("heading", "主题"),
+        ("paragraph", "原有事实"),
+        ("paragraph", "原文第二段"),
+    )
+    previous, owner = _claim(store, document)
+    shared = _item("existing", "point", "保留人工改写", first, chapter=heading)
+    reject = _item("rejected", "point", "不要重审", first, chapter=heading)
+    untouched = _item("draft", "point", "保留旧草稿", first, chapter=heading)
+    store.publish(previous, owner, [shared, reject, untouched])
+    old = _suggestions(store, document)
+    edited = store.review(
+        document, old["保留人工改写"]["id"], {"action": "edit", "body": "用户自己改写。"}
+    )
+    store.review(document, old["不要重审"]["id"], {"action": "reject"})
+
+    job, owner = _claim(store, document)
+    planned = store.record_batch(job, owner, None, total_batches=2)
+    assert planned["total_batches"] == 2
+    assert planned["batches"] == []
+    store.record_batch(job, owner, _batch(1, first), total_batches=2)
+    during = store.job_status(document, job)
+    assert during["status"] == "running"
+    assert (during["completed_batches"], during["incomplete_batches"]) == (1, 0)
+    with pytest.raises(KnowledgeError, match="无效"):
+        store.publish(job, owner, [], batch_report={"total_batches": 2})
+    failed_batch = _batch(2, second, incomplete=True)
+    store.record_batch(job, owner, failed_batch, total_batches=2)
+    assert store.record_batch(job, owner, failed_batch, total_batches=2)["incomplete_batches"] == 1
+
+    verified = [
+        {**shared, "verification_status": "verified"},
+        {**reject, "verification_status": "verified"},
+        _item(
+            "limit",
+            "point",
+            "上限容纳",
+            first,
+            verification_status="verified",
+            body="\n".join(["字" * 600] * 12),
+            sources=[{"block_id": str(first), "claim_indices": list(range(12))}],
+        ),
+        *[
+            _item(f"v{i}", "point", f"已核验{i}", first, verification_status="verified")
+            for i in range(18)
+        ],
+    ]
+    pending = [
+        _item(
+            f"p{i}",
+            "point",
+            f"待核对{i}",
+            first,
+            verification_status="unverified",
+            sources=[{"block_id": str(first)}],
+        )
+        for i in range(9)
+    ]
+    out_of_batch = _item(
+        "invalid", "point", "来自未完成批次", second, verification_status="verified"
+    )
+    with pytest.raises(KnowledgeError, match="无效"):
+        store.publish(job, owner, [*verified, out_of_batch], batch_report={"total_batches": 2})
+    store.publish(job, owner, [*verified, *pending], batch_report={"total_batches": 2})
+    reopened = OrganizationStore(
+        KnowledgeRepository(project_connection(), schema=repository.schema)
+    )
+    outcome = reopened.job_status(document, job)
+    assert outcome["status"] == "succeeded"
+    assert (outcome["verified_count"], outcome["candidate_count"]) == (21, 30)
+    assert (
+        outcome["total_batches"],
+        outcome["completed_batches"],
+        outcome["incomplete_batches"],
+    ) == (
+        2,
+        1,
+        1,
+    )
+    assert outcome["batches"][1]["reason"] == failed_batch["reason"]
+    assert outcome["batches"][1]["sources"] == [
+        {
+            "block_id": str(second),
+            "locator": {"page": 1, "block": 3},
+            "start_offset": 0,
+            "end_offset": 4,
+            "available": True,
+            "supports_content": False,
+        }
+    ]
+    assert len(outcome["suggestions"]) == 30
+    boundary = next(item for item in outcome["suggestions"] if item["title"] == "上限容纳")
+    assert [len(line) for line in boundary["body"].splitlines()] == [600] * 12
+    assert boundary["sources"][0]["claim_indices"] == list(range(12))
+    assert (
+        next(item for item in outcome["suggestions"] if item["id"] == str(edited["id"]))["body"]
+        == shared["body"]
+    )
+    current = _suggestions(reopened, document)
+    assert current["保留人工改写"] == edited
+    assert current["保留旧草稿"]["id"] == old["保留旧草稿"]["id"]
+    assert "不要重审" not in current
+
+
+def test_whole_round_zero_percent_and_no_candidates_are_distinct(repository):
+    store = OrganizationStore(repository)
+    document, (heading, block) = _document(
+        repository, ("heading", "主题"), ("paragraph", "原有事实")
+    )
+    previous, owner = _claim(store, document)
+    store.publish(previous, owner, [_item("previous", "point", "未处理", block, chapter=heading)])
+
+    empty, owner = _claim(store, document)
+    store.record_batch(empty, owner, _batch(1, block, incomplete=True), total_batches=1)
+    store.publish(empty, owner, [], batch_report={"total_batches": 1})
+    report = store.job_status(document, empty)
+    assert (report["verified_count"], report["candidate_count"], report["suggestions"]) == (
+        0,
+        0,
+        [],
+    )
+    assert "未处理" in _suggestions(store, document)
+
+    pending, owner = _claim(store, document)
+    store.record_batch(pending, owner, _batch(1, block), total_batches=1)
+    item = _item(
+        "u",
+        "point",
+        "模型结论",
+        block,
+        verification_status="unverified",
+        candidate_fingerprint="a" * 64,
+        sources=[{"block_id": str(block)}],
+    )
+    store.publish(pending, owner, [item], batch_report={"total_batches": 1})
+    report = store.job_status(document, pending)
+    assert (report["verified_count"], report["candidate_count"]) == (0, 1)
+    assert report["suggestions"][0]["title"] == "待核对原文"
+    assert report["suggestions"][0]["body"] == ""
+    assert report["suggestions"][0]["sources"][0]["supports_content"] is False
+    assert set(_suggestions(store, document)) == {"待核对原文"}
+    first_id = report["suggestions"][0]["id"]
+    store.review(document, first_id, {"action": "reject"})
+    again, owner = _claim(store, document)
+    store.record_batch(again, owner, _batch(1, block), total_batches=1)
+    store.publish(again, owner, [{**item, "key": "new-key"}], batch_report={"total_batches": 1})
+    assert store.job_status(document, again)["suggestions"][0]["id"] == first_id
+    assert _suggestions(store, document) == {}
+
+
+def test_record_batch_respects_source_scope_document_version_and_lease(repository):
+    store = OrganizationStore(repository)
+    document, (source,) = _document(repository, ("paragraph", "原有事实"))
+    _, (other_source,) = _document(repository, ("paragraph", "另一份资料"))
+    job, owner = _claim(store, document)
+    with pytest.raises(KnowledgeError, match="无效"):
+        store.record_batch(job, owner, _batch(1, other_source), total_batches=2)
+    with pytest.raises(KnowledgeError, match="无效"):
+        store.record_batch(job, owner, _batch(2, source), total_batches=2)
+    store.record_batch(job, owner, _batch(1, source), total_batches=2)
+    with repository.transaction() as connection:
+        connection.execute(
+            "UPDATE documents SET active_parse_version=%s WHERE id=%s", [uuid4(), document]
+        )
+    with pytest.raises(KnowledgeError, match="已结束"):
+        store.record_batch(job, owner, _batch(2, source), total_batches=2)
+    with pytest.raises(KnowledgeError, match="已结束"):
+        store.publish(job, owner, [], batch_report={"total_batches": 2})
+    report = store.job_status(document, job)
+    assert report["batches"][0]["sources"][0]["available"] is False
+
+    with repository.transaction() as connection:
+        connection.execute(
+            "UPDATE organization_jobs SET lease_until=clock_timestamp() WHERE id=%s", [job]
+        )
+    with pytest.raises(KnowledgeError, match="已结束"):
+        store.record_batch(job, owner, _batch(2, source), total_batches=2)
+    report = store.job_status(document, job)
+    assert report["status"] == "failed"
+    assert report["completed_batches"] == 1
+    assert report["candidate_count"] is None
+
+
+def test_partial_results_guard_unverified_and_keep_original_source(repository):
+    store = OrganizationStore(repository)
+    document, (heading, block) = _document(
+        repository, ("heading", "主题"), ("paragraph", "原有事实")
+    )
+    job, owner = _claim(store, document, heading)
+    items = [
+        _item(
+            f"v{i}", "point", f"已核验{i}", block, chapter=heading, verification_status="verified"
+        )
+        for i in range(4)
+    ]
+    items.append(
+        {
+            **_item("u", "point", "未经核对的模型结论", block, chapter=heading),
+            "body": "未经核对的模型正文",
+            "verification_status": "unverified",
+            "sources": [{"block_id": str(block), "claim_indices": []}],
+        }
+    )
+    outcome = store.publish(job, owner, items)
+    assert (outcome["verified_count"], outcome["candidate_count"]) == (4, 5)
+    pending = _suggestions(store, document)["待核对原文"]
+    assert pending["verification_status"] == "unverified"
+    assert pending["body"] == ""
+    assert pending["sources"][0]["available"] is True
+    assert pending["sources"][0]["supports_content"] is False
+    for action in ("accept", "edit"):
+        with pytest.raises(KnowledgeError, match="尚未通过"):
+            store.review(document, pending["id"], {"action": action})
+    assert store.review(document, pending["id"], {"action": "reject"})["status"] == "rejected"
+
+
+def test_under_threshold_is_atomic_and_retains_previous_results(repository):
+    store = OrganizationStore(repository)
+    document, (heading, block) = _document(
+        repository, ("heading", "主题"), ("paragraph", "原有事实")
+    )
+    job, owner = _claim(store, document, heading)
+    store.publish(job, owner, [_item("old", "point", "原有结果", block, chapter=heading)])
+    job, owner = _claim(store, document, heading)
+    items = [
+        _item(
+            f"v{i}", "point", f"已核验{i}", block, chapter=heading, verification_status="verified"
+        )
+        for i in range(3)
+    ]
+    items.extend(
+        {
+            **_item(f"u{i}", "point", "未经核对", block, chapter=heading),
+            "verification_status": "unverified",
+            "sources": [{"block_id": str(block)}],
+        }
+        for i in range(2)
+    )
+    with pytest.raises(KnowledgeError, match="无效"):
+        store.publish(job, owner, items)
+    assert "原有结果" in _suggestions(store, document)
+
+
+def test_unverified_candidates_on_same_source_remain_distinct(repository):
+    store = OrganizationStore(repository)
+    document, (heading, block) = _document(
+        repository, ("heading", "主题"), ("paragraph", "原有事实")
+    )
+    job, owner = _claim(store, document, heading)
+    items = [
+        _item(
+            f"v{i}", "point", f"已核验{i}", block, chapter=heading, verification_status="verified"
+        )
+        for i in range(8)
+    ]
+    items.extend(
+        {
+            **_item(f"u{i}", "point", "未核对", block, chapter=heading),
+            "verification_status": "unverified",
+            "sources": [{"block_id": str(block)}],
+        }
+        for i in range(2)
+    )
+    outcome = store.publish(job, owner, items)
+    assert (outcome["verified_count"], outcome["candidate_count"]) == (8, 10)
+    pending = [
+        item
+        for item in store.detail(document)["suggestions"]
+        if item["verification_status"] == "unverified"
+    ]
+    assert len(pending) == 2
+
+
+def test_duplicate_verified_candidates_cannot_inflate_pass_rate(repository):
+    store = OrganizationStore(repository)
+    document, (heading, block) = _document(
+        repository, ("heading", "主题"), ("paragraph", "原有事实")
+    )
+    job, owner = _claim(store, document, heading)
+    items = [
+        _item(f"v{i}", "point", "重复结论", block, chapter=heading, verification_status="verified")
+        for i in range(4)
+    ]
+    items.append(
+        {
+            **_item("u", "point", "待核对", block, chapter=heading),
+            "verification_status": "unverified",
+            "sources": [{"block_id": str(block)}],
+        }
+    )
+    with pytest.raises(KnowledgeError, match="无效"):
+        store.publish(job, owner, items)
+    assert store.detail(document)["suggestions"] == []
+
+
+def test_duplicate_candidate_fingerprint_is_rejected_atomically(repository):
+    store = OrganizationStore(repository)
+    document, (heading, block) = _document(
+        repository, ("heading", "主题"), ("paragraph", "原有事实")
+    )
+    job, owner = _claim(store, document, heading)
+    items = [
+        _item(
+            f"v{i}",
+            "point",
+            f"结论{i}",
+            block,
+            chapter=heading,
+            verification_status="verified",
+            candidate_fingerprint="a" * 64,
+        )
+        for i in range(2)
+    ]
+    with pytest.raises(KnowledgeError, match="无效"):
+        store.publish(job, owner, items)
+    assert store.detail(document)["suggestions"] == []
+
+
+def test_unverified_relation_endpoint_sources_are_distinctly_marked(repository):
+    store = OrganizationStore(repository)
+    document, (heading, first, second, unrelated) = _document(
+        repository,
+        ("heading", "主题"),
+        ("paragraph", "原文甲"),
+        ("paragraph", "原文乙"),
+        ("paragraph", "不相关"),
+    )
+    job, owner = _claim(store, document, heading)
+    points = [
+        _item(
+            f"p{i}",
+            "point",
+            f"知识点{i}",
+            first if i % 2 == 0 else second,
+            chapter=heading,
+            verification_status="verified",
+        )
+        for i in range(4)
+    ]
+    relation = {
+        **_item("r", "relation", "未经证实的关系", first, chapter=heading),
+        "verification_status": "unverified",
+        "source_type": "endpoint",
+        "relation": {"from": "p0", "to": "p1", "type": "related"},
+        "sources": [{"block_id": str(first)}, {"block_id": str(second)}],
+    }
+    result = store.publish(job, owner, [*points, relation])
+    assert (result["verified_count"], result["candidate_count"]) == (4, 5)
+    found = next(
+        item
+        for item in store.detail(document)["suggestions"]
+        if item["verification_status"] == "unverified"
+    )
+    assert found["relation"] is None
+    assert all(source["context_type"] == "relation_endpoint" for source in found["sources"])
+    assert all(source["supports_content"] is False for source in found["sources"])
+    with pytest.raises(KnowledgeError, match="尚未通过"):
+        store.review(document, found["id"], {"action": "accept"})
+
+    job, owner = _claim(store, document, heading)
+    relation["sources"] = [{"block_id": str(first)}, {"block_id": str(unrelated)}]
+    with pytest.raises(KnowledgeError, match="无效"):
+        store.publish(job, owner, [*points, relation])
+
+
 def test_original_heading_scope_identity_and_unreliable_pdf_boundaries(repository):
     store = OrganizationStore(repository)
     document, (first, source, second, _) = _document(

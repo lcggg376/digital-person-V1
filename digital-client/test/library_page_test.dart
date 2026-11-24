@@ -8,6 +8,63 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  for (final (size, wide) in [
+    (const Size(1280, 720), true),
+    (const Size(390, 844), false),
+  ]) {
+    testWidgets('library organizes import, documents and search at $size', (
+      tester,
+    ) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final controller =
+          LibraryController(
+              api: 'http://local',
+              storage: LibraryPendingStorage(read: () => null, write: (_) {}),
+            )
+            ..documents = [
+              {
+                'id': 'file',
+                'display_name': '桌面与移动共用资料',
+                'format': 'docx',
+                'status': 'ready',
+              },
+            ]
+            ..total = 1;
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: LibraryPane(controller: controller, onClose: () {}),
+          ),
+        ),
+      );
+
+      final import = tester.getCenter(find.text('上传资料'));
+      final document = tester.getCenter(find.text('桌面与移动共用资料'));
+      final search = tester.getCenter(find.text('检索资料'));
+      if (wide) {
+        expect(search.dx, greaterThan(document.dx));
+        expect(search.dy, closeTo(import.dy, 8));
+        expect(find.text('处理状态'), findsOneWidget);
+        expect(find.text('DOCX'), findsOneWidget);
+      } else {
+        expect(search.dy, greaterThan(document.dy));
+        expect(find.text('处理状态'), findsNothing);
+        expect(find.text('DOCX · 未分类'), findsOneWidget);
+      }
+      expect(find.text('可使用'), findsOneWidget);
+      expect(tester.widget<TextField>(find.byType(TextField)).enabled, isFalse);
+      expect(document.dy, greaterThan(import.dy));
+      expect(find.text('导入资料'), findsOneWidget);
+      expect(find.text('知识整理'), findsOneWidget);
+      expect(find.text('学习记录'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('the import entry shows limits published by the server', (
     tester,
   ) async {
@@ -134,22 +191,34 @@ void main() {
           ),
         );
         await tester.scrollUntilVisible(
-          find.text('细胞结构'),
+          find.text('细胞结构').hitTestable(),
           80,
-          scrollable: find.byType(Scrollable).first,
+          scrollable: find
+              .descendant(
+                of: find.byKey(const PageStorageKey('library-list')),
+                matching: find.byType(Scrollable),
+              )
+              .first,
         );
+        expect(find.text('细胞结构').hitTestable(), findsOneWidget);
         await tester.tap(find.text('细胞结构'));
         await tester.pumpAndSettle();
+        final detailScroll = find
+            .descendant(
+              of: find.byKey(const ValueKey('detail_document-123456_0')),
+              matching: find.byType(Scrollable),
+            )
+            .first;
         await tester.scrollUntilVisible(
           find.text('细胞膜控制物质进出。'),
           80,
-          scrollable: find.byType(Scrollable).first,
+          scrollable: detailScroll,
         );
         expect(find.textContaining('第 1 块'), findsOneWidget);
         await tester.scrollUntilVisible(
           find.text('删除资料'),
           -80,
-          scrollable: find.byType(Scrollable).first,
+          scrollable: detailScroll,
         );
         await tester.tap(find.text('删除资料'));
         await tester.pumpAndSettle();

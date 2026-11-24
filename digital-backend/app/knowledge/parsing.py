@@ -84,6 +84,20 @@ class Builder:
         )
 
 
+def _markdown_inline(token, out: Builder):
+    content = ""
+    for child in token.children or []:
+        if child.type == "image":
+            out.warnings.append("图片引用已忽略，未下载或识别")
+        elif child.type == "html_inline":
+            out.warnings.append("内嵌 HTML 作为受限内容省略，未执行或加载外部资源")
+        elif child.type in ("softbreak", "hardbreak"):
+            content += "\n"
+        elif child.type in ("text", "code_inline"):
+            content += child.content
+    return content
+
+
 def markdown(text: str, out: Builder):
     tokens = MarkdownIt("commonmark", {"html": True}).enable("table").parse(text)
     index, list_depth = 0, 0
@@ -100,7 +114,7 @@ def markdown(text: str, out: Builder):
             while tokens[index].type != "table_close":
                 item = tokens[index]
                 if item.type == "inline":
-                    cells.append(item.content)
+                    cells.append(_markdown_inline(item, out))
                 if item.type == "tr_close":
                     rows.append(" | ".join(cells))
                     cells = []
@@ -110,17 +124,7 @@ def markdown(text: str, out: Builder):
             out.add(token.content, "code", line=token.map[0] + 1)
         elif token.type == "inline":
             prior = tokens[index - 1]
-            content = ""
-            for child in token.children or []:
-                if child.type == "image":
-                    out.warnings.append("图片引用未下载或识别，仅保留说明文字")
-                    content += f"[图片：{child.content}]"
-                elif child.type == "html_inline":
-                    out.warnings.append("内嵌 HTML 作为受限内容省略，未执行或加载外部资源")
-                elif child.type in ("softbreak", "hardbreak"):
-                    content += "\n"
-                elif child.type in ("text", "code_inline"):
-                    content += child.content
+            content = _markdown_inline(token, out)
             is_heading = prior.type == "heading_open"
             out.add(
                 content,

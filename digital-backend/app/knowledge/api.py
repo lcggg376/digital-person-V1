@@ -423,6 +423,11 @@ def organization_job(identity: UUID, job_id: UUID, current=Depends(service)):
     return OrganizationStore(current.repository).job_status(identity, job_id)
 
 
+@router.post("/organization/{identity}/jobs/{job_id}/stop")
+def stop_organization_job(identity: UUID, job_id: UUID, current=Depends(service)):
+    return OrganizationStore(current.repository).stop_job(identity, job_id)
+
+
 @router.patch("/organization/{identity}/suggestions/{suggestion_id}")
 def review_organization(
     identity: UUID, suggestion_id: UUID, values: OrganizationReview, current=Depends(service)

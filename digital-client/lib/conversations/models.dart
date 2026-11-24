@@ -2,6 +2,28 @@ enum GenerationStatus { pending, completed, failed, cancelled, interrupted }
 
 enum TurnSource { text, voice }
 
+class ConversationTurnMetric {
+  const ConversationTurnMetric({
+    required this.conversationId,
+    required this.startedAt,
+    required this.endedAt,
+    required this.source,
+    required this.status,
+    required this.outputCharacters,
+    required this.citations,
+  });
+
+  final String conversationId;
+  final int startedAt, endedAt, outputCharacters, citations;
+  final TurnSource source;
+  final GenerationStatus status;
+
+  int? get generationMilliseconds =>
+      status == GenerationStatus.completed && endedAt >= startedAt
+      ? endedAt - startedAt
+      : null;
+}
+
 class ConversationRecord {
   const ConversationRecord({
     required this.id,
