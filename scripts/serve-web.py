@@ -11,6 +11,7 @@ class WebHandler(SimpleHTTPRequestHandler):
     extensions_map: ClassVar[dict[str, str]] = {
         **SimpleHTTPRequestHandler.extensions_map,
         ".wasm": "application/wasm",
+        ".webp": "image/webp",
     }
 
     def end_headers(self):

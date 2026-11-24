@@ -100,6 +100,7 @@ class ChatInput(BaseModel):
     user_text: str = Field(min_length=1, max_length=4000)
     history: list[Message] = Field(default_factory=list, max_length=20)
     scope: dict | None = None
+    retrieval_mode: Literal["vector", "keyword", "hybrid"] = "hybrid"
 
     @model_validator(mode="after")
     def valid_context(self):
@@ -270,14 +271,16 @@ async def validate_answer_scope(request, scope):
     return current.repository, scope
 
 
-async def answer_turn(app, request, question, history, scope):
+async def answer_turn(app, request, question, history, scope, retrieval_mode="hybrid"):
     if scope is None:
         text = await app.state.mimo.chat(question, history)
         return {"assistant_text": text, "speech_text": text}
     from app.knowledge.answer import answer
 
     current_repository, scope = await validate_answer_scope(request, scope)
-    return await answer(app.state.mimo, current_repository, question, history, scope)
+    return await answer(
+        app.state.mimo, current_repository, question, history, scope, retrieval_mode
+    )
 
 
 @router.get("/health")
@@ -303,7 +306,11 @@ async def respond(body: ChatInput, request: Request):
     token = registry.register(scope) if scope is not None else None
     current = HttpTurn(
         body.turn_id,
-        asyncio.create_task(answer_turn(request.app, request, body.user_text, body.history, scope)),
+        asyncio.create_task(
+            answer_turn(
+                request.app, request, body.user_text, body.history, scope, body.retrieval_mode
+            )
+        ),
         scoped=token is not None,
     )
     if token is not None:

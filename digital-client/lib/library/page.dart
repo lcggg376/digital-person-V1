@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'controller.dart';
 import 'organization_page.dart';
 import 'source_location.dart';
+import '../learning/page.dart';
 
 class LibraryPane extends StatefulWidget {
   const LibraryPane({
@@ -23,6 +24,7 @@ class LibraryPane extends StatefulWidget {
 class _LibraryPaneState extends State<LibraryPane> {
   LibraryController get c => widget.controller;
   bool showCleanup = false;
+
   String stateName(dynamic value) =>
       const {
         'queued': '待处理',
@@ -33,6 +35,12 @@ class _LibraryPaneState extends State<LibraryPane> {
       '$value';
   String classification(dynamic value) =>
       (value == null || value == '') ? '未分类' : '$value';
+  String courseLabel() {
+    if (!c.filters.containsKey('course')) return '全部课程';
+    final name = classification(c.filters['course']);
+    return '课程：${name.length > 12 ? '${name.substring(0, 12)}…' : name}';
+  }
+
   String timeLabel(dynamic value) {
     final date = DateTime.tryParse('$value');
     return date == null ? '' : '${date.toLocal()}'.split('.').first;
@@ -50,6 +58,67 @@ class _LibraryPaneState extends State<LibraryPane> {
       ),
     );
     if (mounted) await c.refresh();
+  }
+
+  Future<void> openLearningRecords([
+    String? documentId,
+    String? chapterId,
+  ]) async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => LearningPage(
+          library: c,
+          recordsOnly: true,
+          documentId: documentId,
+          chapterId: chapterId,
+        ),
+      ),
+    );
+  }
+
+  Future<void> chooseChapterRecords(String documentId) async {
+    try {
+      final result = await c.request('GET', 'documents/$documentId/chapters');
+      if (!mounted) return;
+      final chapters = (result['items'] as List? ?? [])
+          .whereType<Map>()
+          .toList();
+      final id = await showDialog<String>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('选择章节'),
+          content: SizedBox(
+            width: 380,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (chapters.isEmpty) const Text('这份资料没有可识别的章节'),
+                  for (final chapter in chapters)
+                    ListTile(
+                      title: Text(
+                        '${chapter['title'] ?? chapter['text'] ?? '章节'}',
+                      ),
+                      onTap: () => Navigator.pop(context, '${chapter['id']}'),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('返回'),
+            ),
+          ],
+        ),
+      );
+      if (id != null && mounted) await openLearningRecords(documentId, id);
+    } catch (e) {
+      if (mounted)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('章节加载失败：$e')));
+    }
   }
 
   Future<void> editMetadata() async {
@@ -206,6 +275,44 @@ class _LibraryPaneState extends State<LibraryPane> {
     }
   }
 
+  Future<void> filterCourse() async {
+    final field = TextEditingController(text: c.filters['course'] ?? '');
+    try {
+      final value = await showDialog<String>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: const Text('按课程筛选'),
+          content: TextField(
+            controller: field,
+            autofocus: true,
+            decoration: const InputDecoration(
+              labelText: '课程名称',
+              helperText: '输入完整课程名称，留空显示全部课程',
+            ),
+            onSubmitted: (value) => Navigator.pop(dialog, value),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialog, field.text),
+              child: const Text('应用'),
+            ),
+          ],
+        ),
+      );
+      if (value != null) {
+        final next = Map<String, dynamic>.from(c.filters)..remove('course');
+        if (value.trim().isNotEmpty) next['course'] = value.trim();
+        await c.applyFilters(next);
+      }
+    } finally {
+      field.dispose();
+    }
+  }
+
   Future<void> confirmDelete(Map<String, dynamic> document) async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -345,101 +452,388 @@ class _LibraryPaneState extends State<LibraryPane> {
     ),
   );
 
-  List<Widget> listView() => [
-    Wrap(
-      spacing: 8,
-      runSpacing: 4,
+  Widget panel(Widget child) {
+    final colors = Theme.of(context).colorScheme;
+    return Card(
+      margin: EdgeInsets.zero,
+      elevation: 0,
+      color: colors.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: colors.outlineVariant.withValues(alpha: .7)),
+      ),
+      child: Padding(padding: const EdgeInsets.all(16), child: child),
+    );
+  }
+
+  Widget documentColumns(
+    Widget title,
+    Widget format,
+    Widget status,
+    Widget metadata,
+    Widget arrow,
+  ) => Row(
+    children: [
+      Expanded(flex: 5, child: title),
+      const SizedBox(width: 12),
+      SizedBox(width: 76, child: format),
+      const SizedBox(width: 8),
+      SizedBox(width: 82, child: status),
+      const SizedBox(width: 12),
+      Expanded(flex: 3, child: metadata),
+      SizedBox(width: 20, child: arrow),
+    ],
+  );
+
+  Widget documentStatus(dynamic value) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final (background, foreground) = switch (value) {
+      'ready' => (colors.tertiaryContainer, colors.onTertiaryContainer),
+      'running' => (colors.primaryContainer, colors.onPrimaryContainer),
+      'failed' => (colors.errorContainer, colors.onErrorContainer),
+      _ => (colors.surfaceContainerHigh, colors.onSurfaceVariant),
+    };
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        child: Text(
+          stateName(value),
+          style: theme.textTheme.labelSmall?.copyWith(color: foreground),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+      ),
+    );
+  }
+
+  Widget documentRow(Map<String, dynamic> document, {required bool tabular}) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final name = document['display_name'] as String;
+    final originalName = document['original_name'] as String?;
+    final format = document['format'].toString().toUpperCase();
+    final classifications = ['subject', 'course', 'topic']
+        .map((key) => document[key])
+        .whereType<String>()
+        .where((text) => text.isNotEmpty);
+    final metadata = classifications.isEmpty
+        ? '未分类'
+        : classifications.join(' / ');
+    final timestamp = timeLabel(document['created_at']);
+    final title = Text(
+      name,
+      maxLines: tabular ? 1 : 2,
+      overflow: TextOverflow.ellipsis,
+      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+    );
+    final caption = theme.textTheme.bodySmall?.copyWith(
+      color: colors.onSurfaceVariant,
+    );
+    const arrow = Icon(Icons.chevron_right, size: 18);
+    return ListTile(
+      key: ValueKey(document['id']),
+      dense: true,
+      minTileHeight: tabular ? 54 : 70,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+      selectedTileColor: colors.primaryContainer.withValues(alpha: 0.45),
+      selected: c.selected?['id'] == document['id'],
+      onTap: () => c.select(document),
+      title: tabular
+          ? documentColumns(
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  title,
+                  if (originalName != null && originalName != name)
+                    Text(
+                      originalName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: caption,
+                    ),
+                ],
+              ),
+              Text(format, style: caption, overflow: TextOverflow.ellipsis),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: documentStatus(document['status']),
+              ),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    metadata,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: caption,
+                  ),
+                  Text(
+                    timestamp,
+                    style: caption,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+              arrow,
+            )
+          : title,
+      subtitle: tabular
+          ? null
+          : Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 3,
+                children: [
+                  documentStatus(document['status']),
+                  Text('$format · $metadata', style: caption),
+                  if (timestamp.isNotEmpty) Text(timestamp, style: caption),
+                ],
+              ),
+            ),
+      trailing: tabular ? null : arrow,
+    );
+  }
+
+  Widget importPanel() {
+    final theme = Theme.of(context);
+    final hint = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
+    final import = FilledButton.icon(
+      onPressed:
+          c.busy ||
+              c.pendingUpload != null ||
+              c.capabilities['status']?['database'] == false
+          ? null
+          : c.chooseAndUpload,
+      icon: const Icon(Icons.upload_file_outlined, size: 18),
+      label: Text(c.busy ? '操作中…' : '导入资料'),
+    );
+    final description = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        FilledButton.icon(
-          onPressed:
-              c.busy ||
-                  c.pendingUpload != null ||
-                  c.capabilities['status']?['database'] == false
-              ? null
-              : c.chooseAndUpload,
-          icon: const Icon(Icons.upload_file),
-          label: Text(c.busy ? '操作中…' : '导入资料'),
-        ),
-        OutlinedButton(
-          onPressed: c.busy ? null : filters,
-          child: const Text('筛选'),
-        ),
-        OutlinedButton.icon(
-          onPressed: openOrganization,
-          icon: const Icon(Icons.auto_awesome_outlined),
-          label: const Text('知识整理'),
-        ),
-        if (c.filters.isNotEmpty)
-          TextButton(
-            onPressed: () => c.applyFilters({}),
-            child: const Text('清除筛选'),
-          ),
-        TextButton(
-          onPressed: () => setState(() => showCleanup = true),
-          child: Text('待清理 (${c.cleanupTotal})'),
+        Text('上传资料', style: theme.textTheme.titleMedium),
+        const SizedBox(height: 4),
+        Text(
+          'PDF、DOCX、Markdown、HTML · 单文件最多 ${byteLimitLabel(c.maximumBytes)}',
+          style: hint,
         ),
       ],
-    ),
-    Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: Text(
-        'PDF、DOCX、Markdown、HTML · 最多 ${byteLimitLabel(c.maximumBytes)}\n'
-        '不支持扫描 OCR；上传后需完成解析与索引准备。',
-        style: Theme.of(context).textTheme.bodySmall,
-      ),
-    ),
-    if (c.capabilities['limits'] case final Map<String, dynamic> limits)
-      Align(
-        alignment: Alignment.centerLeft,
-        child: TextButton(
-          onPressed: () => showImportLimits(limits),
-          child: const Text('查看导入限制'),
-        ),
-      ),
-    if (c.capabilities['status']?['worker'] == false)
-      const Text('文档处理服务暂未运行，已接收资料会保留在待处理队列。'),
-    if (c.filters.isNotEmpty)
-      Text(
-        '当前筛选：${c.filters.entries.map((e) => '${const {'subject': '学科', 'course': '课程', 'topic': '主题'}[e.key]}=${classification(e.value)}').join('，')}',
-      ),
-    if (c.documents.isEmpty && !c.loading)
-      const Padding(padding: EdgeInsets.all(24), child: Text('暂无符合条件的资料。')),
-    for (final document in c.documents)
-      Card(
-        key: ValueKey(document['id']),
-        child: ListTile(
-          title: Text(
-            document['display_name'],
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
+    );
+    return panel(
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          LayoutBuilder(
+            builder: (context, space) => space.maxWidth >= 480
+                ? Row(
+                    children: [
+                      Expanded(child: description),
+                      const SizedBox(width: 14),
+                      import,
+                    ],
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [description, const SizedBox(height: 10), import],
+                  ),
           ),
-          subtitle: Text(
-            '${document['format'].toString().toUpperCase()} · ${stateName(document['status'])}\n${classification(document['subject'])} / ${classification(document['course'])} / ${classification(document['topic'])}\n${timeLabel(document['created_at'])} · ${shortId(document['id'])}',
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 6,
+            children: [
+              Text('扫描件需要先转成可读取的文本。', style: hint),
+              if (c.capabilities['limits']
+                  case final Map<String, dynamic> limits)
+                TextButton(
+                  onPressed: () => showImportLimits(limits),
+                  child: const Text('查看导入限制'),
+                ),
+            ],
           ),
-          isThreeLine: true,
-          onTap: () => c.select(document),
-          trailing: const Icon(Icons.chevron_right),
-        ),
+          if (c.capabilities['status']?['worker'] == false)
+            Text('文档处理服务暂未运行，导入的资料将等待处理。', style: hint),
+        ],
       ),
-    Wrap(
-      crossAxisAlignment: WrapCrossAlignment.center,
+    );
+  }
+
+  Widget toolsPanel() => panel(
+    Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        TextButton(
-          onPressed: c.offset > 0
-              ? () => c.page((c.offset - 20).clamp(0, c.total))
-              : null,
-          child: const Text('上一页'),
-        ),
-        Text('共 ${c.total} 份'),
-        TextButton(
-          onPressed: c.offset + 20 < c.total
-              ? () => c.page(c.offset + 20)
-              : null,
-          child: const Text('下一页'),
-        ),
+        Text('资料工具', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 6),
+        for (final (icon, title, action) in <(IconData, String, VoidCallback)>[
+          (Icons.auto_awesome_outlined, '知识整理', openOrganization),
+          (Icons.history_edu_outlined, '学习记录', () => openLearningRecords()),
+          (
+            Icons.delete_sweep_outlined,
+            '待清理 (${c.cleanupTotal})',
+            () => setState(() => showCleanup = true),
+          ),
+        ])
+          ListTile(
+            dense: true,
+            minTileHeight: 42,
+            visualDensity: VisualDensity.compact,
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(icon, size: 19),
+            title: Text(title),
+            trailing: const Icon(Icons.chevron_right, size: 16),
+            onTap: action,
+          ),
       ],
+    ),
+  );
+
+  List<Widget> listView({bool includeTools = false}) => [
+    importPanel(),
+    if (includeTools) ...[const SizedBox(height: 16), toolsPanel()],
+    const SizedBox(height: 16),
+    panel(
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '资料',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+              ),
+              Text(
+                '共 ${c.total} 份',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              OutlinedButton.icon(
+                onPressed: c.busy ? null : filterCourse,
+                icon: const Icon(Icons.school_outlined),
+                label: Text(courseLabel()),
+              ),
+              OutlinedButton(
+                onPressed: c.busy ? null : filters,
+                child: const Text('更多筛选'),
+              ),
+              if (c.filters.isNotEmpty)
+                TextButton(
+                  onPressed: () => c.applyFilters({}),
+                  child: const Text('清除筛选'),
+                ),
+            ],
+          ),
+          if (c.filters.isNotEmpty)
+            Text(
+              '当前筛选：${c.filters.entries.map((e) => '${const {'subject': '学科', 'course': '课程', 'topic': '主题'}[e.key]}=${classification(e.value)}').join('，')}',
+            ),
+          if (c.documents.isEmpty && !c.loading)
+            const Padding(
+              padding: EdgeInsets.all(24),
+              child: Text('暂无符合条件的资料。'),
+            ),
+          if (c.documents.isNotEmpty)
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final tabular = constraints.maxWidth >= 480;
+                return Column(
+                  children: [
+                    if (tabular)
+                      DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: Theme.of(context)
+                              .colorScheme
+                              .surfaceContainerLow,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 9,
+                          ),
+                          child: DefaultTextStyle(
+                            style: Theme.of(context).textTheme.labelMedium!,
+                            child: documentColumns(
+                              const Text('资料名称'),
+                              const Text('格式'),
+                              const Text('处理状态'),
+                              const Text('分类与时间'),
+                              const SizedBox.shrink(),
+                            ),
+                          ),
+                        ),
+                      ),
+                    for (final document in c.documents) ...[
+                      documentRow(document, tabular: tabular),
+                      if (document != c.documents.last)
+                        const Divider(height: 1),
+                    ],
+                  ],
+                );
+              },
+            ),
+          if (c.total > 20)
+            Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                TextButton(
+                  onPressed: c.offset > 0
+                      ? () => c.page((c.offset - 20).clamp(0, c.total))
+                      : null,
+                  child: const Text('上一页'),
+                ),
+                TextButton(
+                  onPressed: c.offset + 20 < c.total
+                      ? () => c.page(c.offset + 20)
+                      : null,
+                  child: const Text('下一页'),
+                ),
+              ],
+            ),
+        ],
+      ),
     ),
   ];
+
+  Widget searchPanel() => panel(
+    Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text('检索资料', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 12),
+        const TextField(
+          enabled: false,
+          decoration: InputDecoration(
+            hintText: '独立检索暂未开放',
+            prefixIcon: Icon(Icons.search_off_outlined, size: 20),
+            filled: true,
+            isDense: true,
+            border: OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Text('可回到对话，选择资料后提问。', style: Theme.of(context).textTheme.bodySmall),
+      ],
+    ),
+  );
 
   List<Widget> details() {
     final document = c.selected!, body = c.content;
@@ -475,6 +869,15 @@ class _LibraryPaneState extends State<LibraryPane> {
             onPressed: () => openOrganization(document['id'] as String),
             icon: const Icon(Icons.auto_awesome_outlined),
             label: const Text('知识整理'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => openLearningRecords(document['id'] as String),
+            icon: const Icon(Icons.history_edu_outlined),
+            label: const Text('学习记录'),
+          ),
+          TextButton(
+            onPressed: () => chooseChapterRecords(document['id'] as String),
+            child: const Text('按章节查看学习记录'),
           ),
           TextButton(
             onPressed: c.busy ? null : editMetadata,
@@ -575,82 +978,198 @@ class _LibraryPaneState extends State<LibraryPane> {
     ];
   }
 
+  Widget header() {
+    final theme = Theme.of(context);
+    return Material(
+      color: theme.colorScheme.surface,
+      child: Center(
+        heightFactor: 1,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1260),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        showCleanup ? '待清理资料' : '知识库',
+                        style: theme.textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      if (!showCleanup && c.selected == null)
+                        Text(
+                          '按课程查阅和整理资料',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: '刷新资料',
+                  onPressed: c.loading ? null : c.refresh,
+                  icon: const Icon(Icons.refresh, size: 20),
+                ),
+                Tooltip(
+                  message: '返回聊天',
+                  child: TextButton.icon(
+                    onPressed: widget.onClose,
+                    icon: const Icon(Icons.arrow_back, size: 16),
+                    label: const Text('返回对话'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget wideOverview() => Align(
+    alignment: Alignment.topCenter,
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 1260),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 20, 16, 16),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              flex: 2,
+              child: ListView(
+                key: const PageStorageKey('library-list'),
+                children: [...notices(), ...listView()],
+              ),
+            ),
+            const SizedBox(width: 16),
+            Expanded(
+              child: ListView(
+                children: [
+                  searchPanel(),
+                  const SizedBox(height: 16),
+                  toolsPanel(),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
     animation: c,
     builder: (context, _) => Material(
-      color: Theme.of(context).colorScheme.surface,
-      elevation: 6,
+      color: Theme.of(context).scaffoldBackgroundColor,
       child: Column(
         children: [
-          Row(
-            children: [
-              IconButton(
-                tooltip: '返回聊天',
-                onPressed: widget.onClose,
-                icon: const Icon(Icons.arrow_back),
-              ),
-              Expanded(
-                child: Text(
-                  showCleanup ? '待清理资料' : '资料库',
-                  style: Theme.of(context).textTheme.titleMedium,
-                ),
-              ),
-              IconButton(
-                tooltip: '刷新资料',
-                onPressed: c.loading ? null : c.refresh,
-                icon: const Icon(Icons.refresh),
-              ),
-            ],
-          ),
+          header(),
           const Divider(height: 1),
           Expanded(
-            child: ListView(
-              key: ValueKey(
-                '${showCleanup}_${c.selected?['id']}_${c.content?['offset']}',
-              ),
-              padding: const EdgeInsets.all(12),
-              children: [
-                ...notices(),
-                if (showCleanup) ...[
-                  TextButton(
-                    onPressed: () => setState(() => showCleanup = false),
-                    child: const Text('返回资料库'),
-                  ),
-                  const Text('这些资料已移出资料库，无法预览或检索。'),
-                  if (c.deletions.isEmpty) const Text('没有待清理资料。'),
-                  Wrap(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                if (constraints.maxWidth >= 900 &&
+                    c.selected == null &&
+                    !showCleanup) {
+                  return wideOverview();
+                }
+                final split =
+                    constraints.maxWidth >= 900 &&
+                    c.selected != null &&
+                    !showCleanup;
+                if (split) {
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      TextButton(
-                        onPressed: c.cleanupOffset > 0
-                            ? () => c.cleanupPage(c.cleanupOffset - 20)
-                            : null,
-                        child: const Text('上一页'),
-                      ),
-                      TextButton(
-                        onPressed: c.cleanupOffset + 20 < c.cleanupTotal
-                            ? () => c.cleanupPage(c.cleanupOffset + 20)
-                            : null,
-                        child: const Text('下一页'),
-                      ),
-                    ],
-                  ),
-                  for (final row in c.deletions)
-                    Card(
-                      child: ListTile(
-                        title: Text(row['display_name']),
-                        subtitle: Text(row['cleanup_error'] ?? '等待清理'),
-                        trailing: TextButton(
-                          onPressed: c.busy ? null : () => c.cleanup(row['id']),
-                          child: const Text('重试清理'),
+                      SizedBox(
+                        width: 380,
+                        child: ListView(
+                          key: const PageStorageKey('library-list'),
+                          padding: const EdgeInsets.all(12),
+                          children: [...notices(), ...listView()],
                         ),
                       ),
-                    ),
-                ] else if (c.selected != null)
-                  ...details()
-                else
-                  ...listView(),
-              ],
+                      const VerticalDivider(width: 1),
+                      Expanded(
+                        child: ListView(
+                          key: ValueKey(
+                            'detail_${c.selected?['id']}_${c.content?['offset']}',
+                          ),
+                          padding: const EdgeInsets.all(20),
+                          children: details(),
+                        ),
+                      ),
+                    ],
+                  );
+                }
+                return ListView(
+                  key: showCleanup
+                      ? const PageStorageKey('library-cleanup')
+                      : c.selected != null
+                      ? ValueKey(
+                          'detail_${c.selected?['id']}_${c.content?['offset']}',
+                        )
+                      : const PageStorageKey('library-list'),
+                  padding: const EdgeInsets.all(16),
+                  children: [
+                    ...notices(),
+                    if (showCleanup) ...[
+                      TextButton(
+                        onPressed: () => setState(() => showCleanup = false),
+                        child: const Text('返回资料库'),
+                      ),
+                      const Text('这些资料已移出资料库，无法预览或检索。'),
+                      if (c.deletions.isEmpty) const Text('没有待清理资料。'),
+                      Wrap(
+                        children: [
+                          TextButton(
+                            onPressed: c.cleanupOffset > 0
+                                ? () => c.cleanupPage(c.cleanupOffset - 20)
+                                : null,
+                            child: const Text('上一页'),
+                          ),
+                          TextButton(
+                            onPressed: c.cleanupOffset + 20 < c.cleanupTotal
+                                ? () => c.cleanupPage(c.cleanupOffset + 20)
+                                : null,
+                            child: const Text('下一页'),
+                          ),
+                        ],
+                      ),
+                      for (final row in c.deletions)
+                        Card(
+                          child: ListTile(
+                            title: Text(row['display_name']),
+                            subtitle: Text(row['cleanup_error'] ?? '等待清理'),
+                            trailing: TextButton(
+                              onPressed: c.busy
+                                  ? null
+                                  : () => c.cleanup(row['id']),
+                              child: const Text('重试清理'),
+                            ),
+                          ),
+                        ),
+                    ] else if (c.selected != null)
+                      ...details()
+                    else ...[
+                      ...listView(includeTools: true),
+                      const SizedBox(height: 16),
+                      searchPanel(),
+                    ],
+                  ],
+                );
+              },
             ),
           ),
         ],

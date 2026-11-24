@@ -10,7 +10,7 @@
 | V1-14 | 单份、多份、课程快照和章节范围 | 数据库、受控上游和选择界面测试通过 |
 | V1-29、V0-34 | 资料范围、学习主题、引用的保存与历史续聊 | 持久化及移动浏览器流程测试通过 |
 | V1-34 | 删除后停止未完成回答、历史出处失效 | 受控跨客户端与语音协议测试通过，真实录放音待验 |
-| 桌面语音 | 真实麦克风、扬声器、范围切换、取消和引用朗读 | 待人工实测 |
+| 桌面语音 | 真实麦克风、扬声器、范围切换、取消和引用朗读 | 用户实测通过，删除瞬间是否正在播音另保留待验 |
 | 移动文字 | 响应式选资料、提问、阅读出处与恢复历史 | Chrome 移动视口和模拟 API 已验证 |
 
 ## 验证记录
@@ -27,3 +27,9 @@
 - Flutter 全量测试 129 项通过，静态分析和 Web 构建通过。真实 MiMo 和浏览器体验按各自记录核对。
 - 验证命令包括 `python -m pytest digital-backend/tests -q -p no:cacheprovider --basetemp=.cache/tmp/c-resume-final`、`ruff check digital-backend`、`ruff format --check digital-backend/app digital-backend/tests`、`scripts/flutter.ps1 test`、`scripts/flutter.ps1 analyze`、`scripts/flutter.ps1 build web --no-web-resources-cdn --dart-define=API_URL=http://127.0.0.1:8001` 和 `openspec validate add-document-question-answering --type change --strict`。Flutter 命令在 `digital-client` 目录通过 `../scripts/flutter.ps1` 运行。PDF 出处调整后又定向执行后端 31 项和 Flutter 界面 8 项，均通过。
 - A/B 既有真实录放音验收按 [会话与资料管理验收记录](conversation-and-document-management.md) 单独跟踪。
+
+## 2026-11-23 真实语音补验
+
+用户导入自编 Excel 示例资料并以语音询问 SUMIF 的三个参数，确认屏幕回答列出三个参数与资料第 2 段出处，语音没有念出资料名称和出处，但回答末尾同时出现“所选资料的证据不足”。随后用户切至“可变条件”章节询问 D2 类别变化，页面回答按新条件重新计算并引用第 4 段，也出现该提示。原话轮触发原因尚未确定，语音播放及原文查看结果未获确认，不能把这两次资料回答判为完整通过。
+
+补充修复后，用户切回“分类求和”并以文字询问参数，确认回答列出三个参数、引用第 2 段，并显示“部分补充内容缺少可靠依据，已省略”；用户也确认切换时旧声音停止。用户实测资料语音提问及播报、处理中主动停止后无迟到音频、刷新恢复正常和已删除出处，详见 [E 批补验记录](guided-learning.md)。删除测试资料前打开资料库和确认删除各自对播音的影响未分别记录，不能据此断言删除动作发生瞬间仍在播音；V1-34 的该组合仍保留待验。

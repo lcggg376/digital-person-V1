@@ -394,6 +394,7 @@ void main() {
       expect(socket.commands.single['payload']['capabilities'], [
         'sentence_cues',
         'document_qa',
+        'guided_learning',
       ]);
       socket.event(demo, 'session.ready', {'capabilities': []});
       await fixture.flush();

@@ -36,7 +36,13 @@ Iterable<String> _chapterIds(Map<String, dynamic> item) {
 String _sourceLabel(Map<String, dynamic> source) {
   final locator = source['locator'] as Map<String, dynamic>?;
   final label = locator == null ? '' : sourceLocation(locator);
-  return label.isEmpty ? '原文位置' : label;
+  final start = source['start_offset'];
+  final end = source['end_offset'];
+  return [
+    label.isEmpty ? '原文位置' : label,
+    if (start is int && end is int && start >= 0 && end > start)
+      '第 ${start + 1}–$end 字符',
+  ].join(' · ');
 }
 
 class OrganizationPage extends StatefulWidget {
@@ -56,6 +62,7 @@ class _OrganizationPageState extends State<OrganizationPage> {
   String? _error;
   bool _loading = true;
   bool _saving = false;
+  bool _stopping = false;
   bool _showAccepted = false;
   bool _scopeUnavailable = false;
   bool _detailNeedsRefresh = false;
@@ -113,8 +120,15 @@ class _OrganizationPageState extends State<OrganizationPage> {
       final job = await widget.library.request('GET', '$_route/jobs/$id');
       if (!mounted || revision != _revision) return;
       final previous = _jobs.firstWhere((entry) => entry['id'] == id);
-      if (job['status'] != previous['status'] || _error != null)
+      if (_error != null ||
+          const [
+            'status',
+            'total_batches',
+            'completed_batches',
+            'incomplete_batches',
+          ].any((field) => job[field] != previous[field])) {
         _updateJob(job);
+      }
       if (!_inProgress(job)) {
         await _load(quiet: true);
         return;
@@ -165,12 +179,14 @@ class _OrganizationPageState extends State<OrganizationPage> {
   Future<String?> _mutate(
     Future<void> Function() action, {
     bool reload = true,
+    bool stopping = false,
   }) async {
     if (_saving || _detailNeedsRefresh) return '请等待当前操作完成';
     _poll?.cancel();
     _revision++;
     setState(() {
       _saving = true;
+      _stopping = stopping;
       _error = null;
     });
     try {
@@ -181,7 +197,10 @@ class _OrganizationPageState extends State<OrganizationPage> {
       return '$error';
     } finally {
       if (mounted) {
-        setState(() => _saving = false);
+        setState(() {
+          _saving = false;
+          _stopping = false;
+        });
         _schedulePoll();
       }
     }
@@ -197,11 +216,35 @@ class _OrganizationPageState extends State<OrganizationPage> {
         body: {'chapter_id': chapter, 'request_id': requestId},
       );
       _requestIds.remove(chapter);
-      if (mounted) {
-        _updateJob(job);
-        if (!_inProgress(job)) await _load(quiet: true);
-      }
+      await _syncJob(job);
     }, reload: false);
+    if (mounted && error != null) setState(() => _error = error);
+  }
+
+  Future<void> _syncJob(Map<String, dynamic> job) async {
+    if (!mounted) return;
+    _updateJob(job);
+    if (!_inProgress(job)) await _load(quiet: true);
+  }
+
+  Future<void> _stop(String id) async {
+    final error = await _mutate(
+      () async {
+        final job = await widget.library.request(
+          'POST',
+          '$_route/jobs/$id/stop',
+        );
+        if (mounted && _scope != job['chapter_id']) {
+          setState(() {
+            _scope = job['chapter_id'] as String?;
+            _scopeUnavailable = false;
+          });
+        }
+        await _syncJob(job);
+      },
+      reload: false,
+      stopping: true,
+    );
     if (mounted && error != null) setState(() => _error = error);
   }
 
@@ -334,6 +377,56 @@ class _OrganizationPageState extends State<OrganizationPage> {
     return '$title（第 ${matches.indexOf(chapter) + 1} 处）';
   }
 
+  List<Widget> _batchReport(
+    Map<String, dynamic> job, {
+    required bool deleted,
+    String? verification,
+  }) {
+    final total = job['total_batches'];
+    final completed = job['completed_batches'];
+    final incomplete = job['incomplete_batches'];
+    final failures = _rows(job['batches'])
+        .where((batch) => batch['status'] == 'incomplete');
+    return [
+      const SizedBox(height: 12),
+      Text('本轮整份整理', style: Theme.of(context).textTheme.titleSmall),
+      Text('全文 $total 批，完成 $completed 批，$incomplete 批未完成'),
+      if (verification != null) Text(verification),
+      if (failures.isNotEmpty) ...[
+        const SizedBox(height: 8),
+        Text('未完成批次', style: Theme.of(context).textTheme.titleSmall),
+        for (final batch in failures)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    [
+                      if (batch['chapter_title'] case final String title)
+                        if (title.isNotEmpty) title,
+                      if (batch['chapter_number'] case final int number)
+                        '第 $number 批（全文第 ${batch['number']} 批）'
+                      else
+                        '全文第 ${batch['number']} 批',
+                    ].join(' · '),
+                  ),
+                  Text('${batch['stage']} · ${batch['reason']}'),
+                  for (final source in _rows(batch['sources']))
+                    _sourceLink(
+                      source,
+                      availableLabel: '批次原文',
+                      allowOpen: !deleted,
+                    ),
+                ],
+              ),
+            ),
+          ),
+      ],
+    ];
+  }
+
   List<Widget> _documentView(Map<String, dynamic> document) {
     final chapters = _rows(_data['chapters']);
     final suggestions = _rows(_data['suggestions']);
@@ -344,6 +437,20 @@ class _OrganizationPageState extends State<OrganizationPage> {
     final selectedJob = _jobs
         .where((job) => job['chapter_id'] == _scope)
         .firstOrNull;
+    final hasBatchReport =
+        selectedJob != null &&
+        _scope == null &&
+        selectedJob['total_batches'] is int &&
+        selectedJob['completed_batches'] is int &&
+        selectedJob['incomplete_batches'] is int;
+    final verifiedCount = selectedJob?['verified_count'];
+    final candidateCount = selectedJob?['candidate_count'];
+    final hasVerificationSummary =
+        selectedJob?['status'] == 'succeeded' &&
+        verifiedCount is int &&
+        candidateCount is int &&
+        verifiedCount >= 0 &&
+        verifiedCount <= candidateCount;
     final chapterLabels = {
       for (final chapter in chapters)
         chapter['id'] as String: _chapterLabel(chapters, chapter),
@@ -402,21 +509,32 @@ class _OrganizationPageState extends State<OrganizationPage> {
                 }),
         ),
         const SizedBox(height: 8),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: FilledButton.icon(
-            onPressed:
-                _saving ||
-                    generating ||
-                    _scopeUnavailable ||
-                    _detailNeedsRefresh
-                ? null
-                : _start,
-            icon: const Icon(Icons.auto_awesome_outlined),
-            label: Text(selectedJob?['status'] == 'failed' ? '重试整理' : '开始整理'),
-          ),
+        Wrap(
+          spacing: 8,
+          children: [
+            FilledButton.icon(
+              onPressed:
+                  _saving ||
+                      generating ||
+                      _scopeUnavailable ||
+                      _detailNeedsRefresh
+                  ? null
+                  : _start,
+              icon: const Icon(Icons.auto_awesome_outlined),
+              label: Text(selectedJob?['status'] == 'failed' ? '重试整理' : '开始整理'),
+            ),
+            if (activeJob != null)
+              OutlinedButton.icon(
+                onPressed: _saving || _detailNeedsRefresh
+                    ? null
+                    : () => _stop(activeJob['id'] as String),
+                icon: const Icon(Icons.stop_circle_outlined),
+                label: Text(_stopping ? '正在停止…' : '停止整理'),
+              ),
+          ],
         ),
         if (_scopeUnavailable) const Text('上次选择的章节已失效，请重新选择整理范围。'),
+        if (selectedJob?['status'] == 'stopped') const Text('整理已停止'),
         if (_detailNeedsRefresh)
           const Text('正在同步整理结果…')
         else if (activeJob != null) ...[
@@ -424,8 +542,20 @@ class _OrganizationPageState extends State<OrganizationPage> {
           Text(activeJob['status'] == 'queued' ? '等待整理' : '正在整理，可以先查看已有成果。'),
         ] else if (selectedJob?['status'] == 'failed')
           Text(selectedJob?['message'] as String? ?? '整理失败，请重试。'),
+        if (!hasBatchReport && hasVerificationSummary && candidateCount > 0)
+          Text(
+            '建议核对：已通过 $verifiedCount/$candidateCount，待核对 ${candidateCount - verifiedCount}',
+          ),
       ] else if (!deleted)
         const Text('正文与索引准备完成后可以开始整理。'),
+      if (hasBatchReport)
+        ..._batchReport(
+          selectedJob,
+          deleted: deleted,
+          verification: hasVerificationSummary
+              ? _verificationSummary(verifiedCount, candidateCount)
+              : null,
+        ),
       const SizedBox(height: 16),
       Wrap(
         spacing: 8,
@@ -469,6 +599,13 @@ class _OrganizationPageState extends State<OrganizationPage> {
     Map<String, String> acceptedPoints,
   ) {
     final kind = item['kind'];
+    final verification = item['verification_status'];
+    // Missing status is a legacy response; unknown new statuses must not become
+    // directly acceptable suggestions.
+    final unverified =
+        verification != null &&
+        verification != 'legacy' &&
+        verification != 'verified';
     final relation = item['relation'] as Map<String, dynamic>?;
     final classification = item['classification'] as Map<String, dynamic>?;
     final waitingForPoints =
@@ -490,11 +627,20 @@ class _OrganizationPageState extends State<OrganizationPage> {
               style: Theme.of(context).textTheme.labelMedium,
             ),
             const SizedBox(height: 4),
-            Text(
-              item['title'] as String,
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            if (relation != null)
+            if (unverified) ...[
+              Text('待核对原文', style: Theme.of(context).textTheme.titleMedium),
+              const Text('该建议尚未通过原文核对。请查看原文和出处，暂不能接受为已确认知识。'),
+              if (kind == 'relation' &&
+                  _rows(item['sources']).any(
+                    (source) => source['context_type'] == 'relation_endpoint',
+                  ))
+                const Text('以下为关联知识点的原文，不代表已证实它们之间的关系。'),
+            ] else
+              Text(
+                item['title'] as String,
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+            if (!unverified && relation != null)
               Text(
                 [
                   if (relation['from_title'] != null) relation['from_title'],
@@ -502,14 +648,19 @@ class _OrganizationPageState extends State<OrganizationPage> {
                   if (relation['to_title'] != null) relation['to_title'],
                 ].join(' · '),
               ),
-            if (classification != null)
+            if (!unverified && classification != null)
               for (final label in _classificationLabels.entries)
                 if (classification.containsKey(label.key))
                   Text(
                     '${label.value}：${classification[label.key] == '' ? '清除分类' : classification[label.key]}',
                   ),
-            ..._bodyAndSources(item),
-            if ((item['personal_note'] as String? ?? '').isNotEmpty)
+            if (unverified)
+              ..._rows(item['sources'])
+                  .map((source) => _sourceLink(source, unverified: true))
+            else
+              ..._bodyAndSources(item),
+            if (!unverified &&
+                (item['personal_note'] as String? ?? '').isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 8),
                 child: SelectableText('个人补充\n${item['personal_note']}'),
@@ -521,7 +672,10 @@ class _OrganizationPageState extends State<OrganizationPage> {
                 children: [
                   FilledButton(
                     onPressed:
-                        _saving || _detailNeedsRefresh || waitingForPoints
+                        _saving ||
+                            _detailNeedsRefresh ||
+                            waitingForPoints ||
+                            unverified
                         ? null
                         : () => _decide(item['id'] as String, 'accept'),
                     child: const Text('接受'),
@@ -530,6 +684,7 @@ class _OrganizationPageState extends State<OrganizationPage> {
                     onPressed:
                         _saving ||
                             _detailNeedsRefresh ||
+                            unverified ||
                             (relation != null && acceptedPoints.length < 2)
                         ? null
                         : () => _edit(item, acceptedPoints),
@@ -583,14 +738,28 @@ class _OrganizationPageState extends State<OrganizationPage> {
     ];
   }
 
-  Widget _sourceLink(Map<String, dynamic> source) {
-    final status = source['available'] == true
-        ? (source['supports_content'] == false ? '原建议出处' : '原文依据')
+  Widget _sourceLink(
+    Map<String, dynamic> source, {
+    bool unverified = false,
+    String? availableLabel,
+    bool allowOpen = true,
+  }) {
+    final available =
+        allowOpen &&
+        source['available'] == true &&
+        source['block_id'] is String;
+    final status = available
+        ? (availableLabel ??
+              (unverified
+                  ? '待核对出处'
+                  : source['supports_content'] == false
+                  ? '原建议出处'
+                  : '原文依据'))
         : '来源已失效';
     final label = '$status · ${_sourceLabel(source)}';
     return Padding(
       padding: const EdgeInsets.only(top: 6),
-      child: source['available'] == true
+      child: available
           ? TextButton(onPressed: () => _preview(source), child: Text(label))
           : Text(label),
     );
@@ -653,6 +822,15 @@ class _OrganizationPageState extends State<OrganizationPage> {
       ),
     );
   }
+}
+
+String _verificationSummary(int verified, int candidates) {
+  if (candidates == 0) return '共 0 条建议，无建议可核对';
+  final decimal = (100 * verified / candidates).toStringAsFixed(1);
+  final percentage = decimal.endsWith('.0')
+      ? decimal.substring(0, decimal.length - 2)
+      : decimal;
+  return '共 $candidates 条建议，核对通过 $verified 条（$percentage%），待核对 ${candidates - verified} 条';
 }
 
 class _EditSuggestion extends StatefulWidget {

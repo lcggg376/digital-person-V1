@@ -2,17 +2,21 @@
 
 import asyncio
 import json
+import re
 import struct
 from contextlib import suppress
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi.encoders import jsonable_encoder
 
 from app.demo import ChatInput, DemoError, answer_turn, parse_answer_scope, validate_answer_scope
 from app.speech import render_speech
 
 router = APIRouter()
 HEADER = struct.Struct(">4s16sIII")
+_LEARNING_REQUEST = re.compile(r"(?:小七[，,\s]*)?(?:请)?带我(?:学习|学)[^？?\n]{0,40}[。！!\s]*")
+_LEARNING_EXIT = re.compile(r"(?:小七[，,\s]*)?(?:请)?(?:退出教学|回到自由问答)[。！!\s]*")
 
 
 def command_uuid(value):
@@ -36,9 +40,12 @@ async def realtime(socket: WebSocket):
     output, incoming = asyncio.Queue(maxsize=8), asyncio.Queue(maxsize=64)
     context = []
     scope = None
+    retrieval_mode = "hybrid"
+    learning = None
     scope_token = None
     registry = socket.app.state.qa_registry
     sentence_cues = False
+    guided_learning = False
 
     async def emit(event, payload=None):
         nonlocal output_seq
@@ -106,19 +113,65 @@ async def realtime(socket: WebSocket):
     async def scope_deleted(token):
         if scope_token is not token:
             return
+        learning_deleted = token.learning_deleted
         await cancel()
-        await emit("turn.error", {"code": "SCOPE_INVALID", "message": "所选资料已删除，请重新选择"})
+        await emit(
+            "turn.error",
+            {
+                "code": "LEARNING_NOT_FOUND" if learning_deleted else "SCOPE_INVALID",
+                "message": "学习记录已删除" if learning_deleted else "所选资料已删除，请重新选择",
+            },
+        )
 
-    async def answer(audio, captured_turn, history, captured_scope):
-        nonlocal phase
+    async def answer(
+        audio, captured_turn, history, captured_scope, captured_learning, captured_mode
+    ):
+        nonlocal phase, scope_token
         try:
             text = await socket.app.state.mimo.transcribe(audio)
+            if captured_learning is not None and _LEARNING_EXIT.fullmatch(text.strip()):
+                phase = "idle"
+                await emit("learning.exit_requested", {"text": text})
+                await emit("turn.completed")
+                if scope_token is not None:
+                    registry.unregister(scope_token)
+                    scope_token = None
+                return
+            if (
+                captured_learning is None
+                and guided_learning
+                and _LEARNING_REQUEST.fullmatch(text.strip())
+            ):
+                phase = "idle"
+                await emit("learning.requested", {"text": text})
+                await emit("turn.completed")
+                if scope_token is not None:
+                    registry.unregister(scope_token)
+                    scope_token = None
+                return
             await emit("asr.final", {"text": text})
-            result = await answer_turn(socket.app, socket, text, history, captured_scope)
+            if captured_learning is None:
+                result = await answer_turn(
+                    socket.app, socket, text, history, captured_scope, captured_mode
+                )
+            else:
+                from app.learning.api import learning_service_for
+
+                service = await learning_service_for(socket)
+                learning_result = await service.react_to_text(
+                    record_id=captured_learning["record_id"],
+                    revision=captured_learning["revision"],
+                    operation_id=captured_turn,
+                    text=text,
+                    expected_scope=captured_scope,
+                )
+                result = learning_result["message"]
             answer_text = result["speech_text"]
             payload = {"text": result["assistant_text"]}
-            if captured_scope is not None:
+            if captured_scope is not None or captured_learning is not None:
                 payload.update(result)
+            if captured_learning is not None:
+                payload["learning_record"] = jsonable_encoder(learning_result["record"])
             await emit("llm.done", payload)
             if sentence_cues:
                 audio, cues = await render_speech(socket.app.state.mimo, answer_text)
@@ -189,7 +242,9 @@ async def realtime(socket: WebSocket):
                         await emit("vad.speech_end", {"valid": True})
                         await emit("turn.input_committed")
                         await emit("capture.pause")
-                        worker = asyncio.create_task(answer(audio, turn, context, scope))
+                        worker = asyncio.create_task(
+                            answer(audio, turn, context, scope, learning, retrieval_mode)
+                        )
                         if scope_token is not None:
                             scope_token.task = worker
                     continue
@@ -227,6 +282,7 @@ async def realtime(socket: WebSocket):
                     ):
                         raise ValueError()
                     sentence_cues = "sentence_cues" in capabilities
+                    guided_learning = "guided_learning" in capabilities
                     conversation = command_uuid(command["conversation_id"])
                     await emit(
                         "session.ready",
@@ -237,7 +293,7 @@ async def realtime(socket: WebSocket):
                             "tail_ms": 300,
                             "capabilities": [
                                 value
-                                for value in ("sentence_cues", "document_qa")
+                                for value in ("sentence_cues", "document_qa", "guided_learning")
                                 if value in capabilities
                             ],
                         },
@@ -255,16 +311,33 @@ async def realtime(socket: WebSocket):
                         continue
                     # Initialization errors belong to this requested turn, not its predecessor.
                     turn = requested_turn
+                    learning = payload.get("learning")
+                    if learning is not None:
+                        if (
+                            not isinstance(learning, dict)
+                            or set(learning) != {"record_id", "revision"}
+                            or type(learning["revision"]) is not int
+                            or learning["revision"] < 0
+                        ):
+                            raise ValueError()
+                        learning = {
+                            "record_id": command_uuid(learning["record_id"]),
+                            "revision": learning["revision"],
+                        }
                     validated = ChatInput(
                         conversation_id=conversation,
                         turn_id=requested_turn,
                         user_text="语音输入",
                         history=payload.get("history", []),
                         scope=payload.get("scope"),
+                        retrieval_mode=payload.get("retrieval_mode", "hybrid"),
                     )
                     if validated.scope is not None:
                         validated.scope = parse_answer_scope(validated.scope)
-                        scope_token = registry.register(validated.scope)
+                        scope_token = registry.register(
+                            validated.scope,
+                            learning_id=learning["record_id"] if learning else None,
+                        )
                         captured_token = scope_token
                         scope_token.on_invalidate = lambda token=captured_token: (
                             asyncio.create_task(scope_deleted(token))
@@ -275,6 +348,7 @@ async def realtime(socket: WebSocket):
                     detector = socket.app.state.voice_factory()
                     context = validated.history
                     scope = validated.scope
+                    retrieval_mode = validated.retrieval_mode
                     phase, binary_seq = "capture", 0
                     await emit("capture.resume")
                 elif requested_turn != turn:

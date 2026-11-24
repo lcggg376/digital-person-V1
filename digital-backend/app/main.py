@@ -12,6 +12,7 @@ from app.demo import router as demo_router
 from app.knowledge.active_turns import ActiveTurns
 from app.knowledge.api import KnowledgeBodyLimit
 from app.knowledge.api import router as knowledge_router
+from app.learning.api import router as learning_router
 from app.realtime import router as realtime_router
 from app.speech import router as speech_router
 from app.voice import VoiceInput
@@ -60,6 +61,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(realtime_router)
     application.include_router(speech_router)
     application.include_router(knowledge_router)
+    application.include_router(learning_router)
     return application
 
 

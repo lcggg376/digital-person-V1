@@ -39,10 +39,31 @@ abstract interface class ConversationRepository {
   Future<void> close();
 }
 
+abstract interface class LearningConversationStorage {
+  Future<List<String>> learningReferences(String conversationId);
+  Future<void> addLearningReference(
+    String conversationId,
+    String owner,
+    String recordId,
+  );
+  Future<void> removeLearningReference(
+    String conversationId,
+    String owner,
+    String recordId,
+  );
+  Future<Map<String, String?>> learningSession(String conversationId);
+  Future<void> saveLearningSession(
+    String conversationId,
+    String owner, {
+    required bool teaching,
+    String? recordId,
+  });
+}
+
 class _ConversationDatabase extends GeneratedDatabase {
   _ConversationDatabase(super.executor);
   @override
-  int get schemaVersion => 2;
+  int get schemaVersion => 4;
   @override
   Iterable<TableInfo> get allTables => const [];
   @override
@@ -65,21 +86,36 @@ class _ConversationDatabase extends GeneratedDatabase {
       await customStatement(
         'CREATE TABLE preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)',
       );
+      await customStatement('''CREATE TABLE learning_references (
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        record_id TEXT NOT NULL, PRIMARY KEY(conversation_id, record_id))''');
+      await customStatement('''CREATE TABLE learning_sessions (
+        conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+        teaching INTEGER NOT NULL DEFAULT 0, record_id TEXT)''');
     }),
     onUpgrade: (_, from, to) async {
-      if (from != 1 || to != 2) {
+      if (from < 1 || from > 3 || to != 4) {
         throw FormatException('不支持的会话数据库版本 $from → $to；原数据已保留');
       }
       await transaction(() async {
-        await customStatement(
-          'ALTER TABLE conversations ADD COLUMN scope_json TEXT',
-        );
-        await customStatement(
-          'ALTER TABLE conversations ADD COLUMN learning_topic TEXT',
-        );
-        await customStatement(
-          'ALTER TABLE conversations ADD COLUMN scope_epoch INTEGER NOT NULL DEFAULT 0',
-        );
+        if (from == 1) {
+          await customStatement(
+            'ALTER TABLE conversations ADD COLUMN scope_json TEXT',
+          );
+          await customStatement(
+            'ALTER TABLE conversations ADD COLUMN learning_topic TEXT',
+          );
+          await customStatement(
+            'ALTER TABLE conversations ADD COLUMN scope_epoch INTEGER NOT NULL DEFAULT 0',
+          );
+        }
+        if (from < 3)
+          await customStatement('''CREATE TABLE learning_references (
+          conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+          record_id TEXT NOT NULL, PRIMARY KEY(conversation_id, record_id))''');
+        await customStatement('''CREATE TABLE IF NOT EXISTS learning_sessions (
+          conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+          teaching INTEGER NOT NULL DEFAULT 0, record_id TEXT)''');
       });
     },
     beforeOpen: (_) async => customStatement('PRAGMA foreign_keys = ON'),
@@ -88,7 +124,8 @@ class _ConversationDatabase extends GeneratedDatabase {
 
 /// Operations are transactional and use both ownership and revision checks.
 /// A missing parent is always a conflict, never an implicit INSERT/upsert.
-class DriftConversationRepository implements ConversationRepository {
+class DriftConversationRepository
+    implements ConversationRepository, LearningConversationStorage {
   DriftConversationRepository(
     QueryExecutor executor, {
     int Function()? clock,
@@ -121,6 +158,78 @@ class DriftConversationRepository implements ConversationRepository {
       variables: args.map((v) => Variable(v)).toList(),
     );
   }
+
+  @override
+  Future<List<String>> learningReferences(String conversationId) async =>
+      (await _rows(
+        'SELECT record_id FROM learning_references WHERE conversation_id=? ORDER BY rowid',
+        [conversationId],
+      )).map((row) => row.read<String>('record_id')).toList();
+
+  @override
+  Future<void> addLearningReference(
+    String conversationId,
+    String owner,
+    String recordId,
+  ) => _db.transaction(() async {
+    final owned = await _rows(
+      'SELECT id FROM conversations WHERE id=? AND owner=? AND lease_until>?',
+      [conversationId, owner, _clock()],
+    );
+    if (owned.isEmpty) throw const ConversationConflict();
+    await _write(
+      'INSERT OR IGNORE INTO learning_references(conversation_id,record_id) VALUES(?,?)',
+      [conversationId, recordId],
+    );
+  });
+
+  @override
+  Future<void> removeLearningReference(
+    String conversationId,
+    String owner,
+    String recordId,
+  ) => _db.transaction(() async {
+    final owned = await _rows(
+      'SELECT id FROM conversations WHERE id=? AND owner=? AND lease_until>?',
+      [conversationId, owner, _clock()],
+    );
+    if (owned.isEmpty) throw const ConversationConflict();
+    await _write(
+      'DELETE FROM learning_references WHERE conversation_id=? AND record_id=?',
+      [conversationId, recordId],
+    );
+  });
+
+  @override
+  Future<Map<String, String?>> learningSession(String conversationId) async {
+    final rows = await _rows(
+      'SELECT teaching,record_id FROM learning_sessions WHERE conversation_id=?',
+      [conversationId],
+    );
+    if (rows.isEmpty) return {'mode': 'free', 'record_id': null};
+    return {
+      'mode': rows.single.read<int>('teaching') == 1 ? 'teaching' : 'free',
+      'record_id': rows.single.readNullable<String>('record_id'),
+    };
+  }
+
+  @override
+  Future<void> saveLearningSession(
+    String conversationId,
+    String owner, {
+    required bool teaching,
+    String? recordId,
+  }) => _db.transaction(() async {
+    final owned = await _rows(
+      'SELECT id FROM conversations WHERE id=? AND owner=? AND lease_until>?',
+      [conversationId, owner, _clock()],
+    );
+    if (owned.isEmpty) throw const ConversationConflict();
+    await _write(
+      'INSERT INTO learning_sessions(conversation_id,teaching,record_id) VALUES(?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET teaching=excluded.teaching,record_id=excluded.record_id',
+      [conversationId, teaching ? 1 : 0, recordId],
+    );
+  });
 
   ConversationRecord _conversation(QueryRow row) => ConversationRecord(
     id: row.read<String>('id'),
@@ -173,6 +282,40 @@ class DriftConversationRepository implements ConversationRepository {
             ),
           )
           .toList();
+
+  Future<List<ConversationTurnMetric>> turnMetrics({
+    required int from,
+    required int through,
+  }) async {
+    final rows = await _rows(
+      '''
+      SELECT conversation_id,
+             json_extract(payload, '\$.createdAt') AS started_at,
+             json_extract(payload, '\$.updatedAt') AS ended_at,
+             json_extract(payload, '\$.source') AS source,
+             json_extract(payload, '\$.status') AS status,
+             length(coalesce(json_extract(payload, '\$.assistantText'), '')) AS output_characters,
+             coalesce(json_array_length(payload, '\$.citations'), 0) AS citations
+        FROM turns
+       WHERE json_extract(payload, '\$.createdAt') BETWEEN ? AND ?
+       ORDER BY started_at DESC, id
+      ''',
+      [from, through],
+    );
+    return rows
+        .map(
+          (row) => ConversationTurnMetric(
+            conversationId: row.read<String>('conversation_id'),
+            startedAt: row.read<int>('started_at'),
+            endedAt: row.read<int>('ended_at'),
+            source: TurnSource.values.byName(row.read<String>('source')),
+            status: GenerationStatus.values.byName(row.read<String>('status')),
+            outputCharacters: row.read<int>('output_characters'),
+            citations: row.read<int>('citations'),
+          ),
+        )
+        .toList();
+  }
 
   @override
   Future<String?> lastConversation() async => (await _rows(

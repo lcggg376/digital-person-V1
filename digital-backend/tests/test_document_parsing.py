@@ -54,6 +54,56 @@ def test_markdown_skipped_heading_levels_keep_siblings_separate(tmp_path):
     assert result.quality == "reliable"
 
 
+def test_markdown_ignores_images_in_text_references_and_tables(tmp_path):
+    source = tmp_path / "images.md"
+    source.write_text(
+        "# 学习笔记\n\n"
+        "前文 ![普通说明](https://example.invalid/a.png) 后文\n\n"
+        "第二段 ![引用说明][img] 结尾\n\n"
+        "数据 ![数据说明](data:image/png;base64,QUFB) 完毕\n\n"
+        "| 名称 | 内容 |\n|---|---|\n"
+        "| 样例 | 文字 ![表格说明](https://example.invalid/b.png) `公式` |\n\n"
+        '内嵌 <img src="https://example.invalid/c.png" alt="HTML说明"> 结束\n\n'
+        "![只有图片](https://example.invalid/only.png)\n\n"
+        "[img]: https://example.invalid/reference.png\n",
+        encoding="utf-8",
+    )
+    result = parse_document(source, "markdown", DOCUMENT, VERSION)
+    text = "\n".join(block.text for block in result.blocks)
+    for excluded in (
+        "普通说明",
+        "引用说明",
+        "数据说明",
+        "表格说明",
+        "HTML说明",
+        "只有图片",
+        "example.invalid",
+        "data:image",
+        "QUFB",
+    ):
+        assert excluded not in text
+    assert "前文  后文" in text
+    assert "第二段  结尾" in text
+    assert "数据  完毕" in text
+    assert "样例 | 文字  公式" in text
+    assert "内嵌  结束" in text
+    assert len(result.blocks) == 6
+    assert result.blocks[1].locator.line == 3
+    assert result.blocks[-1].locator.heading_path == ("学习笔记",)
+    assert any("图片" in warning for warning in result.warnings)
+
+
+def test_html_image_alt_and_source_do_not_become_document_text(tmp_path):
+    path = tmp_path / "images.html"
+    path.write_text(
+        '<p>前文<img src="data:image/png;base64,QUFB" alt="图片说明">后文</p>',
+        encoding="utf-8",
+    )
+    result = parse_document(path, "html", DOCUMENT, VERSION)
+    assert [block.text for block in result.blocks] == ["前文后文"]
+    assert any("图片" in warning for warning in result.warnings)
+
+
 def test_html_extracts_safe_ordered_content_without_loading_remote_resources(tmp_path):
     path = tmp_path / "lesson.html"
     path.write_text(

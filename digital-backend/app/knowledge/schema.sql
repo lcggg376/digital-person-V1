@@ -41,6 +41,25 @@ CREATE TABLE IF NOT EXISTS document_chunks (
     distance_metric TEXT NOT NULL CHECK(distance_metric='cosine')
 );
 CREATE INDEX IF NOT EXISTS chunks_document ON document_chunks(document_id,parse_version);
+ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS token_count INTEGER;
+CREATE TABLE IF NOT EXISTS document_chunk_sources (
+    chunk_id UUID NOT NULL REFERENCES document_chunks(id) ON DELETE CASCADE,
+    block_id UUID NOT NULL REFERENCES document_blocks(id),
+    start_offset INTEGER NOT NULL, end_offset INTEGER NOT NULL,
+    chunk_start INTEGER NOT NULL, chunk_end INTEGER NOT NULL, ordinal INTEGER NOT NULL,
+    PRIMARY KEY(chunk_id,ordinal)
+);
+CREATE INDEX IF NOT EXISTS chunk_sources_block ON document_chunk_sources(block_id);
+INSERT INTO document_chunk_sources(chunk_id,block_id,start_offset,end_offset,chunk_start,chunk_end,ordinal)
+SELECT c.id,c.block_id,c.start_offset,c.end_offset,0,char_length(c.text),0
+FROM document_chunks c WHERE NOT EXISTS
+    (SELECT 1 FROM document_chunk_sources s WHERE s.chunk_id=c.id);
+CREATE TABLE IF NOT EXISTS document_chunk_terms (
+    chunk_id UUID NOT NULL REFERENCES document_chunks(id) ON DELETE CASCADE,
+    term TEXT NOT NULL, frequency INTEGER NOT NULL CHECK(frequency>0),
+    PRIMARY KEY(chunk_id,term)
+);
+CREATE INDEX IF NOT EXISTS chunk_terms_term ON document_chunk_terms(term,chunk_id);
 CREATE TABLE IF NOT EXISTS worker_runs (
     owner UUID PRIMARY KEY, started_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), state TEXT NOT NULL
@@ -48,10 +67,28 @@ CREATE TABLE IF NOT EXISTS worker_runs (
 CREATE TABLE IF NOT EXISTS organization_jobs (
     id UUID PRIMARY KEY, document_id UUID NOT NULL REFERENCES documents(id),
     parse_version UUID NOT NULL, chapter_id UUID,
-    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','succeeded','failed')),
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued','running','succeeded','failed','stopped')),
     owner UUID, lease_until TIMESTAMPTZ, message TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid='organization_jobs'::regclass AND conname='organization_jobs_status_check'
+        AND position('stopped' IN pg_get_constraintdef(oid))=0
+    ) THEN
+        ALTER TABLE organization_jobs DROP CONSTRAINT organization_jobs_status_check,
+            ADD CONSTRAINT organization_jobs_status_check
+                CHECK (status IN ('queued','running','succeeded','failed','stopped'));
+    END IF;
+END $$;
+ALTER TABLE organization_jobs ADD COLUMN IF NOT EXISTS verified_count INTEGER;
+ALTER TABLE organization_jobs ADD COLUMN IF NOT EXISTS candidate_count INTEGER;
+ALTER TABLE organization_jobs ADD COLUMN IF NOT EXISTS total_batches INTEGER;
+ALTER TABLE organization_jobs ADD COLUMN IF NOT EXISTS batches JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE organization_jobs ADD COLUMN IF NOT EXISTS result_suggestions JSONB;
 CREATE INDEX IF NOT EXISTS organization_jobs_queue
     ON organization_jobs(created_at) WHERE status='queued';
 CREATE INDEX IF NOT EXISTS organization_jobs_document
@@ -66,6 +103,7 @@ CREATE TABLE IF NOT EXISTS organization_suggestions (
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     UNIQUE (document_id,fingerprint)
 );
+ALTER TABLE organization_suggestions ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'legacy';
 ALTER TABLE organization_suggestions ADD COLUMN IF NOT EXISTS reviewed_chapter_ids UUID[];
 CREATE TABLE IF NOT EXISTS organization_scope_suggestions (
     document_id UUID NOT NULL REFERENCES documents(id), chapter_key TEXT NOT NULL,
@@ -89,3 +127,36 @@ UPDATE organization_suggestions s SET reviewed_chapter_ids=ARRAY(
     ) c WHERE c.id IS NOT NULL ORDER BY c.id
 )
 WHERE s.status='accepted' AND s.reviewed_chapter_ids IS NULL;
+CREATE TABLE IF NOT EXISTS learning_records (
+    id UUID PRIMARY KEY,
+    document_id UUID REFERENCES documents(id),
+    chapter_id UUID,
+    parse_version UUID,
+    document_name TEXT,
+    chapter_name TEXT,
+    status TEXT NOT NULL CHECK (status IN ('active','superseded','finished','deleted')),
+    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    state JSONB NOT NULL CHECK (jsonb_typeof(state)='object'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    CHECK (
+        (status='deleted' AND document_id IS NULL AND chapter_id IS NULL
+         AND parse_version IS NULL AND document_name IS NULL AND chapter_name IS NULL
+         AND state='{}'::jsonb)
+        OR (status<>'deleted' AND document_id IS NOT NULL AND parse_version IS NOT NULL
+            AND document_name IS NOT NULL AND (chapter_id IS NULL)=(chapter_name IS NULL))
+    )
+);
+CREATE UNIQUE INDEX IF NOT EXISTS learning_active_document
+    ON learning_records(document_id) WHERE status='active' AND chapter_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS learning_active_chapter
+    ON learning_records(document_id,chapter_id) WHERE status='active' AND chapter_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS learning_history
+    ON learning_records(created_at DESC,id DESC) WHERE status<>'deleted';
+CREATE INDEX IF NOT EXISTS learning_history_by_object
+    ON learning_records(document_id,chapter_id,created_at DESC,id DESC) WHERE status<>'deleted';
+CREATE TABLE IF NOT EXISTS learning_operations (
+    record_id UUID NOT NULL REFERENCES learning_records(id),
+    operation_id UUID NOT NULL,
+    PRIMARY KEY (record_id,operation_id)
+);

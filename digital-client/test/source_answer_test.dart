@@ -194,35 +194,44 @@ void main() {
         revision: conversation.revision,
         restored: [],
       );
-      await journal.begin('turn', '问题', TurnSource.text);
-      await journal.finish(
-        'turn',
-        GenerationStatus.completed,
-        answer: '结论（《旧名称.pdf》第 12 页第 3 段）',
-        citations: [
-          {
-            'document_id': 'a',
-            'locator': {'kind': 'pdf', 'page': 12, 'paragraph': 3, 'block': 4},
-          },
-        ],
-        segments: [
-          {
-            'text': '结论',
-            'citations': [0],
-            'kind': 'grounded',
-          },
-        ],
-      );
     });
     final controller = DemoController(
       journal: journal,
       recorder: fixture.TestRecorder(),
+      client: MockClient(
+        (request) async => http.Response(
+          jsonEncode({
+            'assistant_text': '结论（《旧名称.pdf》第 12 页第 3 段）',
+            'citations': [
+              {
+                'document_id': 'a',
+                'locator': {
+                  'kind': 'pdf',
+                  'page': 12,
+                  'paragraph': 3,
+                  'block': 4,
+                },
+              },
+            ],
+            'segments': [
+              {
+                'text': '结论',
+                'citations': [0],
+                'kind': 'grounded',
+              },
+            ],
+          }),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        ),
+      ),
     );
     await tester.pumpWidget(
       MaterialApp(
         home: DemoPage(controller: controller, library: library),
       ),
     );
+    await tester.runAsync(() => controller.sendText('问题'));
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 50)),
     );

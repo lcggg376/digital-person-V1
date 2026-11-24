@@ -54,6 +54,11 @@ class DemoController extends ChangeNotifier {
   final WebSocketChannel Function(Uri) connect;
   final String conversation;
   final ConversationJournal? journal;
+  Map<String, dynamic>? Function()? learningVoiceContext;
+  void Function(Map<String, dynamic>)? onLearningVoiceRecord;
+  void Function(Map<String, dynamic>)? onLearningVoiceMessage;
+  VoidCallback? onLearningRequested;
+  VoidCallback? onLearningExitRequested;
   bool writable = true;
   bool audioBlocked = false;
   bool inLibrary = false, libraryCleanupPending = false;
@@ -76,6 +81,7 @@ class DemoController extends ChangeNotifier {
   String _incomingSpeechText = '';
   String status = '安静待机', error = '', subtitle = '';
   bool textAutoSpeak = false, audioAvailable = true;
+  String retrievalMode = 'hybrid';
   bool voiceOn = false,
       gated = true,
       busy = false,
@@ -86,6 +92,8 @@ class DemoController extends ChangeNotifier {
   bool _turnAudioStarted = false;
   bool _awaitCapture = false;
   bool _supportsDocumentQa = false;
+  bool _supportsGuidedLearning = false;
+  bool _learningVoiceTurn = false;
   Object? _openingVoice;
   int seq = 0, frameSeq = 0, audioSeq = 0, expectedBytes = 0, epoch = 0;
   int _serverSeq = 0;
@@ -266,6 +274,7 @@ class DemoController extends ChangeNotifier {
         'user_text': text.trim(),
         'history': past,
         if (journal?.scope != null) 'scope': journal!.scope,
+        if (journal?.scope != null) 'retrieval_mode': retrievalMode,
       }, timeout: journal?.scope == null ? null : const Duration(seconds: 180));
       if (current != epoch || _closed) return;
       final result = jsonDecode(utf8.decode(response.bodyBytes));
@@ -513,7 +522,7 @@ class DemoController extends ChangeNotifier {
             );
         voiceOn = true;
         command('session.init', {
-          'capabilities': ['sentence_cues', 'document_qa'],
+          'capabilities': ['sentence_cues', 'document_qa', 'guided_learning'],
         });
       } else {
         voiceOn = true;
@@ -549,6 +558,12 @@ class DemoController extends ChangeNotifier {
       await fail('请更新本机服务以支持资料语音问答');
       return;
     }
+    final learning = learningVoiceContext?.call();
+    if (learning != null && !_supportsGuidedLearning) {
+      await fail('请更新本机服务以支持教学语音');
+      return;
+    }
+    _learningVoiceTurn = learning != null;
     turn = _uuid.v4();
     _libraryTurn = null;
     frameSeq = 0;
@@ -564,6 +579,8 @@ class DemoController extends ChangeNotifier {
     command('voice.start', {
       'history': history,
       if (journal?.scope != null) 'scope': journal!.scope,
+      if (journal?.scope != null) 'retrieval_mode': retrievalMode,
+      if (learning != null) 'learning': learning,
     });
   }
 
@@ -691,6 +708,9 @@ class DemoController extends ChangeNotifier {
       _supportsDocumentQa = (payload['capabilities'] as List).contains(
         'document_qa',
       );
+      _supportsGuidedLearning = (payload['capabilities'] as List).contains(
+        'guided_learning',
+      );
       if (journal?.scope != null && !_supportsDocumentQa) {
         await fail('请更新本机服务以支持资料语音问答');
         return;
@@ -708,6 +728,12 @@ class DemoController extends ChangeNotifier {
             (event == 'asr.final' || event == 'llm.done')))
       return;
     switch (event) {
+      case 'learning.requested':
+        if (!_learningVoiceTurn) onLearningRequested?.call();
+        break;
+      case 'learning.exit_requested':
+        if (_learningVoiceTurn) onLearningExitRequested?.call();
+        break;
       case 'capture.resume':
         await _capture();
         break;
@@ -727,6 +753,7 @@ class DemoController extends ChangeNotifier {
       case 'asr.final':
         if ((payload['text'] as String).trim().isEmpty) break;
         if (journal?.scope != null) status = '正在检索资料并生成回答';
+        if (_learningVoiceTurn) break;
         if (messages.any((m) => m['role'] == 'user' && m['turn_id'] == turn))
           break;
         messages.add({
@@ -740,24 +767,38 @@ class DemoController extends ChangeNotifier {
         unawaited(journal?.begin(turn!, payload['text'], TurnSource.voice));
         break;
       case 'llm.done':
+        if (_learningVoiceTurn) {
+          if (payload['learning_record'] is! Map) {
+            await fail('本机服务未返回教学进度');
+            return;
+          }
+          onLearningVoiceRecord?.call(
+            Map<String, dynamic>.from(payload['learning_record'] as Map),
+          );
+          onLearningVoiceMessage?.call(
+            Map<String, dynamic>.from(payload as Map),
+          );
+        }
         if (journal?.scope != null && payload['citations'] is! List) {
           await fail('本机服务未返回资料出处');
           return;
         }
-        unawaited(
-          _finishTurn(
-            turn,
-            GenerationStatus.completed,
-            answer: payload['text'],
-            citations: payload['citations'] is List
-                ? List<Map<String, dynamic>>.from(payload['citations'])
-                : null,
-            segments: payload['segments'] is List
-                ? List<Map<String, dynamic>>.from(payload['segments'])
-                : null,
-            speechText: payload['speech_text'] as String?,
-          ),
-        );
+        if (!_learningVoiceTurn) {
+          unawaited(
+            _finishTurn(
+              turn,
+              GenerationStatus.completed,
+              answer: payload['text'],
+              citations: payload['citations'] is List
+                  ? List<Map<String, dynamic>>.from(payload['citations'])
+                  : null,
+              segments: payload['segments'] is List
+                  ? List<Map<String, dynamic>>.from(payload['segments'])
+                  : null,
+              speechText: payload['speech_text'] as String?,
+            ),
+          );
+        }
         _stopLibraryPlayback();
         break;
       case 'tts.segment_start':

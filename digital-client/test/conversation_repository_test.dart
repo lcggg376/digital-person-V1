@@ -43,6 +43,48 @@ void main() {
     expect(await repository.lastConversation(), a.id);
   });
 
+  test('learning references follow the conversation lease and are removed with the conversation', () async {
+    final conversation = await repository.create();
+    await repository.claim(conversation.id, 'page-a');
+    await repository.addLearningReference(
+      conversation.id,
+      'page-a',
+      'learning-1',
+    );
+    await repository.saveLearningSession(
+      conversation.id,
+      'page-a',
+      teaching: true,
+      recordId: 'learning-1',
+    );
+    expect(await repository.learningSession(conversation.id), {
+      'mode': 'teaching',
+      'record_id': 'learning-1',
+    });
+    await repository.addLearningReference(
+      conversation.id,
+      'page-a',
+      'learning-1',
+    );
+    expect(await repository.learningReferences(conversation.id), [
+      'learning-1',
+    ]);
+    await expectLater(
+      repository.addLearningReference(conversation.id, 'page-b', 'learning-2'),
+      throwsA(isA<ConversationConflict>()),
+    );
+    await repository.delete(conversation.id, owner: 'page-a');
+    expect(await repository.learningReferences(conversation.id), isEmpty);
+    expect(await repository.learningSession(conversation.id), {
+      'mode': 'free',
+      'record_id': null,
+    });
+    await expectLater(
+      repository.addLearningReference(conversation.id, 'page-a', 'learning-1'),
+      throwsA(isA<ConversationConflict>()),
+    );
+  });
+
   test(
     'context updates are revision checked and reject old scope turns',
     () async {
@@ -288,7 +330,7 @@ void main() {
     expect(turns.single.citations, isEmpty);
     expect(turns.single.segments, isEmpty);
     expect(turns.single.speechText, isNull);
-    expect(database.userVersion, 2);
+    expect(database.userVersion, 4);
     await migrated.close();
     database.close();
   });
