@@ -19,6 +19,17 @@ class SourceAnchor(BaseModel):
     quote: str | None = Field(default=None, max_length=1200)
 
 
+def source_locators(blocks, file_format):
+    """Project reliable paragraph positions in original document order."""
+    paragraph = 0
+    for block in blocks:
+        position = dict(block["locator"])
+        if file_format != "pdf" and block["kind"] == "paragraph":
+            paragraph += 1
+            position["paragraph"] = position.get("paragraph") or paragraph
+        yield position
+
+
 def _uuid(value):
     try:
         return UUID(str(value)) if value is not None else None

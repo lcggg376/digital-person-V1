@@ -10,6 +10,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from app.knowledge.embedding import LocalEmbedding, make_chunks
 from app.knowledge.parsing import parse_document
 from app.knowledge.repository import KnowledgeError, KnowledgeRepository, project_connection
+from app.knowledge.sources import source_statuses
 
 
 @pytest.fixture
@@ -249,6 +250,7 @@ def test_pdf_separate_visual_paragraphs_without_blank_line_use_block_location(re
     assert result[0]["locator"]["page"] == 1
     assert result[0]["locator"]["block"] == 1
     assert "paragraph" not in result[0]["locator"]
+    assert result[0]["locator"].get("page_paragraph") is None
 
 
 @pytest.mark.parametrize("format", ["pdf", "docx", "markdown", "html"])
@@ -311,9 +313,35 @@ def test_existing_document_locations_survive_scope_and_rename(repository, tmp_pa
     if format == "pdf":
         assert sorted(r["locator"]["page"] for r in paragraph_rows) == [1, 1, 2]
         assert all("paragraph" not in r["locator"] for r in paragraph_rows)
+        assert sorted(
+            r["locator"].get("page_paragraph") or 0
+            for r in paragraph_rows
+            if r["locator"]["page"] == 1
+        ) == [1, 2]
+        assert (
+            next(r for r in paragraph_rows if r["locator"]["page"] == 2)["locator"].get(
+                "page_paragraph"
+            )
+            is None
+        )
         assert all(r["locator"]["block"] > 0 for r in paragraph_rows)
         assert all(r["kind"] != "heading" for r in initial)
         assert parsed.quality == "partial"
+        second = next(r for r in paragraph_rows if r["locator"].get("page_paragraph") == 2)
+        source = {
+            **scope["documents"][0],
+            "block_id": second["block_id"],
+            "locator": second["locator"],
+        }
+        wrong_paragraph = {**source, "locator": {**source["locator"], "page_paragraph": 1}}
+        with repository.transaction() as connection:
+            assert [
+                result["status"]
+                for result in source_statuses(connection, [source, wrong_paragraph])
+            ] == [
+                "available",
+                "invalid_location",
+            ]
     else:
         assert len({r["block_id"] for r in paragraph_rows}) == 2
         assert all("page" not in r["locator"] for r in initial)

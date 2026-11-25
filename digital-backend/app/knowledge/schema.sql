@@ -156,8 +156,12 @@ CREATE TABLE IF NOT EXISTS learning_records (
 );
 ALTER TABLE learning_records ADD COLUMN IF NOT EXISTS workflow TEXT NOT NULL DEFAULT 'guided'
     CHECK (workflow IN ('guided','whole_document'));
-CREATE UNIQUE INDEX IF NOT EXISTS learning_active_document_workflow
-    ON learning_records(document_id,workflow) WHERE status='active' AND chapter_id IS NULL;
+ALTER TABLE learning_records ADD COLUMN IF NOT EXISTS rules_version TEXT NOT NULL DEFAULT '1'
+    CHECK (rules_version IN ('1','2.8'));
+CREATE UNIQUE INDEX IF NOT EXISTS learning_active_document_rules
+    ON learning_records(document_id,workflow,rules_version)
+    WHERE status='active' AND chapter_id IS NULL;
+DROP INDEX IF EXISTS learning_active_document_workflow;
 DROP INDEX IF EXISTS learning_active_document;
 CREATE UNIQUE INDEX IF NOT EXISTS learning_active_chapter
     ON learning_records(document_id,chapter_id) WHERE status='active' AND chapter_id IS NOT NULL;
@@ -169,4 +173,18 @@ CREATE TABLE IF NOT EXISTS learning_operations (
     record_id UUID NOT NULL REFERENCES learning_records(id),
     operation_id UUID NOT NULL,
     PRIMARY KEY (record_id,operation_id)
+);
+ALTER TABLE learning_operations ADD COLUMN IF NOT EXISTS request_hash TEXT;
+
+CREATE TABLE IF NOT EXISTS learning_topics (
+    id UUID PRIMARY KEY,
+    document_id UUID NOT NULL REFERENCES documents(id),
+    name TEXT NOT NULL CHECK (char_length(btrim(name)) BETWEEN 1 AND 120),
+    enabled BOOLEAN NOT NULL DEFAULT TRUE
+);
+CREATE INDEX IF NOT EXISTS learning_topics_by_document ON learning_topics(document_id,id);
+
+CREATE TABLE IF NOT EXISTS learning_mastery (
+    document_id UUID PRIMARY KEY REFERENCES documents(id),
+    mark TEXT NOT NULL CHECK (mark IN ('已掌握','部分掌握','未掌握'))
 );

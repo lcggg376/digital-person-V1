@@ -62,7 +62,7 @@ app/api/routes/       HTTP 路由
 tests/                HTTP 集成测试
 ```
 
-在 `.env` 的 `DIGITAL_MIMO_API_KEY` 填写 Key，其他模型字段已给出默认值；修改后重启服务。准备脚本保留已有配置。密钥只由后端读取，不传给前端。
+普通问答与语音使用 `.env` 中的 `DIGITAL_MIMO_API_KEY`。学习 V2.8 的摘要、规划、出题、评阅和复习建议使用 `DIGITAL_DEEPSEEK_API_KEY`。将相应密钥填在等号右边，修改后重启服务。可选的 `DIGITAL_DEEPSEEK_BASE_URL` 与 `DIGITAL_DEEPSEEK_MODEL` 已给出默认值。密钥由后端读取。 [配置模板](.env.example)
 
 | 接口 | 用途 |
 |---|---|

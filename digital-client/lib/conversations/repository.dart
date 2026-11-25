@@ -60,22 +60,34 @@ abstract interface class LearningConversationStorage {
   });
 }
 
+abstract interface class WholeDocumentConversationStorage {
+  Future<ConversationRecord> openLearningConversation({
+    required String documentId,
+    required String recordId,
+    required String title,
+    String? parseVersion,
+  });
+}
+
+const _wholeLearningIndex = '''CREATE UNIQUE INDEX whole_learning_record
+  ON conversations(whole_learning_record_id) WHERE whole_learning_record_id IS NOT NULL''';
+
 class _ConversationDatabase extends GeneratedDatabase {
   _ConversationDatabase(super.executor);
   @override
-  int get schemaVersion => 4;
+  int get schemaVersion => 5;
   @override
   Iterable<TableInfo> get allTables => const [];
   @override
   MigrationStrategy get migration => MigrationStrategy(
     onCreate: (_) => transaction(() async {
-      await customStatement(
-        '''CREATE TABLE conversations (
+      await customStatement('''CREATE TABLE conversations (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
         owner TEXT, lease_until INTEGER NOT NULL DEFAULT 0,
-        scope_json TEXT, learning_topic TEXT, scope_epoch INTEGER NOT NULL DEFAULT 0)''',
-      );
+        scope_json TEXT, learning_topic TEXT, scope_epoch INTEGER NOT NULL DEFAULT 0,
+        learning_document_id TEXT, whole_learning_record_id TEXT)''');
+      await customStatement(_wholeLearningIndex);
       await customStatement('''CREATE TABLE turns (
         id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
         ordinal INTEGER NOT NULL, payload TEXT NOT NULL,
@@ -94,7 +106,7 @@ class _ConversationDatabase extends GeneratedDatabase {
         teaching INTEGER NOT NULL DEFAULT 0, record_id TEXT)''');
     }),
     onUpgrade: (_, from, to) async {
-      if (from < 1 || from > 3 || to != 4) {
+      if (from < 1 || from > 4 || to != 5) {
         throw FormatException('不支持的会话数据库版本 $from → $to；原数据已保留');
       }
       await transaction(() async {
@@ -116,6 +128,13 @@ class _ConversationDatabase extends GeneratedDatabase {
         await customStatement('''CREATE TABLE IF NOT EXISTS learning_sessions (
           conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
           teaching INTEGER NOT NULL DEFAULT 0, record_id TEXT)''');
+        await customStatement(
+          'ALTER TABLE conversations ADD COLUMN learning_document_id TEXT',
+        );
+        await customStatement(
+          'ALTER TABLE conversations ADD COLUMN whole_learning_record_id TEXT',
+        );
+        await customStatement(_wholeLearningIndex);
       });
     },
     beforeOpen: (_) async => customStatement('PRAGMA foreign_keys = ON'),
@@ -125,7 +144,10 @@ class _ConversationDatabase extends GeneratedDatabase {
 /// Operations are transactional and use both ownership and revision checks.
 /// A missing parent is always a conflict, never an implicit INSERT/upsert.
 class DriftConversationRepository
-    implements ConversationRepository, LearningConversationStorage {
+    implements
+        ConversationRepository,
+        LearningConversationStorage,
+        WholeDocumentConversationStorage {
   DriftConversationRepository(
     QueryExecutor executor, {
     int Function()? clock,
@@ -244,6 +266,8 @@ class DriftConversationRepository
           ),
     learningTopic: row.readNullable<String>('learning_topic'),
     scopeEpoch: row.read<int>('scope_epoch'),
+    learningDocumentId: row.readNullable<String>('learning_document_id'),
+    learningRecordId: row.readNullable<String>('whole_learning_record_id'),
   );
 
   @override
@@ -268,6 +292,37 @@ class DriftConversationRepository
       updatedAt: now,
       revision: 0,
     );
+  });
+
+  @override
+  Future<ConversationRecord> openLearningConversation({
+    required String documentId,
+    required String recordId,
+    required String title,
+    String? parseVersion,
+  }) => _db.transaction(() async {
+    final now = _clock();
+    final scope = parseVersion == null
+        ? null
+        : jsonEncode({
+            'documents': [
+              {'document_id': documentId, 'parse_version': parseVersion},
+            ],
+          });
+    await _write(
+      '''INSERT OR IGNORE INTO conversations(
+      id,title,created_at,updated_at,scope_json,learning_document_id,whole_learning_record_id
+    ) VALUES(?,?,?,?,?,?,?)''',
+      [const Uuid().v4(), title, now, now, scope, documentId, recordId],
+    );
+    final row = (await _rows(
+      'SELECT * FROM conversations WHERE whole_learning_record_id=?',
+      [recordId],
+    )).single;
+    final stored = _conversation(row);
+    if (stored.learningDocumentId != documentId)
+      throw const ConversationConflict();
+    return stored;
   });
 
   @override

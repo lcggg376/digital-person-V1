@@ -43,6 +43,45 @@ void main() {
     expect(await repository.lastConversation(), a.id);
   });
 
+  test(
+    'typed learning conversation restores its document and existing round',
+    () async {
+      final ordinary = await repository.create();
+      final learning = await repository.openLearningConversation(
+        documentId: 'material-1',
+        recordId: 'round-1',
+        title: '分类汇总',
+      );
+      final reopened = await repository.openLearningConversation(
+        documentId: 'material-1',
+        recordId: 'round-1',
+        title: '更新名称',
+      );
+      expect(reopened.id, learning.id);
+      final stored = (await repository.list()).firstWhere(
+        (row) => row.id == learning.id,
+      );
+      expect(stored.isWholeDocumentLearning, isTrue);
+      expect(stored.learningDocumentId, 'material-1');
+      expect(stored.learningRecordId, 'round-1');
+      expect(
+        (await repository.list())
+            .firstWhere((row) => row.id == ordinary.id)
+            .isWholeDocumentLearning,
+        isFalse,
+      );
+      expect(await repository.lastConversation(), ordinary.id);
+      await expectLater(
+        repository.openLearningConversation(
+          documentId: 'other',
+          recordId: 'round-1',
+          title: '其他资料',
+        ),
+        throwsA(isA<ConversationConflict>()),
+      );
+    },
+  );
+
   test('learning references follow the conversation lease and are removed with the conversation', () async {
     final conversation = await repository.create();
     await repository.claim(conversation.id, 'page-a');
@@ -324,13 +363,14 @@ void main() {
     expect(old.id, 'old');
     expect(old.scope, isNull);
     expect(old.scopeEpoch, 0);
+    expect(old.isWholeDocumentLearning, isFalse);
     final turns = await migrated.turns('old');
     expect(turns.single.assistantText, '回答');
     expect(turns.single.scopeEpoch, 0);
     expect(turns.single.citations, isEmpty);
     expect(turns.single.segments, isEmpty);
     expect(turns.single.speechText, isNull);
-    expect(database.userVersion, 4);
+    expect(database.userVersion, 5);
     await migrated.close();
     database.close();
   });

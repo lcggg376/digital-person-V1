@@ -144,6 +144,34 @@ class ConversationCoordinator extends ChangeNotifier {
     }
   }
 
+  Future<bool> openLearningConversation({
+    required String documentId,
+    required String recordId,
+    required String documentName,
+    required String parseVersion,
+  }) async {
+    if (switching) return false;
+    final storage = repository;
+    if (storage is! WholeDocumentConversationStorage) return false;
+    final previous = current;
+    try {
+      final selected = await (storage as WholeDocumentConversationStorage)
+          .openLearningConversation(
+            documentId: documentId,
+            recordId: recordId,
+            title: documentName,
+            parseVersion: parseVersion,
+          );
+      if (_closed || switching || !identical(current, previous)) return false;
+      await open(selected.id);
+      return current?.conversation == selected.id;
+    } catch (e) {
+      error = '无法打开学习会话：$e';
+      _changed();
+      return false;
+    }
+  }
+
   Future<void> _retireCurrent() async {
     final old = current;
     if (old == null) return;

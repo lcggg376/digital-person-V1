@@ -34,11 +34,15 @@ class ConversationRecord {
     this.scope,
     this.learningTopic,
     this.scopeEpoch = 0,
+    this.learningDocumentId,
+    this.learningRecordId,
   });
   final String id, title;
   final int createdAt, updatedAt, revision, scopeEpoch;
   final Map<String, dynamic>? scope;
   final String? learningTopic;
+  final String? learningDocumentId, learningRecordId;
+  bool get isWholeDocumentLearning => learningRecordId != null;
 }
 
 /// Only durable conversation data. Audio and connection state belong to a runtime.

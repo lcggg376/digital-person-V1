@@ -164,6 +164,9 @@ void main() {
     await tester.tap(find.text('学习记录'));
     await settle();
     await settle();
+    await tester.tap(find.text('旧章节与阶段记录'));
+    await settle();
+    await settle();
     await tester.tap(find.text('保留的学习记录'));
     await settle();
     await settle();
@@ -305,7 +308,7 @@ void main() {
     await settle();
     expect(find.text('原普通聊天问题'), findsNothing);
     expect(find.text('原普通回答'), findsNothing);
-    await tester.tap(find.text('带我学习'));
+    await tester.tap(find.text('旧版教学'));
     await settle();
     await settle();
     await tester.tap(find.text('继续上次学习'));
@@ -427,6 +430,9 @@ void main() {
     await tester.tap(find.text('学习记录'));
     await settle();
     await settle();
+    await tester.tap(find.text('旧章节与阶段记录'));
+    await settle();
+    await settle();
     expect(
       find.byTooltip('删除本次记录'),
       findsNWidgets(2),
@@ -443,7 +449,10 @@ void main() {
     await tester.tap(find.text('确认删除'));
     await settle();
     expect(records.keys, ['second']);
-    await tester.pageBack();
+    Navigator.of(tester.element(find.byTooltip('删除本次记录'))).pop();
+    await settle();
+    await settle();
+    Navigator.of(tester.element(find.text('旧章节与阶段记录'))).pop();
     await settle();
     await settle();
     await tester.tap(find.byTooltip('返回聊天'));

@@ -12,6 +12,9 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'conversations/journal.dart';
 import 'conversations/models.dart';
+import 'speech_playback.dart';
+import 'speech_playback_stub.dart'
+    if (dart.library.js_interop) 'speech_playback_web.dart';
 
 const _uuid = Uuid();
 
@@ -77,6 +80,7 @@ class DemoController extends ChangeNotifier {
   Future<void>? _speechCancellation;
   List<_SpeechCue> _cues = [];
   final List<String> _remainingReadSegments = [];
+  int? _learningPlaybackEpoch;
   dynamic _incomingCues;
   String _incomingSpeechText = '';
   String status = '安静待机', error = '', subtitle = '';
@@ -321,16 +325,22 @@ class DemoController extends ChangeNotifier {
     }
   }
 
-  Future<void> readAnswer(String text) async {
+  void prepareLearningPlayback() => activateLearningAudio();
+
+  Future<void> readAnswer(
+    String text, {
+    bool allowMobilePlayback = false,
+  }) async {
     if (inLibrary ||
         libraryCleanupPending ||
         audioBlocked ||
         busy ||
-        !audioAvailable ||
+        !(audioAvailable || allowMobilePlayback) ||
         !foreground ||
         text.trim().isEmpty)
       return;
     final current = ++epoch;
+    if (allowMobilePlayback) _learningPlaybackEpoch = current;
     busy = true;
     await closeVoice();
     if (_closed || current != epoch) return;
@@ -355,7 +365,12 @@ class DemoController extends ChangeNotifier {
   }
 
   Future<void> _render(String text, String requestTurn, int current) async {
-    if (!audioAvailable || !foreground || current != epoch || _closed) return;
+    final learningPlayback = _learningPlaybackEpoch == current;
+    if (!(audioAvailable || learningPlayback) ||
+        !foreground ||
+        current != epoch ||
+        _closed)
+      return;
     if (inLibrary || libraryCleanupPending || _silencedEpoch == current) {
       busy = false;
       status = '安静待机';
@@ -391,7 +406,7 @@ class DemoController extends ChangeNotifier {
       final bytes = base64Decode(result['audio_base64'] as String);
       _prepareAudio(bytes, result['cues'], text.trim());
       _synthesis = null;
-      await _play(bytes);
+      await _play(bytes, learningPlayback: learningPlayback);
     } catch (e) {
       if (current != epoch || _closed) return;
       // A timed-out Future does not abort the server's synthesis request.
@@ -849,31 +864,32 @@ class DemoController extends ChangeNotifier {
     changed();
   }
 
-  Future<void> _play(Uint8List bytes) async {
+  Future<void> _play(Uint8List bytes, {bool learningPlayback = false}) async {
     final current = epoch;
     _parseWav(bytes);
     wav = bytes;
-    final playback = _Playback(createPlayer());
+    final playback = _Playback(
+      (learningPlayback ? activatedSpeechPlayback() : null) ??
+          SpeechPlayback.fromPlayer(createPlayer()),
+    );
     _playback = playback;
     bool ownsPlayback() => !_closed && identical(_playback, playback);
     playback.subscriptions.addAll([
-      playback.player.onPlayerComplete.listen((_) {
+      playback.player.completed.listen((_) {
         if (ownsPlayback()) unawaited(_playbackEnded());
       }),
-      playback.player.onPlayerStateChanged.listen((state) {
-        if (ownsPlayback() &&
-            playing &&
-            (state == PlayerState.paused || state == PlayerState.stopped)) {
+      playback.player.interrupted.listen((_) {
+        if (ownsPlayback() && playing) {
           unawaited(interrupt(background: false));
         }
       }),
-      playback.player.onPositionChanged.listen((position) {
+      playback.player.positions.listen((position) {
         if (!ownsPlayback()) return;
         mouth = playing ? _amplitude(position.inMilliseconds) : 0;
         subtitle = playing ? _subtitleAt(position.inMicroseconds / 1000) : '';
         changed();
       }),
-      playback.player.eventStream.listen(
+      playback.player.events.listen(
         (_) {},
         onError: (Object e) {
           if (ownsPlayback()) unawaited(fail('播放中断，请重试朗读：$e'));
@@ -882,9 +898,7 @@ class DemoController extends ChangeNotifier {
     ]);
     // Each startup owns its player. A timed-out/cancelled Future can finish
     // later, but its final cleanup never touches the replacement player.
-    final starting = playback.player.play(
-      BytesSource(bytes, mimeType: 'audio/wav'),
-    );
+    final starting = playback.player.play(bytes);
     playback.starting = starting;
     unawaited(
       starting.then<void>(
@@ -1358,7 +1372,7 @@ class _SpeechCue {
 
 class _Playback {
   _Playback(this.player);
-  final AudioPlayer player;
+  final SpeechPlayback player;
   final subscriptions = <StreamSubscription<dynamic>>[];
   Future<void>? starting;
   bool startFinished = false;

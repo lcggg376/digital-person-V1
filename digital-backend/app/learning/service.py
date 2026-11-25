@@ -9,7 +9,7 @@ from uuid import UUID, uuid4, uuid5
 from starlette.concurrency import run_in_threadpool as background
 
 from app.demo import DemoError
-from app.learning import generation, whole_document
+from app.learning import generation, whole_document, whole_document_session
 
 PROMPT = "你现在对这部分已经会什么？"
 RATINGS = {"mastered": "已掌握", "not-mastered": "未掌握", "unclear": "模糊"}
@@ -197,12 +197,16 @@ def _source_status(value, record):
             _source_status(child, record)
 
 
-def _record_public(record):
+def _record_public(record, *, history=False):
     if record is None:
         return None
     record = deepcopy(record)
     if record.get("workflow") == "whole_document":
         state = record["state"]
+        if record.get("rules_version") == "2.8":
+            record["state"] = whole_document_session.present(state, history=history)
+            _source_status(record["state"], record)
+            return record
         if plan := state.get("plan"):
             for item in plan["readings"]:
                 item.pop("source", None)
@@ -248,24 +252,28 @@ def _previous_target(scope, target):
 
 
 class LearningService:
-    def __init__(self, store, mimo, registry):
+    def __init__(self, store, mimo, registry, *, grader=None):
         self.store, self.mimo, self.registry = store, mimo, registry
         self.repository = store.repository
         self.drafts = OrderedDict()
         self.stage_drafts = OrderedDict()
         self.operations = {}
+        self.operation_hashes = {}
         self.plans = {}
         self.cancelled = OrderedDict()
+        self.whole_document_session = whole_document_session.Session(store, mimo, grader)
 
     async def records(self, **values):
         result = await background(self.store.list_records, **values)
         return {**result, "items": [_record_public(record) for record in result["items"]]}
 
-    async def record(self, record_id):
-        return _record_public(await background(self.store.get, record_id))
+    async def record(self, record_id, *, history=False):
+        return _record_public(await background(self.store.get, record_id), history=history)
 
-    async def open_whole_document(self, scope):
-        return _reply(await background(self.store.open_whole_document, scope))
+    async def open_whole_document(self, scope, *, rules_version="1"):
+        return _reply(
+            await background(self.store.open_whole_document, scope, rules_version=rules_version)
+        )
 
     async def prepare(self, scope):
         target = await background(self.store.resolve_scope, scope)
@@ -429,16 +437,33 @@ class LearningService:
         record = await background(self.store.get, record_id)
         if not _previous_target(expected_scope, record):
             raise problem("当前资料范围与学习记录不一致，请重新选择", "SCOPE_INVALID")
-        return await self.act(record_id, revision, operation_id, "text", text=text)
+        action = "document-ask" if record.get("rules_version") == "2.8" else "text"
+        return await self.act(record_id, revision, operation_id, action, text=text)
 
     async def act(self, record_id, revision, operation_id, action, **inputs):
         key = (record_id, operation_id)
+        fingerprint = (
+            whole_document_session.request_hash(action, inputs)
+            if action.startswith("document-")
+            else None
+        )
         if key in self.cancelled:
+            if fingerprint is not None:
+                previous = await background(
+                    self.store.operation_applied, record_id, operation_id, fingerprint
+                )
+                if previous:
+                    return _reply(previous)
             raise problem("本次学习操作已停止", "LEARNING_CANCELLED")
         if existing := self.operations.get(key):
+            if self.operation_hashes.get(key) != fingerprint:
+                raise problem("此操作标识对应不同请求，请刷新后重试", "LEARNING_CONFLICT")
             return await asyncio.shield(existing)
-        task = asyncio.create_task(self._perform(record_id, revision, operation_id, action, inputs))
+        task = asyncio.create_task(
+            self._perform(record_id, revision, operation_id, action, inputs, fingerprint)
+        )
         self.operations[key] = task
+        self.operation_hashes[key] = fingerprint
         try:
             return await task
         except asyncio.CancelledError as error:
@@ -447,12 +472,15 @@ class LearningService:
             raise problem("本次学习操作已停止", "LEARNING_CANCELLED") from error
         finally:
             self.operations.pop(key, None)
+            self.operation_hashes.pop(key, None)
 
-    async def _perform(self, record_id, revision, operation_id, action, inputs):
+    async def _perform(self, record_id, revision, operation_id, action, inputs, fingerprint):
         text = inputs.get("text")
         if action == "text" and text and text.strip().rstrip("。！! ") in END_COMMANDS:
             action = "end"
-        previous = await background(self.store.operation_applied, record_id, operation_id)
+        previous = await background(
+            self.store.operation_applied, record_id, operation_id, fingerprint
+        )
         if previous:
             replay = (
                 self._replay_message(previous, operation_id, action, inputs)
@@ -465,7 +493,9 @@ class LearningService:
         if action.startswith("document-") != (workflow == "whole_document"):
             raise problem("此操作不适用于当前学习记录", status=422)
         if workflow == "whole_document":
-            return await self._whole_document(record, revision, operation_id, action, inputs)
+            return await self._whole_document(
+                record, revision, operation_id, action, inputs, fingerprint
+            )
         waiting = self._matches_pending(record, operation_id, action)
         if not waiting and action == "end" and record["revision"] == revision + 1:
             current = _current(record)
@@ -494,8 +524,14 @@ class LearningService:
         finally:
             self.registry.unregister(token)
 
-    async def _whole_document(self, record, revision, operation_id, action, inputs):
-        if record["revision"] != revision or record["status"] != "active":
+    async def _whole_document(self, record, revision, operation_id, action, inputs, fingerprint):
+        is_v28 = record.get("rules_version") == "2.8"
+        can_read_results = (
+            is_v28 and action == "document-results" and record["status"] == "finished"
+        )
+        if record["revision"] != revision or (
+            record["status"] != "active" and not can_read_results
+        ):
             raise problem("学习进度已更新，请刷新后重试", "LEARNING_CONFLICT")
         scope = scope_for(record)
         token = self.registry.register(scope, asyncio.current_task(), learning_id=record["id"])
@@ -503,6 +539,49 @@ class LearningService:
             async with self.registry.guard(token):
                 await background(self.store.resolve_scope, scope, workflow="whole_document")
             async with asyncio.timeout(180):
+                if is_v28:
+
+                    async def save(update, *, current=record, identity=operation_id, **options):
+                        return await self._save(
+                            current, identity, token, update, request_hash=fingerprint, **options
+                        )
+
+                    if action == "document-ask":
+                        spoken = await self.whole_document_session.ask(record, scope, inputs)
+                        async with self.registry.guard(token):
+                            await background(
+                                self.store.resolve_scope, scope, workflow="whole_document"
+                            )
+                            current = await background(self.store.get, record["id"])
+                            if current["revision"] != record["revision"]:
+                                raise problem("学习进度已更新，请刷新后重试", "LEARNING_CONFLICT")
+                            return _reply(record, spoken)
+                    if action == "document-retry":
+                        assessment = record["state"].get("assessment") or {}
+                        pending = assessment.get("pending_answer")
+                        if (
+                            pending
+                            and (
+                                attempt := self.operations.get(
+                                    (record["id"], UUID(pending["operation_id"]))
+                                )
+                            )
+                            and not attempt.done()
+                        ):
+                            raise problem("正在评阅本题，请稍候", "LEARNING_REVIEW_IN_PROGRESS")
+                    return _reply(
+                        await self.whole_document_session.act(
+                            record, scope, operation_id, action, inputs, save
+                        )
+                    )
+                if action in {
+                    "document-ask",
+                    "document-select",
+                    "document-continue",
+                    "document-retry",
+                    "document-results",
+                }:
+                    raise problem("此操作不适用于当前学习记录", status=422)
                 return await self._whole_document_action(
                     record, operation_id, action, inputs, scope, token
                 )

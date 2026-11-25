@@ -10,7 +10,7 @@ import numpy as np
 from app.knowledge.embedding import DIMENSIONS, MODEL_ID, MODEL_REVISION
 from app.knowledge.lexical import query_terms, tokenize
 from app.knowledge.repository import KnowledgeError
-from app.knowledge.sources import source_statuses
+from app.knowledge.sources import source_locators, source_statuses
 
 _RRF_K = 60
 
@@ -37,18 +37,15 @@ def search_hybrid(repository, query, vector, scope, *, mode="hybrid", limit=12):
         bounds = repository._scope_bounds(connection, scope)
         positions, originals, chapter_paths, allowed = {}, {}, {}, []
         for document, blocks, start, end in bounds:
-            paragraph_count = 0
             chapters = [
                 chapter
                 for chapter in repository._chapters(blocks, document["format"])
                 if chapter["available"]
             ]
             chapter_index, active_chapters = 0, []
-            for index, block in enumerate(blocks):
-                locator = dict(block["locator"])
-                if block["kind"] == "paragraph" and document["format"] != "pdf":
-                    paragraph_count += 1
-                    locator["paragraph"] = locator.get("paragraph") or paragraph_count
+            for index, (block, locator) in enumerate(
+                zip(blocks, source_locators(blocks, document["format"]), strict=True)
+            ):
                 positions[block["id"]] = locator
                 while active_chapters and active_chapters[-1]["end"] <= index:
                     active_chapters.pop()

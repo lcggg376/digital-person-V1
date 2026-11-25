@@ -21,3 +21,15 @@ String sourceLocation(Map<String, dynamic> value, {bool detailed = true}) {
     if (value['line'] != null) '第 ${value['line']} 行',
   ].join(' · ');
 }
+
+String learningSourceLocation(Map<String, dynamic> locator) {
+  final page = locator['page'];
+  // PDF blocks have global IDs and are distinct from reliable page-local paragraphs.
+  final paragraph = locator['kind'] == 'pdf' || page != null
+      ? locator['page_paragraph']
+      : locator['paragraph'];
+  return [
+    if (page is int && page > 0) '第 $page 页',
+    if (paragraph is int && paragraph > 0) '第 $paragraph 段',
+  ].join();
+}

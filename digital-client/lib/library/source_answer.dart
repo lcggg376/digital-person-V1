@@ -171,10 +171,11 @@ class _Reference {
     return null;
   }
 
-  String location({bool detailed = false}) {
+  String location({bool detailed = false, bool learning = false}) {
     final locator = source['locator'] is Map
         ? Map<String, dynamic>.from(source['locator'])
         : <String, dynamic>{};
+    if (learning) return learningSourceLocation(locator);
     final normalized = sourceLocation(locator, detailed: detailed);
     return normalized.isEmpty && source['label'] is String
         ? source['label'] as String
@@ -192,8 +193,8 @@ class _Reference {
     _ => '来源暂不可确认',
   };
 
-  String label({bool detailed = false}) {
-    final position = location(detailed: detailed);
+  String label({bool detailed = false, bool learning = false}) {
+    final position = location(detailed: detailed, learning: learning);
     final parts = [
       if (displayName case final name?) '《$name》',
       if (identityHint case final hint?) '[$hint]',
@@ -325,11 +326,12 @@ class SourceReferences extends StatelessWidget {
     required this.library,
     required this.sources,
     this.stacked = false,
+    this.learning = false,
   });
 
   final LibraryController library;
   final List<Map<String, dynamic>> sources;
-  final bool stacked;
+  final bool stacked, learning;
 
   @override
   Widget build(BuildContext context) => _SourceStatus(
@@ -354,13 +356,13 @@ class SourceReferences extends StatelessWidget {
                       ),
                       if (reference.identityHint case final hint?)
                         Text('[$hint]'),
-                      if (reference.location(detailed: true) case final location
-                          when location.isNotEmpty)
+                      if (reference.location(detailed: true, learning: learning)
+                          case final location when location.isNotEmpty)
                         Text(location),
                       if (reference.warning case final status?) Text(status),
                     ],
                   )
-                : Text(reference.label(detailed: true)),
+                : Text(reference.label(detailed: true, learning: learning)),
           ),
       ],
     ),

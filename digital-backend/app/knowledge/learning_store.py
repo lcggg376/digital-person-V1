@@ -13,6 +13,7 @@ _PUBLIC_RECORD = """
     SELECT r.id, r.document_id, r.chapter_id, r.parse_version,
         COALESCE(d.display_name, r.document_name) AS document_name,
         r.chapter_name, r.status, r.revision, r.state, r.created_at, r.updated_at, r.workflow,
+        r.rules_version,
         COALESCE(d.deleted_at IS NULL AND d.status='ready'
             AND d.active_parse_version=r.parse_version, FALSE) AS source_available
     FROM learning_records r LEFT JOIN documents d ON d.id=r.document_id
@@ -75,7 +76,7 @@ class LearningStore:
         with self.repository.transaction() as connection:
             return self._resolve_scope(connection, self._scope_identity(scope), workflow=workflow)
 
-    def open_whole_document(self, scope):
+    def open_whole_document(self, scope, *, rules_version="1"):
         identity = self._scope_identity(scope)
         with self.repository.transaction() as connection:
             self.repository._document(
@@ -85,8 +86,8 @@ class LearningStore:
             active = connection.execute(
                 """SELECT id,parse_version FROM learning_records
                    WHERE status='active' AND document_id=%s AND workflow='whole_document'
-                   AND chapter_id IS NULL FOR UPDATE""",
-                [identity["document_id"]],
+                   AND rules_version=%s AND chapter_id IS NULL FOR UPDATE""",
+                [identity["document_id"], rules_version],
             ).fetchone()
             if active and active["parse_version"] == identity["parse_version"]:
                 return self._public_record(connection, active["id"])
@@ -97,18 +98,48 @@ class LearningStore:
                     [active["id"]],
                 )
             record_id = uuid4()
+            state = (
+                self._initial_whole_state(connection, identity) if rules_version == "2.8" else {}
+            )
             connection.execute(
                 """INSERT INTO learning_records (
-                    id,document_id,parse_version,document_name,status,state,workflow
-                ) VALUES (%s,%s,%s,%s,'active','{}','whole_document')""",
+                    id,document_id,parse_version,document_name,status,state,workflow,rules_version
+                ) VALUES (%s,%s,%s,%s,'active',%s,'whole_document',%s)""",
                 [
                     record_id,
                     identity["document_id"],
                     source["parse_version"],
                     source["document_name"],
+                    Jsonb(state),
+                    rules_version,
                 ],
             )
             return self._public_record(connection, record_id)
+
+    def _initial_whole_state(self, connection, identity):
+        previous = connection.execute(
+            """SELECT state FROM learning_records WHERE status='active'
+               AND workflow='whole_document' AND rules_version='1'
+               AND document_id=%s AND parse_version=%s""",
+            [identity["document_id"], identity["parse_version"]],
+        ).fetchone()
+        if not previous:
+            return {"phase": "summary"}
+        state = previous["state"]
+        if "summary" not in state or "assessment" in state:
+            return {"phase": "summary"}
+        initial = {"phase": "plan", "summary": state["summary"]}
+        if plan := state.get("plan"):
+            try:
+                self.validate_anchors(
+                    [item["source"] for item in plan["readings"]], connection=connection
+                )
+            except KnowledgeError as error:
+                if error.code != "SCOPE_INVALID":
+                    raise
+            else:
+                initial.update(phase="study", plan=plan)
+        return initial
 
     @staticmethod
     def _row(connection, record_id, *, lock=False):
@@ -136,8 +167,11 @@ class LearningStore:
             source
             for row in records
             if row["workflow"] == "whole_document"
-            for result in row["state"].get("assessment", {}).get("results", {}).values()
-            for source in result["sources"]
+            for result in [
+                *row["state"].get("assessment", {}).get("results", {}).values(),
+                row["state"].get("review", {}),
+            ]
+            for source in result.get("sources", [])
         ]
         if not sources:
             return
@@ -250,13 +284,28 @@ class LearningStore:
                 raise _conflict()
             return self._public_record(connection, record_id)
 
-    def operation_applied(self, record_id, operation_id):
+    @staticmethod
+    def _operation(connection, record_id, operation_id, request_hash):
+        row = connection.execute(
+            "SELECT request_hash FROM learning_operations WHERE record_id=%s AND operation_id=%s",
+            [record_id, operation_id],
+        ).fetchone()
+        if row and row["request_hash"] is not None and row["request_hash"] != request_hash:
+            raise _conflict()
+        return row is not None
+
+    def operation_applied(self, record_id, operation_id, request_hash=None):
         with self.repository.transaction() as connection:
-            applied = connection.execute(
-                "SELECT 1 FROM learning_operations WHERE record_id=%s AND operation_id=%s",
-                [record_id, operation_id],
-            ).fetchone()
+            applied = self._operation(connection, record_id, operation_id, request_hash)
             return self._public_record(connection, record_id) if applied else None
+
+    def enabled_topics(self, document_id):
+        with self.repository.transaction() as connection:
+            return connection.execute(
+                """SELECT id,name FROM learning_topics WHERE document_id=%s AND enabled
+                   ORDER BY id""",
+                [document_id],
+            ).fetchall()
 
     def validate_anchors(self, anchors, *, connection=None):
         if not anchors:
@@ -281,6 +330,8 @@ class LearningStore:
         validate_source=True,
         finish=False,
         anchors=(),
+        request_hash=None,
+        topic_ids=(),
     ):
         with self.repository.transaction() as connection:
             if validate_source:
@@ -291,10 +342,7 @@ class LearningStore:
                     [snapshot["document_id"]],
                 ).fetchone()
             row = self._row(connection, record_id, lock=True)
-            if connection.execute(
-                "SELECT 1 FROM learning_operations WHERE record_id=%s AND operation_id=%s",
-                [record_id, operation_id],
-            ).fetchone():
+            if self._operation(connection, record_id, operation_id, request_hash):
                 return self._public_record(connection, record_id)
 
             if validate_source and (
@@ -309,6 +357,17 @@ class LearningStore:
             ):
                 raise _conflict()
             self.validate_anchors(anchors, connection=connection)
+            if topic_ids:
+                requested = {UUID(str(identity)) for identity in topic_ids}
+                topics = connection.execute(
+                    """SELECT id FROM learning_topics WHERE document_id=%s
+                       AND enabled AND id=ANY(%s) FOR SHARE""",
+                    [row["document_id"], list(requested)],
+                ).fetchall()
+                if {topic["id"] for topic in topics} != requested:
+                    raise KnowledgeError(
+                        "LEARNING_TOPIC_UNAVAILABLE", "资料主题已停用，请重新组卷", 409, True
+                    )
             state = row["state"]
             replacement = fn(state)
             if replacement is not None:
@@ -319,8 +378,9 @@ class LearningStore:
                 [Jsonb(state), "finished" if finish else row["status"], record_id],
             )
             connection.execute(
-                "INSERT INTO learning_operations (record_id,operation_id) VALUES (%s,%s)",
-                [record_id, operation_id],
+                """INSERT INTO learning_operations (record_id,operation_id,request_hash)
+                   VALUES (%s,%s,%s)""",
+                [record_id, operation_id, request_hash],
             )
             return self._public_record(connection, record_id)
 

@@ -81,16 +81,19 @@ class LibraryController extends ChangeNotifier {
     }
   }
 
-  Uri uri(String route, [Map<String, dynamic>? query]) =>
-      Uri.parse(
-        '${api.replaceFirst(RegExp(r'/$'), '')}/api/v1/knowledge/$route',
-      ).replace(
+  Uri uri(
+    String route, [
+    Map<String, dynamic>? query,
+    String area = 'knowledge',
+  ]) => Uri.parse('${api.replaceFirst(RegExp(r'/$'), '')}/api/v1/$area/$route')
+      .replace(
         queryParameters: query?.map(
           (key, value) => MapEntry(key, value.toString()),
         ),
       );
   Future<Map<String, dynamic>> _decode(http.StreamedResponse response) async {
     final data = await http.Response.fromStream(response);
+    if (data.statusCode == 204) return {};
     Map<String, dynamic> value;
     try {
       value = jsonDecode(utf8.decode(data.bodyBytes)) as Map<String, dynamic>;
@@ -110,8 +113,21 @@ class LibraryController extends ChangeNotifier {
     String route, {
     Map<String, dynamic>? body,
     Map<String, dynamic>? query,
-  }) async {
-    final req = http.Request(method, uri(route, query));
+  }) => _request(method, uri(route, query), body);
+
+  Future<Map<String, dynamic>> learningRequest(
+    String method,
+    String route, {
+    Map<String, dynamic>? body,
+    Map<String, dynamic>? query,
+  }) => _request(method, uri(route, query, 'learning'), body);
+
+  Future<Map<String, dynamic>> _request(
+    String method,
+    Uri address,
+    Map<String, dynamic>? body,
+  ) async {
+    final req = http.Request(method, address);
     if (body != null) {
       req.headers['content-type'] = 'application/json';
       req.body = jsonEncode(body);

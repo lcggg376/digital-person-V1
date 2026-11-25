@@ -15,6 +15,7 @@ class PdfLocator(Contract):
     kind: Literal["pdf"]
     page: int = Field(ge=1)
     block: int = Field(ge=1)
+    page_paragraph: int | None = Field(default=None, ge=1)
 
 
 class TextLocator(Contract):

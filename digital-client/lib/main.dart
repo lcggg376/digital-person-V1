@@ -14,7 +14,10 @@ import 'library/controller.dart';
 import 'library/page.dart';
 import 'library/scope_dialog.dart';
 import 'library/source_answer.dart';
+import 'learning/api.dart';
 import 'learning/page.dart';
+import 'learning/suggestion.dart';
+import 'learning/whole_document_page.dart';
 import 'runtime_health/page.dart';
 import 'conversations/open_stub.dart'
     if (dart.library.js_interop) 'conversations/open_web.dart'
@@ -68,6 +71,14 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   String? learningReferenceConversation;
   List<String> learningReferences = [];
   Map<String, String?> learningSession = {'mode': 'free', 'record_id': null};
+  String? requestedLearningStart;
+  bool openingWholeLearning = false, suggesting = false;
+
+  ConversationRecord? get wholeConversation => coordinator?.conversations
+      .where(
+        (item) => item.id == demo.conversation && item.isWholeDocumentLearning,
+      )
+      .firstOrNull;
   bool get managesConversations =>
       widget.controller == null || widget.coordinator != null;
 
@@ -87,7 +98,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     preferences.addListener(preferencesChanged);
     WidgetsBinding.instance.addObserver(this);
     demo.addListener(updateAvatar);
-    demo.onLearningRequested = () => unawaited(openLearning());
+    demo.onLearningRequested = () => unawaited(chooseWholeDocument());
     input.addListener(inputChanged);
     unawaited(loadAvatar());
     if (managesConversations) {
@@ -152,7 +163,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       demo = next;
       exchangeStart = demo.messages.length;
       exchangeCollapsed = false;
-      demo.onLearningRequested = () => unawaited(openLearning());
+      demo.onLearningRequested = () => unawaited(chooseWholeDocument());
       demo.audioAvailable = ![
         TargetPlatform.android,
         TargetPlatform.iOS,
@@ -402,7 +413,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       '带我学习这章',
     }.contains(command)) {
       input.clear();
-      unawaited(openLearning());
+      unawaited(chooseWholeDocument());
       return;
     }
     unawaited(
@@ -624,6 +635,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                       overflow: TextOverflow.ellipsis,
                     ),
                     subtitle: Text(
+                      '${conversation.isWholeDocumentLearning ? '学习会话' : '普通会话'} · '
                       '${DateTime.fromMillisecondsSinceEpoch(conversation.updatedAt).toLocal().toString().substring(0, 16)}${manager.hasUnsaved(conversation.id) ? ' · 有未保存消息' : ''}',
                     ),
                     selected: manager.current?.conversation == conversation.id,
@@ -778,6 +790,231 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     }
   }
 
+  LearningApi get learningApi => LearningApi(library);
+
+  void showLearningError(Object error) {
+    if (mounted)
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('$error')));
+  }
+
+  Future<void> chooseWholeDocument() async {
+    final runtime = demo;
+    if (openingWholeLearning || !runtime.writable || wholeConversation != null)
+      return;
+    setState(() => openingWholeLearning = true);
+    try {
+      var scope = runtime.journal?.scope;
+      scope ??= await showDialog<Map<String, dynamic>>(
+        context: context,
+        builder: (_) => ScopeDialog(library: library),
+      );
+      if (!mounted || !identical(runtime, demo) || scope == null) return;
+      final result = await library.request(
+        'POST',
+        'scopes/validate',
+        body: scope,
+      );
+      if (!mounted || !identical(runtime, demo)) return;
+      final documents = learningItems(result['documents']);
+      if (documents.isEmpty) throw const FormatException('请选择一份可用资料');
+      final selected = await showDialog<Map<String, dynamic>>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: const Text('选择整份学习资料'),
+          content: SizedBox(
+            width: 450,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final document in documents)
+                    ListTile(
+                      title: Text('${document['display_name']}'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => Navigator.pop(dialog, document),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('取消'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || !identical(runtime, demo) || selected == null) return;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: const Text('开始整份学习'),
+          content: Text('学习《${selected['display_name']}》的整份资料。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('确认学习'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted || !identical(runtime, demo)) return;
+      final matchingScope = learningItems(scope['documents'])
+          .firstWhere((item) => item['document_id'] == selected['id']);
+      await launchWholeLearning(
+        runtime,
+        selected['id'] as String,
+        matchingScope['parse_version'] as String,
+      );
+    } catch (error) {
+      if (identical(runtime, demo)) showLearningError(error);
+    } finally {
+      if (mounted) setState(() => openingWholeLearning = false);
+    }
+  }
+
+  Future<void> launchWholeLearning(
+    DemoController runtime,
+    String documentId,
+    String version,
+  ) async {
+    final response = await learningApi.request(
+      'POST',
+      'whole-documents',
+      body: {
+        'rules_version': '2.8',
+        'scope': {
+          'documents': [
+            {'document_id': documentId, 'parse_version': version},
+          ],
+        },
+      },
+    );
+    if (!mounted || !identical(runtime, demo)) return;
+    await showWholeLearning(
+      runtime,
+      learningMap(response['record']),
+      autoStart: true,
+    );
+  }
+
+  Future<void> showWholeLearning(
+    DemoController runtime,
+    Map<String, dynamic> record, {
+    bool autoStart = false,
+  }) async {
+    final id = record['id'] as String;
+    if (record['rules_version'] != '2.8')
+      throw const FormatException('此记录采用旧学习流程，请从学习记录查看');
+    if (!mounted || !identical(runtime, demo)) return;
+    final opened = await coordinator?.openLearningConversation(
+      documentId: record['document_id'] as String,
+      recordId: id,
+      documentName: record['document_name'] as String,
+      parseVersion: record['parse_version'] as String,
+    );
+    if (!mounted) return;
+    if (opened != true) {
+      if (identical(runtime, demo)) showLearningError('无法打开学习会话，请重试');
+      return;
+    }
+    if (autoStart && wholeConversation?.learningRecordId == id) {
+      setState(() => requestedLearningStart = id);
+    }
+  }
+
+  Future<void> resumeWholeLearning(String documentId, String id) async {
+    final runtime = demo;
+    try {
+      final record = await learningApi.request('GET', 'records/$id');
+      if (!mounted || !identical(runtime, demo)) return;
+      if (record['document_id'] != documentId)
+        throw const FormatException('学习资料不匹配');
+      if (libraryOpen) closeLibrary();
+      await showWholeLearning(runtime, record);
+    } catch (error) {
+      if (identical(runtime, demo)) showLearningError(error);
+    }
+  }
+
+  Future<void> recommendLearning() async {
+    final runtime = demo;
+    if (suggesting || openingWholeLearning || !runtime.writable) return;
+    runtime.prepareLearningPlayback();
+    setState(() => suggesting = true);
+    try {
+      await runtime.closeVoice();
+      await runtime.stop();
+      if (!mounted ||
+          !identical(demo, runtime) ||
+          runtime.cleanupError.isNotEmpty)
+        return;
+      final choice = await showDialog<Map<String, dynamic>>(
+        context: context,
+        builder: (_) => LearningSuggestionDialog(
+          library: library,
+          demo: runtime,
+          isCurrent: () => mounted && identical(demo, runtime) && !libraryOpen,
+        ),
+      );
+      if (!mounted || !identical(demo, runtime)) return;
+      await runtime.stop();
+      if (!mounted || !identical(demo, runtime) || choice == null) return;
+      final suggestion = learningMap(choice['suggestion']);
+      if (suggestion['mode'] == 'review') {
+        final review = learningMap(choice['review']);
+        final resume = await showDialog<String>(
+          context: context,
+          builder: (_) => LearningTopicReview(
+            library: library,
+            suggestion: suggestion,
+            review: review,
+          ),
+        );
+        if (resume != null && mounted && identical(demo, runtime)) {
+          await resumeWholeLearning(
+            suggestion['document_id'] as String,
+            resume,
+          );
+        }
+      } else {
+        await launchWholeLearning(
+          runtime,
+          suggestion['document_id'] as String,
+          suggestion['parse_version'] as String,
+        );
+      }
+    } catch (error) {
+      if (identical(runtime, demo)) showLearningError(error);
+    } finally {
+      if (mounted) setState(() => suggesting = false);
+    }
+  }
+
+  Widget wholeLearningPane(
+    ConversationRecord conversation, {
+    bool inlineSubtitle = false,
+  }) => WholeDocumentLearningPane(
+    key: ValueKey(conversation.id),
+    library: library,
+    demo: demo,
+    recordId: conversation.learningRecordId!,
+    writable: demo.writable && coordinator?.switching != true,
+    inlineSubtitle: inlineSubtitle,
+    startRequested: requestedLearningStart == conversation.learningRecordId,
+    onStartConsumed: () {
+      if (requestedLearningStart == conversation.learningRecordId) {
+        setState(() => requestedLearningStart = null);
+      }
+    },
+  );
+
   Future<void> openLearning([String? recordId]) async {
     final runtime = demo;
     if (recordId == null && runtime.journal?.scope == null) {
@@ -905,7 +1142,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
 
   List<Widget> learningControls({bool sidebar = false}) {
     final journal = demo.journal;
-    if (journal == null) return const [];
+    if (journal == null || wholeConversation != null) return const [];
     final scope = journal.scope;
     final teaching = learningSession['mode'] == 'teaching';
     final style = sidebar
@@ -959,12 +1196,21 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       ),
       TextButton.icon(
         style: style,
-        onPressed: demo.writable
-            ? () => openLearning(teaching ? learningSession['record_id'] : null)
+        onPressed: demo.writable && !openingWholeLearning
+            ? chooseWholeDocument
             : null,
         icon: const Icon(Icons.school_outlined),
-        label: Text(teaching ? '继续教学' : '带我学习'),
+        label: const Text('带我学习'),
       ),
+      if (scope != null)
+        TextButton(
+          style: style,
+          onPressed: demo.writable
+              ? () =>
+                    openLearning(teaching ? learningSession['record_id'] : null)
+              : null,
+          child: const Text('旧版教学'),
+        ),
       for (final id in learningReferences)
         TextButton(
           style: style,
@@ -1463,7 +1709,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                                 if (exchangeCollapsed &&
                                     currentExchange.isNotEmpty)
                                   restoreExchangeAction(),
-                                historyAction(),
+                                if (wholeConversation == null) historyAction(),
                               ],
                             ),
                           ),
@@ -1476,7 +1722,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
             ),
           ),
           turnStatus(theme),
-          desktopComposer(height, colors),
+          if (wholeConversation == null) desktopComposer(height, colors),
         ],
       ),
     );
@@ -1628,11 +1874,14 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   }
 
   Widget desktopWorkspace(ThemeData theme, double width, double height) {
+    final learning = wholeConversation;
     final leftWidth = (width * .185).clamp(190.0, 240.0);
     final baseRightWidth = (width * .236).clamp(250.0, 316.0);
     final minChatWidth = math.max(320.0, baseRightWidth);
     final maxRightWidth = math.min(480.0, width - leftWidth - 432);
-    final rightWidth = chatOpen
+    final rightWidth = learning != null
+        ? width * .38
+        : chatOpen
         ? chatPanelWidth.clamp(minChatWidth, maxRightWidth)
         : baseRightWidth;
     return Padding(
@@ -1647,7 +1896,9 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
           const SizedBox(width: 12),
           SizedBox(
             width: rightWidth,
-            child: chatOpen
+            child: learning != null
+                ? wholeLearningPane(learning)
+                : chatOpen
                 ? Stack(
                     clipBehavior: Clip.none,
                     children: [
@@ -1834,7 +2085,9 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                                   vertical: 4,
                                 ),
                                 child: Text(
-                                  demo.voiceOn
+                                  wholeConversation != null
+                                      ? '学习会话'
+                                      : demo.voiceOn
                                       ? '连续语音'
                                       : learningSession['mode'] == 'teaching'
                                       ? '教学会话'
@@ -1859,6 +2112,30 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                       ? Border(bottom: BorderSide(color: colors.outlineVariant))
                       : null,
                   actions: [
+                    if (managesConversations && desktop)
+                      TextButton(
+                        onPressed:
+                            initializing ||
+                                suggesting ||
+                                openingWholeLearning ||
+                                coordinator?.switching == true ||
+                                !demo.writable
+                            ? null
+                            : recommendLearning,
+                        child: const Text('开始学习'),
+                      ),
+                    if (managesConversations && !desktop)
+                      action(
+                        '开始学习',
+                        Icons.school_outlined,
+                        initializing ||
+                                suggesting ||
+                                openingWholeLearning ||
+                                coordinator?.switching == true ||
+                                !demo.writable
+                            ? null
+                            : recommendLearning,
+                      ),
                     if (desktop && managesConversations)
                       action(
                         '新建会话',
@@ -1923,6 +2200,9 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                 if (!libraryOpen && desktop) {
                   return desktopWorkspace(theme, width, height);
                 }
+                final learning = wholeConversation;
+                if (!libraryOpen && learning != null)
+                  return wholeLearningPane(learning, inlineSubtitle: true);
                 final lowWide =
                     height < 320 && width >= 600 && width > height * 1.4;
                 // Keep the same reading width with the desktop panel open or closed.
@@ -2104,6 +2384,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                         child: LibraryPane(
                           controller: library,
                           onClose: closeLibrary,
+                          onResumeWholeDocument: resumeWholeLearning,
                           audioCleanupPending: demo.libraryCleanupPending,
                           onRetryAudio: () => unawaited(demo.enterLibrary()),
                         ),

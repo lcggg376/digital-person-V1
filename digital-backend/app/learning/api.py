@@ -10,6 +10,7 @@ from starlette.concurrency import run_in_threadpool
 from app.knowledge.api import Scope
 from app.knowledge.api import service as knowledge_service
 from app.knowledge.learning_store import LearningStore
+from app.learning.deepseek import DeepSeekGrader
 from app.learning.service import LearningService
 
 router = APIRouter(prefix="/api/v1/learning", tags=["learning"])
@@ -34,6 +35,11 @@ Action = Literal[
     "document-plan",
     "document-assessment",
     "document-answer",
+    "document-ask",
+    "document-select",
+    "document-continue",
+    "document-retry",
+    "document-results",
 ]
 
 
@@ -57,6 +63,7 @@ class PlanInput(Input):
 
 class WholeDocumentInput(Input):
     scope: Scope
+    rules_version: Literal["1", "2.8"] = "1"
 
 
 class Confirmation(Input):
@@ -70,6 +77,7 @@ class LearningAction(Input):
     operation_id: UUID
     stage_id: UUID | None = None
     question_id: UUID | None = None
+    question_type: Literal["概念", "业务运用", "取舍权衡", "成本风险"] | None = None
     point_id: UUID | None = None
     draft_id: UUID | None = None
     text: str | None = Field(default=None, min_length=1, max_length=4000)
@@ -87,7 +95,10 @@ async def learning_service_for(request):
         current = await run_in_threadpool(knowledge_service, request)
         if getattr(state, "learning_service", None) is None:
             state.learning_service = LearningService(
-                LearningStore(current.repository), state.mimo, state.qa_registry
+                LearningStore(current.repository),
+                state.mimo,
+                state.qa_registry,
+                grader=DeepSeekGrader(state.mimo.settings),
             )
     return state.learning_service
 
@@ -144,13 +155,15 @@ async def records(
 @router.post("/whole-documents")
 async def open_whole_document(values: WholeDocumentInput, request: Request):
     service = await learning_service_for(request)
-    return await service.open_whole_document(values.scope.model_dump(mode="json"))
+    return await service.open_whole_document(
+        values.scope.model_dump(mode="json"), rules_version=values.rules_version
+    )
 
 
 @router.get("/records/{record_id}")
-async def record(record_id: UUID, request: Request):
+async def record(record_id: UUID, request: Request, history: bool = False):
     service = await learning_service_for(request)
-    return await service.record(record_id)
+    return await service.record(record_id, history=history)
 
 
 @router.post("/records/{record_id}/actions")

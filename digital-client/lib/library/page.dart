@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'controller.dart';
+import 'learning_progress.dart';
+import 'learning_topics.dart';
 import 'organization_page.dart';
 import 'source_location.dart';
 import '../learning/page.dart';
@@ -12,11 +14,13 @@ class LibraryPane extends StatefulWidget {
     required this.onClose,
     this.audioCleanupPending = false,
     this.onRetryAudio,
+    this.onResumeWholeDocument,
   });
   final LibraryController controller;
   final VoidCallback onClose;
   final bool audioCleanupPending;
   final VoidCallback? onRetryAudio;
+  final ResumeWholeDocument? onResumeWholeDocument;
   @override
   State<LibraryPane> createState() => _LibraryPaneState();
 }
@@ -66,15 +70,41 @@ class _LibraryPaneState extends State<LibraryPane> {
   ]) async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (_) => LearningPage(
-          library: c,
-          recordsOnly: true,
-          documentId: documentId,
-          chapterId: chapterId,
-        ),
+        builder: (routeContext) {
+          if (chapterId != null) {
+            return LearningPage(
+              library: c,
+              recordsOnly: true,
+              documentId: documentId,
+              chapterId: chapterId,
+            );
+          }
+          final resume = widget.onResumeWholeDocument;
+          return LearningProgressPage(
+            library: c,
+            documentId: documentId,
+            onResume: resume == null
+                ? null
+                : (document, record) async {
+                    Navigator.of(routeContext).pop();
+                    await resume(document, record);
+                  },
+          );
+        },
       ),
     );
   }
+
+  Future<void> openLearningTopics(Map<String, dynamic> document) =>
+      Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => LearningTopicsPage(
+            library: c,
+            documentId: document['id'] as String,
+            documentName: document['display_name'] as String,
+          ),
+        ),
+      );
 
   Future<void> chooseChapterRecords(String documentId) async {
     try {
@@ -874,6 +904,10 @@ class _LibraryPaneState extends State<LibraryPane> {
             onPressed: () => openLearningRecords(document['id'] as String),
             icon: const Icon(Icons.history_edu_outlined),
             label: const Text('学习记录'),
+          ),
+          TextButton(
+            onPressed: () => openLearningTopics(document),
+            child: const Text('资料主题'),
           ),
           TextButton(
             onPressed: () => chooseChapterRecords(document['id'] as String),
