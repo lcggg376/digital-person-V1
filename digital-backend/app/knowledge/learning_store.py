@@ -1,7 +1,7 @@
 """Durable learning records and atomic, replay-safe revision updates."""
 
 from collections.abc import Callable
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
@@ -12,7 +12,7 @@ UNSET = object()
 _PUBLIC_RECORD = """
     SELECT r.id, r.document_id, r.chapter_id, r.parse_version,
         COALESCE(d.display_name, r.document_name) AS document_name,
-        r.chapter_name, r.status, r.revision, r.state, r.created_at, r.updated_at,
+        r.chapter_name, r.status, r.revision, r.state, r.created_at, r.updated_at, r.workflow,
         COALESCE(d.deleted_at IS NULL AND d.status='ready'
             AND d.active_parse_version=r.parse_version, FALSE) AS source_available
     FROM learning_records r LEFT JOIN documents d ON d.id=r.document_id
@@ -45,7 +45,20 @@ class LearningStore:
         except (AttributeError, KeyError, TypeError, ValueError):
             raise KnowledgeError("SCOPE_INVALID", "请选择一份可用资料中的学习对象", 422) from None
 
-    def _resolve_scope(self, connection, identity):
+    def _resolve_scope(self, connection, identity, *, workflow="guided"):
+        if workflow == "whole_document":
+            if identity["chapter_id"] is not None:
+                raise KnowledgeError("SCOPE_INVALID", "请选择整份资料", 422)
+            document = self.repository._document(
+                connection, identity["document_id"], include_deleted=True
+            )
+            if (
+                document["deleted_at"] is not None
+                or document["status"] != "ready"
+                or document["active_parse_version"] != identity["parse_version"]
+            ):
+                raise KnowledgeError("SCOPE_INVALID", "所选资料已失效，请重新选择", 409)
+            return {**identity, "document_name": document["display_name"], "chapter_name": None}
         ((document, blocks, start, _),) = self.repository._scope_bounds(
             connection, {"documents": [identity]}
         )
@@ -58,9 +71,44 @@ class LearningStore:
             "chapter_name": blocks[start]["text"] if chapter_id is not None else None,
         }
 
-    def resolve_scope(self, scope):
+    def resolve_scope(self, scope, *, workflow="guided"):
         with self.repository.transaction() as connection:
-            return self._resolve_scope(connection, self._scope_identity(scope))
+            return self._resolve_scope(connection, self._scope_identity(scope), workflow=workflow)
+
+    def open_whole_document(self, scope):
+        identity = self._scope_identity(scope)
+        with self.repository.transaction() as connection:
+            self.repository._document(
+                connection, identity["document_id"], lock=True, include_deleted=True
+            )
+            source = self._resolve_scope(connection, identity, workflow="whole_document")
+            active = connection.execute(
+                """SELECT id,parse_version FROM learning_records
+                   WHERE status='active' AND document_id=%s AND workflow='whole_document'
+                   AND chapter_id IS NULL FOR UPDATE""",
+                [identity["document_id"]],
+            ).fetchone()
+            if active and active["parse_version"] == identity["parse_version"]:
+                return self._public_record(connection, active["id"])
+            if active:
+                connection.execute(
+                    """UPDATE learning_records SET status='superseded',revision=revision+1,
+                       updated_at=clock_timestamp() WHERE id=%s""",
+                    [active["id"]],
+                )
+            record_id = uuid4()
+            connection.execute(
+                """INSERT INTO learning_records (
+                    id,document_id,parse_version,document_name,status,state,workflow
+                ) VALUES (%s,%s,%s,%s,'active','{}','whole_document')""",
+                [
+                    record_id,
+                    identity["document_id"],
+                    source["parse_version"],
+                    source["document_name"],
+                ],
+            )
+            return self._public_record(connection, record_id)
 
     @staticmethod
     def _row(connection, record_id, *, lock=False):
@@ -79,15 +127,36 @@ class LearningStore:
         ).fetchone()
         if row is None:
             raise _missing()
+        LearningStore._annotate_whole_document_sources(connection, [row])
         return row
+
+    @staticmethod
+    def _annotate_whole_document_sources(connection, records):
+        sources = [
+            source
+            for row in records
+            if row["workflow"] == "whole_document"
+            for result in row["state"].get("assessment", {}).get("results", {}).values()
+            for source in result["sources"]
+        ]
+        if not sources:
+            return
+        from app.knowledge.sources import source_statuses
+
+        for source, status in zip(sources, source_statuses(connection, sources), strict=True):
+            source["status"] = status["status"]
+            source["available"] = status["status"] == "available"
+            source["display_name"] = status["display_name"] or source["display_name"]
 
     def get(self, record_id):
         with self.repository.transaction() as connection:
             return self._public_record(connection, record_id)
 
-    def list_records(self, document_id=None, chapter_id=UNSET, *, limit=20, offset=0):
-        conditions = ["r.status<>'deleted'"]
-        args = []
+    def list_records(
+        self, document_id=None, chapter_id=UNSET, *, limit=20, offset=0, workflow="guided"
+    ):
+        conditions = ["r.status<>'deleted'", "r.workflow=%s"]
+        args = [workflow]
         if document_id is not None:
             conditions.append("r.document_id=%s")
             args.append(document_id)
@@ -104,6 +173,7 @@ class LearningStore:
                 _PUBLIC_RECORD + where + " ORDER BY r.created_at DESC,r.id DESC LIMIT %s OFFSET %s",
                 [*args, limit, offset],
             ).fetchall()
+            self._annotate_whole_document_sources(connection, items)
         return {"items": items, "total": total}
 
     def current(self, scope):
@@ -111,7 +181,7 @@ class LearningStore:
             identity = self._resolve_scope(connection, self._scope_identity(scope))
             return connection.execute(
                 _PUBLIC_RECORD
-                + """ WHERE r.status='active' AND r.document_id=%s
+                + """ WHERE r.status='active' AND r.workflow='guided' AND r.document_id=%s
                     AND r.chapter_id IS NOT DISTINCT FROM %s AND r.parse_version=%s
                     AND d.deleted_at IS NULL AND d.active_parse_version=r.parse_version""",
                 [identity["document_id"], identity["chapter_id"], identity["parse_version"]],
@@ -125,20 +195,23 @@ class LearningStore:
             # Serialize confirmations and source deletion before taking record locks.
             self.repository._document(connection, document_id, lock=True, include_deleted=True)
             existing = connection.execute(
-                """SELECT status,document_id,chapter_id,parse_version FROM learning_records
+                """SELECT status,document_id,chapter_id,parse_version,workflow FROM learning_records
                     WHERE id=%s FOR UPDATE""",
                 [record_id],
             ).fetchone()
             if existing:
                 if existing["status"] == "deleted":
                     raise _missing()
-                if any(existing[key] != value for key, value in identity.items()):
+                if existing["workflow"] != "guided" or any(
+                    existing[key] != value for key, value in identity.items()
+                ):
                     raise _conflict()
                 return self._public_record(connection, record_id)
 
             source = self._resolve_scope(connection, identity)
             active = connection.execute(
-                """SELECT id,parse_version FROM learning_records WHERE status='active'
+                """SELECT id,parse_version FROM learning_records
+                    WHERE status='active' AND workflow='guided'
                     AND document_id=%s AND chapter_id IS NOT DISTINCT FROM %s FOR UPDATE""",
                 [document_id, chapter_id],
             ).fetchone()
@@ -185,6 +258,18 @@ class LearningStore:
             ).fetchone()
             return self._public_record(connection, record_id) if applied else None
 
+    def validate_anchors(self, anchors, *, connection=None):
+        if not anchors:
+            return
+        from app.knowledge.sources import source_statuses
+
+        if connection is None:
+            with self.repository.transaction() as current:
+                self.validate_anchors(anchors, connection=current)
+            return
+        if any(item["status"] != "available" for item in source_statuses(connection, anchors)):
+            raise KnowledgeError("SCOPE_INVALID", "原文依据已失效，请重新选择资料", 409)
+
     def mutate(
         self,
         record_id,
@@ -195,6 +280,7 @@ class LearningStore:
         allow_finished=False,
         validate_source=True,
         finish=False,
+        anchors=(),
     ):
         with self.repository.transaction() as connection:
             if validate_source:
@@ -211,16 +297,18 @@ class LearningStore:
             ).fetchone():
                 return self._public_record(connection, record_id)
 
-            if row["revision"] != expected_revision or (
-                row["status"] != "active" and not (allow_finished and row["status"] == "finished")
-            ):
-                raise _conflict()
             if validate_source and (
-                document["deleted_at"] is not None
+                document is None
+                or document["deleted_at"] is not None
                 or document["status"] != "ready"
                 or document["active_parse_version"] != row["parse_version"]
             ):
                 raise KnowledgeError("SCOPE_INVALID", "所选资料已失效，请重新选择", 409)
+            if row["revision"] != expected_revision or (
+                row["status"] != "active" and not (allow_finished and row["status"] == "finished")
+            ):
+                raise _conflict()
+            self.validate_anchors(anchors, connection=connection)
             state = row["state"]
             replacement = fn(state)
             if replacement is not None:

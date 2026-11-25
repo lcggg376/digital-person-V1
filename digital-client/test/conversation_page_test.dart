@@ -171,7 +171,9 @@ void main() {
     expect(find.text('保存的考题'), findsNothing);
     expect(find.textContaining('保存的考题'), findsOneWidget);
     final sourceButtons = tester
-        .widgetList<TextButton>(find.widgetWithText(TextButton, '来源已失效'))
+        .widgetList<TextButton>(
+          find.widgetWithText(TextButton, '第 1 段 · 来源已失效'),
+        )
         .toList();
     expect(sourceButtons, isNotEmpty);
     expect(sourceButtons.every((button) => button.onPressed == null), isTrue);

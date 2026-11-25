@@ -79,4 +79,11 @@ tests/                HTTP 集成测试
 
 人物和 VAD 准备、Web/Android 调试网络、客户端操作见 `digital-client/README.md`。本地快速启动建议从根目录执行 `scripts/start-api.ps1`，其 CORS 仅增加本机3000端口页面。真实模型与设备验证记录见 `docs/poc/mimo-live2d-demo.md`。
 
+## 知识管线接入
+
+- 出处状态使用 `POST /api/v1/knowledge/sources/status`。`document_ids` 继续返回资料层状态。新调用以 `sources` 提交 `document_id`、`parse_version` 和 `block_id`，可附 `locator`、`start_offset`、`end_offset` 或 `quote`。偏移按原文块字符计数，包含起始位置，排除末尾。结果按输入顺序返回，状态为 `available`、`deleted`、`missing`、`not_ready`、`version_changed` 或 `invalid_location`。预览按 `blockId` 和 `parseVersion` 一起读取。
+- `GET /api/v1/knowledge/documents/{id}/ingestion-jobs` 查询任务代次、处理阶段、已观测耗时及计数。文字和语音资料问答在服务日志中按 `turn_id` 记录检索方式、候选数、通过核验的引用数和终态。
+- 学习与教学 V2.8 可用 `POST /api/v1/learning/whole-documents` 携带单份资料和有效解析版本建立或取得整份资料记录。通过 `POST /api/v1/learning/records/{id}/actions` 提交 `document-summary`、`document-plan`、`document-assessment` 和 `document-answer`。考核取用已核验规划中的主主题。提交带记录 `revision` 和 `operation_id`，评阅另带 `question_id` 和作答文字。`GET /api/v1/learning/records?workflow=whole_document` 返回对应历史。整份资料界面就绪后联测独立重试、跨会话回看、五题评阅和材料失效。
+- Harness V3.1 可消费 `KnowledgeRepository.search_hybrid` 的原文、定位和块内偏移，并用 `app.knowledge.retrieval.revalidate_evidence` 在当前资料范围重新验证历史出处及签发本轮证据 ID。接入工具循环后在同一组评测语料上补跑调用次数、超时和迟到结果用例。
+
 参考：[FastAPI 模块化应用](https://fastapi.tiangolo.com/tutorial/bigger-applications/)、[Pydantic Settings](https://docs.pydantic.dev/latest/concepts/pydantic_settings/)。

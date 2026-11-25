@@ -14,7 +14,6 @@ import 'library/controller.dart';
 import 'library/page.dart';
 import 'library/scope_dialog.dart';
 import 'library/source_answer.dart';
-import 'library/source_location.dart';
 import 'learning/page.dart';
 import 'runtime_health/page.dart';
 import 'conversations/open_stub.dart'
@@ -1031,7 +1030,9 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                       style: const TextStyle(fontSize: 12),
                     ),
                     const SizedBox(height: 4),
-                    if (record != null && record.segments.isNotEmpty)
+                    if (record != null &&
+                        (record.segments.isNotEmpty ||
+                            record.citations.isNotEmpty))
                       SourceAnswer(
                         key: ValueKey('${record.id}-$scopeStatusRevision'),
                         record: record,
@@ -1091,7 +1092,8 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
               .where((r) => r.id == message['turn_id'])
               .firstOrNull
         : null;
-    if (record != null && record.segments.isNotEmpty) {
+    if (record != null &&
+        (record.segments.isNotEmpty || record.citations.isNotEmpty)) {
       return Column(
         key: const ValueKey('current-answer'),
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1614,28 +1616,11 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                 color: theme.colorScheme.onSurfaceVariant,
               ),
             ),
-          for (final citation in citations)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    (citation['display_name'] ??
-                            citation['identity_hint'] ??
-                            '资料')
-                        as String,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  if (citation['locator']
-                      case final Map<String, dynamic> locator)
-                    Text(
-                      sourceLocation(locator),
-                      style: theme.textTheme.bodySmall,
-                    ),
-                ],
-              ),
+          if (citations.isNotEmpty)
+            SourceReferences(
+              library: library,
+              sources: citations,
+              stacked: true,
             ),
         ]),
       ],

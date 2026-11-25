@@ -65,6 +65,13 @@ class JobRecord(Contract):
     attempt: int = Field(ge=1)
     status: Literal["queued", "running", "ready", "failed", "cancelled", "interrupted"]
     stage: str
+    stage_started_at: datetime | None = None
+    stage_ms: dict[str, int] = Field(default_factory=dict)
+    block_count: int | None = None
+    chunk_count: int | None = None
+    warning_count: int | None = None
+    warnings: list[str] = Field(default_factory=list)
+    diagnostic_code: str | None = None
     owner: UUID | None = None
     error: str | None = None
     lease_until: datetime | None

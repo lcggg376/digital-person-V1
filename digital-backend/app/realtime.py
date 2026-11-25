@@ -10,7 +10,14 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 
-from app.demo import ChatInput, DemoError, answer_turn, parse_answer_scope, validate_answer_scope
+from app.demo import (
+    ChatInput,
+    DemoError,
+    answer_turn,
+    log_knowledge_delivery,
+    parse_answer_scope,
+    validate_answer_scope,
+)
 from app.speech import render_speech
 
 router = APIRouter()
@@ -69,12 +76,14 @@ async def realtime(socket: WebSocket):
         )
 
     async def sender():
-        async def send(value):
+        async def send(value, *, scoped_answer=False):
             if isinstance(value, bytes):
                 if UUID(bytes=value[4:20]) == turn:
                     await asyncio.wait_for(socket.send_bytes(value), 5)
             elif value["turn_id"] in (None, str(turn)):
                 await asyncio.wait_for(socket.send_json(value), 5)
+                if scoped_answer and value["event"] == "llm.done":
+                    log_knowledge_delivery(value["turn_id"], "published")
 
         while True:
             queued_token, value = await output.get()
@@ -85,7 +94,7 @@ async def realtime(socket: WebSocket):
             else:
                 try:
                     async with registry.guard(queued_token):
-                        await send(value)
+                        await send(value, scoped_answer=queued_token.learning_id is None)
                 except DemoError:
                     continue
 
@@ -98,6 +107,10 @@ async def realtime(socket: WebSocket):
 
     async def cancel():
         nonlocal worker, detector, phase, scope_token
+        if phase != "idle" and scope_token is not None and scope_token.learning_id is None:
+            log_knowledge_delivery(
+                turn, "SCOPE_INVALID" if scope_token.invalid else "TURN_CANCELLED"
+            )
         if worker:
             worker.cancel()
             with suppress(asyncio.CancelledError):
@@ -152,7 +165,13 @@ async def realtime(socket: WebSocket):
             await emit("asr.final", {"text": text})
             if captured_learning is None:
                 result = await answer_turn(
-                    socket.app, socket, text, history, captured_scope, captured_mode
+                    socket.app,
+                    socket,
+                    text,
+                    history,
+                    captured_scope,
+                    captured_mode,
+                    captured_turn,
                 )
             else:
                 from app.learning.api import learning_service_for
@@ -197,9 +216,13 @@ async def realtime(socket: WebSocket):
             await emit("tts.done")
         except DemoError as exc:
             phase = "idle"
+            if captured_scope is not None and captured_learning is None:
+                log_knowledge_delivery(captured_turn, exc.code)
             await emit("turn.error", exc.payload())
         except (TimeoutError, OSError):
             phase = "idle"
+            if captured_scope is not None and captured_learning is None:
+                log_knowledge_delivery(captured_turn, "TRANSPORT_TIMEOUT")
             await emit("turn.error", {"code": "TRANSPORT_TIMEOUT", "message": "传输超时，请重试"})
 
     sending, receiving = asyncio.create_task(sender()), asyncio.create_task(receiver())

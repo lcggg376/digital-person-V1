@@ -21,6 +21,7 @@ from app.knowledge.limits import LIMITS
 from app.knowledge.organization_store import OrganizationStore
 from app.knowledge.parsing import validate_docx
 from app.knowledge.repository import KnowledgeError, KnowledgeRepository, project_connection
+from app.knowledge.sources import SourceAnchor, source_statuses
 
 router = APIRouter(prefix="/api/v1/knowledge", tags=["knowledge"])
 _service_lock = threading.Lock()
@@ -259,9 +260,12 @@ def content(
     offset: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
     blockId: UUID | None = None,
+    parseVersion: UUID | None = None,
     current=Depends(service),
 ):
-    return current.repository.content(identity, offset=offset, limit=limit, block_id=blockId)
+    return current.repository.content(
+        identity, offset=offset, limit=limit, block_id=blockId, parse_version=parseVersion
+    )
 
 
 class ScopeDocument(BaseModel):
@@ -281,9 +285,17 @@ class SourceStatusQuery(BaseModel):
     document_ids: list[UUID] = Field(min_length=1, max_length=1000)
 
 
+class ExactSourceStatusQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sources: list[SourceAnchor] = Field(min_length=1, max_length=1000)
+
+
 @router.post("/sources/status")
-def source_status(query: SourceStatusQuery, current=Depends(service)):
+def source_status(query: SourceStatusQuery | ExactSourceStatusQuery, current=Depends(service)):
     with current.repository.transaction() as connection:
+        if isinstance(query, ExactSourceStatusQuery):
+            sources = (item.model_dump() for item in query.sources)
+            return {"items": source_statuses(connection, sources)}
         rows = connection.execute(
             """SELECT d.id,d.display_name,d.deleted_at,
             EXISTS (SELECT 1 FROM documents other
@@ -329,6 +341,17 @@ class Metadata(BaseModel):
 @router.patch("/documents/{identity}")
 def metadata(identity: UUID, values: Metadata, current=Depends(service)):
     return current.repository.update_metadata(identity, values.model_dump(exclude_unset=True))
+
+
+@router.get("/documents/{identity}/ingestion-jobs")
+def ingestion_jobs(
+    identity: UUID,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+    current=Depends(service),
+):
+    current.repository.recover_expired()
+    return current.repository.ingestion_jobs(identity, offset=offset, limit=limit)
 
 
 @router.post("/documents/{identity}/retry")

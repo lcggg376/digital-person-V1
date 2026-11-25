@@ -2,26 +2,41 @@
 
 import asyncio
 import json
+import logging
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from time import monotonic
 
 from app.demo import DemoError
 from app.knowledge.embedding import MAX_TOKENS, QUERY_PREFIX, LocalEmbedding
+from app.knowledge.lexical import query_terms
 
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="knowledge-query")
 _local_slots = threading.BoundedSemaphore(8)
 _LOCAL_TIMEOUT_SECONDS = 30
 _model = None
+_logger = logging.getLogger("uvicorn.error.knowledge")
+
+
+@dataclass
+class TurnMetrics:
+    candidates: int = 0
+    verified_citations: int = 0
+    terminal: str = "error"
 
 
 def _vectorize(query):
     global _model
-    if _model is None:
-        _model = LocalEmbedding()
-    while len(_model.tokenizer.encode(QUERY_PREFIX + query).ids) > MAX_TOKENS:
-        query = query[len(query) // 4 :]
-    return _model.embed([query], query=True)[0]
+    try:
+        if _model is None:
+            _model = LocalEmbedding()
+        while len(_model.tokenizer.encode(QUERY_PREFIX + query).ids) > MAX_TOKENS:
+            query = query[len(query) // 4 :]
+        return _model.embed([query], query=True)[0]
+    except Exception as error:
+        raise DemoError("KNOWLEDGE_VECTOR_UNAVAILABLE", "本机向量暂不可用", 503, True) from error
 
 
 async def _run_local(function, *args, **kwargs):
@@ -110,8 +125,54 @@ def _location(source):
     return locator, " ".join(location)
 
 
-async def answer(mimo, repository, question, history, scope, retrieval_mode="hybrid"):
+async def _query_vector(repository, query, scope):
+    try:
+        return await _run_local(_vectorize, query)
+    except DemoError as error:
+        if error.code not in {"KNOWLEDGE_VECTOR_UNAVAILABLE", "KNOWLEDGE_UNAVAILABLE"}:
+            raise
+        message = "本机向量暂不可用，暂时无法核实资料，请稍后重试"
+        if hasattr(repository, "search_hybrid") and query_terms(query):
+            try:
+                await _run_local(
+                    repository.search_hybrid, query, None, scope, mode="keyword", limit=1
+                )
+            except DemoError as probe_error:
+                if probe_error.code in {"SCOPE_INVALID", "DOCUMENT_NOT_FOUND"}:
+                    raise probe_error from None
+            else:
+                message = "本机向量暂不可用，可保持原资料范围并切换到关键词检索后重试"
+        raise DemoError("KNOWLEDGE_VECTOR_UNAVAILABLE", message, 503, True) from None
+
+
+async def answer(
+    mimo, repository, question, history, scope, retrieval_mode="hybrid", *, turn_id=None
+):
     """Return display text, speech text and validated source identities for one turn."""
+    metrics, started = TurnMetrics(), monotonic()
+    try:
+        return await _answer(mimo, repository, question, history, scope, retrieval_mode, metrics)
+    except DemoError as error:
+        metrics.terminal = error.code
+        raise
+    except asyncio.CancelledError:
+        metrics.terminal = "cancelled"
+        raise
+    finally:
+        if turn_id is not None:
+            _logger.info(
+                "knowledge_generation turn_id=%s mode=%s candidates=%d verified_citations=%d "
+                "elapsed_ms=%d outcome=%s",
+                turn_id,
+                retrieval_mode,
+                metrics.candidates,
+                metrics.verified_citations,
+                int((monotonic() - started) * 1000),
+                metrics.terminal,
+            )
+
+
+async def _answer(mimo, repository, question, history, scope, retrieval_mode, metrics):
     validated = await _run_local(repository.validate_scope, scope)
     messages = _history(history)
     if not messages and re.fullmatch(
@@ -122,6 +183,7 @@ async def answer(mimo, repository, question, history, scope, retrieval_mode="hyb
         question,
     ):
         clarification = "请说明你指的是哪一项内容，我才能回答你的问题。"
+        metrics.terminal = "clarification"
         return {
             "assistant_text": clarification,
             "speech_text": clarification,
@@ -133,7 +195,9 @@ async def answer(mimo, repository, question, history, scope, retrieval_mode="hyb
     searches = []
     for part in question_parts:
         query = (prior + " " + part).strip()
-        vector = None if retrieval_mode == "keyword" else await _run_local(_vectorize, query)
+        vector = (
+            None if retrieval_mode == "keyword" else await _query_vector(repository, query, scope)
+        )
         if hasattr(repository, "search_hybrid"):
             searches.append(
                 await _run_local(
@@ -142,6 +206,7 @@ async def answer(mimo, repository, question, history, scope, retrieval_mode="hyb
             )
         else:
             searches.append(await _run_local(repository.search_scope, vector, scope, limit=12))
+        metrics.candidates += len(searches[-1])
     await _run_local(repository.validate_scope, scope)
 
     evidence = []
@@ -226,7 +291,7 @@ async def answer(mimo, repository, question, history, scope, retrieval_mode="hyb
     await _run_local(repository.validate_scope, scope)
     names = [document["display_name"] for document in validated["documents"]]
     citations, segments, display, speech = [], [], [], []
-    for (value, _, source), accepted in zip(claims, supported, strict=True):
+    for (value, quote, source), accepted in zip(claims, supported, strict=True):
         if not accepted:
             continue
         locator, position = _location(source)
@@ -237,6 +302,9 @@ async def answer(mimo, repository, question, history, scope, retrieval_mode="hyb
             "locator": locator,
             "display_name": source["display_name"],
         }
+        if type(source.get("start_offset")) is int:
+            start_offset = source["start_offset"] + source["text"].index(quote)
+            citation.update(start_offset=start_offset, end_offset=start_offset + len(quote))
         if names.count(source["display_name"]) > 1:
             citation["identity_hint"] = str(source["document_id"])[:8]
         citations.append(citation)
@@ -291,6 +359,11 @@ async def answer(mimo, repository, question, history, scope, retrieval_mode="hyb
         display.append(continuation)
         speech.append(continuation)
         segments.append({"text": continuation, "citations": [], "kind": "continuation"})
+    metrics.verified_citations = sum(supported)
+    if citations:
+        metrics.terminal = "partial" if insufficient_messages else "answered"
+    else:
+        metrics.terminal = "uncovered"
     return {
         "assistant_text": "\n".join(display),
         "speech_text": "\n".join(speech),

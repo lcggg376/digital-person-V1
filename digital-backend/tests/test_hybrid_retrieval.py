@@ -8,6 +8,7 @@ from app.knowledge.embedding import make_chunks
 from app.knowledge.lexical import query_terms, tokenize
 from app.knowledge.parsing import parse_document
 from app.knowledge.repository import KnowledgeError, KnowledgeRepository, project_connection
+from app.knowledge.retrieval import revalidate_evidence
 
 
 @pytest.fixture
@@ -113,6 +114,91 @@ def test_reciprocal_rank_fusion_combines_two_retrievers(repository, tmp_path):
     fused_results = repository.search_hybrid("ZXQ42", vector, scope, mode="hybrid")
     assert vector_results[0]["document_id"] == documents[0]["document_id"]
     assert fused_results[0]["document_id"] == documents[1]["document_id"]
+
+
+def test_damaged_chunk_source_does_not_supply_evidence(repository, tmp_path):
+    path = tmp_path / "mapping.md"
+    path.write_text("# 标题\n\nORIGINAL 可验证的原文。", encoding="utf-8")
+    doc = repository.import_document(uuid4(), path.name, "markdown", path.stat().st_size, "a" * 64)
+    owner = uuid4()
+    job = repository.claim(owner)
+    parsed = parse_document(path, "markdown", doc["id"], uuid4())
+    chunks = make_chunks(parsed.blocks)
+    vectors = np.zeros((len(chunks), 512), dtype=np.float32)
+    vectors[:, 0] = 1
+    repository.publish(job["id"], owner, parsed, chunks, vectors)
+    version = repository.chapters(doc["id"])["parse_version"]
+    scope = {"documents": [{"document_id": doc["id"], "parse_version": version}]}
+    assert repository.search_hybrid("ORIGINAL", None, scope, mode="keyword")
+    with repository.transaction() as connection:
+        connection.execute(
+            "UPDATE document_chunks SET text=replace(text, 'ORIGINAL', 'INVENTED') "
+            "WHERE document_id=%s",
+            [doc["id"]],
+        )
+    assert repository.search_hybrid("ORIGINAL", None, scope, mode="keyword") == []
+
+
+def test_identical_text_in_another_document_does_not_validate_a_corrupted_mapping(
+    repository, tmp_path
+):
+    path = tmp_path / "identical.md"
+    path.write_text("# 标题\n\nORIGINAL 各资料独立定位。", encoding="utf-8")
+    scope = {"documents": []}
+    published = []
+    for digest in ("a" * 64, "b" * 64):
+        doc = repository.import_document(
+            uuid4(), path.name, "markdown", path.stat().st_size, digest
+        )
+        owner, version = uuid4(), uuid4()
+        job = repository.claim(owner)
+        parsed = parse_document(path, "markdown", doc["id"], version)
+        chunks = make_chunks(parsed.blocks)
+        vectors = np.zeros((len(chunks), 512), dtype=np.float32)
+        vectors[:, 0] = 1
+        repository.publish(job["id"], owner, parsed, chunks, vectors)
+        scope["documents"].append({"document_id": doc["id"], "parse_version": version})
+        published.append(next(block for block in parsed.blocks if block.kind == "paragraph"))
+    first, second = published
+    with repository.transaction() as connection:
+        connection.execute(
+            "UPDATE document_chunk_sources SET block_id=%s WHERE block_id=%s", [second.id, first.id]
+        )
+    evidence = repository.search_hybrid("ORIGINAL", None, scope, mode="keyword")
+    assert {row["document_id"] for row in evidence} == {second.document_id}
+
+
+def test_previous_evidence_requires_current_chapter_and_gets_a_new_id(repository, tmp_path):
+    path = tmp_path / "previous.md"
+    path.write_text("# 第一章\n\n原文一可查。\n\n# 第二章\n\n原文二不可越界。", encoding="utf-8")
+    doc = repository.import_document(uuid4(), path.name, "markdown", path.stat().st_size, "b" * 64)
+    owner = uuid4()
+    job = repository.claim(owner)
+    parsed = parse_document(path, "markdown", doc["id"], uuid4())
+    chunks = make_chunks(parsed.blocks)
+    vectors = np.zeros((len(chunks), 512), dtype=np.float32)
+    vectors[:, 0] = 1
+    repository.publish(job["id"], owner, parsed, chunks, vectors)
+    chapters = repository.chapters(doc["id"])
+    scope = {
+        "documents": [
+            {
+                "document_id": doc["id"],
+                "parse_version": chapters["parse_version"],
+                "chapter_id": chapters["items"][0]["id"],
+            }
+        ]
+    }
+    good, hidden = [
+        {"document_id": doc["id"], "parse_version": block.parse_version, "block_id": block.id}
+        for block in parsed.blocks
+        if block.kind == "paragraph"
+    ]
+    prior = [good, {**good, "quote": "伪造"}, hidden, {**good, "parse_version": uuid4()}]
+    [first] = revalidate_evidence(repository, scope, prior)
+    [second] = revalidate_evidence(repository, scope, [first])
+    assert first["block_id"] == str(good["block_id"]) and first["text"] == "原文一可查。"
+    assert first["evidence_id"] != second["evidence_id"]
 
 
 def test_sections_are_interleaved_and_relevant_paragraph_comes_first(repository, tmp_path):

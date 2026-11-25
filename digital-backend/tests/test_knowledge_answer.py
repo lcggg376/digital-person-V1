@@ -470,3 +470,33 @@ def test_retrieval_and_upstream_errors_are_not_replaced_by_general_answer(monkey
     mimo.call = failed_model
     with pytest.raises(DemoError, match="模型不可用"):
         asyncio.run(answer.answer(mimo, repo, "问题", [], {}))
+
+
+@pytest.mark.parametrize("keyword_works", [True, False])
+def test_vector_failure_only_suggests_keyword_when_scoped_search_works(
+    monkeypatch, caplog, keyword_works
+):
+    def missing_model(query):
+        raise ValueError("private application data")
+
+    monkeypatch.setattr(answer, "_vectorize", missing_model)
+    repo, scope, turn_id = Repository(), {"documents": []}, uuid4()
+    keyword_scopes = []
+
+    def search(query, vector, requested_scope, *, mode, limit):
+        assert mode == "keyword"
+        keyword_scopes.append(requested_scope)
+        if not keyword_works:
+            raise DemoError("KNOWLEDGE_STORAGE", "数据库不可用", 503, True)
+        return []
+
+    repo.search_hybrid = search
+    mimo = Mimo([])
+    with caplog.at_level("INFO"), pytest.raises(DemoError) as error:
+        asyncio.run(answer.answer(mimo, repo, "私有问题", [], scope, turn_id=turn_id))
+    assert keyword_scopes == [scope]
+    assert error.value.code == "KNOWLEDGE_VECTOR_UNAVAILABLE"
+    assert ("关键词" in error.value.message) is keyword_works
+    assert str(turn_id) in caplog.text and "KNOWLEDGE_VECTOR_UNAVAILABLE" in caplog.text
+    assert "私有问题" not in caplog.text and "private application data" not in caplog.text
+    assert not mimo.calls

@@ -18,6 +18,91 @@ import 'package:material_ui/material_ui.dart';
 import 'demo_controller_test.dart' as fixture;
 
 void main() {
+  testWidgets(
+    'exact references keep independent positions and recheck on open',
+    (tester) async {
+      var unavailable = false;
+      var previewRequests = 0;
+      final library = LibraryController(
+        api: 'http://localhost',
+        client: MockClient((request) async {
+          if (request.method == 'GET') {
+            expect(request.url.queryParameters['blockId'], 'block');
+            expect(request.url.queryParameters['parseVersion'], 'version');
+            previewRequests++;
+            return http.Response(
+              jsonEncode({
+                'error': {'message': '版本已失效'},
+              }),
+              409,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (unavailable) return http.Response('{}', 503);
+          final submitted = jsonDecode(request.body)['sources'] as List;
+          return http.Response(
+            jsonEncode({
+              'items': [
+                for (final source in submitted)
+                  {
+                    'document_id': source['document_id'],
+                    'parse_version': source['parse_version'],
+                    'block_id': source['block_id'],
+                    'status': source['start_offset'] == 0
+                        ? 'available'
+                        : 'invalid_location',
+                    'display_name': '新名称',
+                  },
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }),
+      );
+      final sources = [
+        for (final offset in [0, 10])
+          <String, dynamic>{
+            'document_id': 'document',
+            'parse_version': 'version',
+            'block_id': 'block',
+            'start_offset': offset,
+            'end_offset': offset + 2,
+            'locator': {'paragraph': 2},
+          },
+      ];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SourceReferences(library: library, sources: sources),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      TextButton button(String label) =>
+          tester.widget<TextButton>(find.widgetWithText(TextButton, label));
+      expect(button('《新名称》 第 2 段').onPressed, isNotNull);
+      expect(button('《新名称》 第 2 段 · 原出处已失效').onPressed, isNull);
+      unavailable = true;
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump();
+      expect(find.textContaining('来源暂不可确认'), findsNWidgets(2));
+      unavailable = false;
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump();
+      await tester.tap(find.text('《新名称》 第 2 段'));
+      await tester.pumpAndSettle();
+      expect(find.text('原出处已失效'), findsOneWidget);
+      expect(previewRequests, 1);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+      expect(find.text('《新名称》 第 2 段'), findsNothing);
+      expect(find.text('《新名称》 第 2 段 · 原出处已失效'), findsNWidgets(2));
+      await tester.pumpWidget(const SizedBox.shrink());
+      library.dispose();
+    },
+  );
+
   testWidgets('renaming sources to the same name distinguishes old citations', (
     tester,
   ) async {
@@ -84,6 +169,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('《讲义》 第 1 段'), findsOneWidget);
     expect(find.textContaining('《笔记》 第 1 段'), findsOneWidget);
+    expect(find.textContaining('旧出处待核对'), findsNWidgets(2));
     collision = true;
     await tester.pump(const Duration(seconds: 5));
     await tester.pump();
@@ -330,8 +416,11 @@ void main() {
     deleted = true;
     await tester.pump(const Duration(seconds: 5));
     await tester.pump();
-    expect(find.textContaining('《新名字.pdf》'), findsNothing);
-    expect(find.textContaining('来源已删除；来源已删除'), findsOneWidget);
+    expect(
+      find.textContaining('《新名字.pdf》 第 12 页 解析文本块 4 · 来源已删除'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('正文块 1 · 来源已删除'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     final requestsAtDispose = requests;
     await tester.pump(const Duration(seconds: 10));

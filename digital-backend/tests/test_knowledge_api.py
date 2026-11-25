@@ -2,12 +2,15 @@ from dataclasses import replace
 from io import BytesIO
 from uuid import uuid4
 
+import numpy as np
 from fastapi.testclient import TestClient
 from test_knowledge_repository import repository as repository
 
 from app.knowledge import api
 from app.knowledge.api import KnowledgeService
+from app.knowledge.embedding import DIMENSIONS, make_chunks
 from app.knowledge.files import KnowledgeFiles
+from app.knowledge.parsing import parse_document
 from app.knowledge.worker import DocumentWorker
 from app.main import create_app
 
@@ -113,6 +116,74 @@ def test_source_name_collision_reflects_rename_outside_requested_batch(repositor
     repository.delete(first)
     assert status(second)["name_collision"] is False
     assert status(first)["status"] == "deleted"
+
+
+def test_exact_source_status_checks_each_original_position_and_guards_preview(repository, tmp_path):
+    application = create_app()
+    application.state.knowledge_service = KnowledgeService(repository, KnowledgeFiles(tmp_path))
+    client = TestClient(application)
+    base = "/api/v1/knowledge"
+    first = repository.import_document(uuid4(), "讲义.md", "markdown", 10, "a" * 64)["id"]
+    path = tmp_path / "讲义.md"
+    path.write_text("# 范围\n\n保留正文。", encoding="utf-8")
+    owner, version = uuid4(), uuid4()
+    job = repository.claim(owner)
+    result = parse_document(path, "markdown", first, version)
+    chunks = make_chunks(result.blocks)
+    vectors = np.zeros((len(chunks), DIMENSIONS), dtype=np.float32)
+    vectors[:, 0] = 1
+    repository.publish(job["id"], owner, result, chunks, vectors)
+    block = result.blocks[-1]
+    repository.update_metadata(first, {"display_name": "改名讲义"})
+    second = repository.import_document(uuid4(), "讲义.md", "markdown", 10, "b" * 64)["id"]
+    repository.update_metadata(second, {"display_name": "改名讲义"})
+    deleted = repository.import_document(uuid4(), "删.md", "markdown", 10, "c" * 64)["id"]
+    repository.delete(deleted)
+    source = {
+        "document_id": str(first),
+        "parse_version": str(version),
+        "block_id": str(block.id),
+        "locator": block.locator.model_dump(mode="json", exclude_none=True),
+        "start_offset": 0,
+        "end_offset": 2,
+        "quote": "保留",
+    }
+    payload = [
+        source,
+        {**source, "quote": "正文"},
+        {**source, "locator": {"block": 3}},
+        {**source, "parse_version": str(uuid4())},
+        {**source, "block_id": str(uuid4())},
+        {**source, "document_id": str(second)},
+        {**source, "document_id": str(deleted)},
+        {**source, "document_id": str(uuid4())},
+    ]
+    response = client.post(base + "/sources/status", json={"sources": payload})
+    assert response.status_code == 200, response.text
+    items = response.json()["items"]
+    assert [item["status"] for item in items] == [
+        "available",
+        "invalid_location",
+        "invalid_location",
+        "version_changed",
+        "invalid_location",
+        "not_ready",
+        "deleted",
+        "missing",
+    ]
+    assert items[0]["display_name"] == "改名讲义"
+    assert items[0]["name_collision"] is True
+    for item, expected in zip(items, payload, strict=True):
+        fields = ("document_id", "parse_version", "block_id")
+        assert [item[key] for key in fields] == [expected[key] for key in fields]
+        assert "text" not in item and "quote" not in item
+
+    preview = base + f"/documents/{first}/content"
+    params = {"blockId": str(block.id), "parseVersion": str(version)}
+    assert client.get(preview, params=params).json()["items"][0]["text"] == "保留正文。"
+    assert client.get(preview, params={**params, "parseVersion": str(uuid4())}).status_code == 409
+    repository.delete(first)
+    assert client.get(preview, params=params).status_code == 404
 
 
 def test_invalid_file_and_body_budget_are_rejected_with_safe_errors(repository, tmp_path):

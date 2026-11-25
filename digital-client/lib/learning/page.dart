@@ -6,7 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:uuid/uuid.dart';
 
 import '../library/controller.dart';
-import '../library/source_location.dart';
+import '../library/source_answer.dart';
 import '../demo_controller.dart';
 
 class LearningRequestException implements Exception {
@@ -657,63 +657,14 @@ class _LearningPageState extends State<LearningPage> {
         : value is Map
         ? [value]
         : <Map>[];
-    return Wrap(
-      children: [
+    return SourceReferences(
+      library: widget.library,
+      sources: [
         for (final source in entries)
-          TextButton.icon(
-            onPressed:
-                record?['source_available'] == false ||
-                    source['block_id'] == null
-                ? null
-                : () async {
-                    final document =
-                        source['document_id'] ?? record?['document_id'];
-                    final block = source['block_id'];
-                    final future = widget.library.request(
-                      'GET',
-                      'documents/$document/content',
-                      query: {'blockId': block, 'limit': 1},
-                    );
-                    await showDialog<void>(
-                      context: context,
-                      builder: (context) => AlertDialog(
-                        title: const Text('资料原文'),
-                        content: FutureBuilder<Map<String, dynamic>>(
-                          future: future,
-                          builder: (context, snapshot) {
-                            if (snapshot.hasError)
-                              return Text('${snapshot.error}');
-                            if (!snapshot.hasData)
-                              return const LinearProgressIndicator();
-                            final items =
-                                snapshot.data!['items'] as List? ?? [];
-                            return SingleChildScrollView(
-                              child: SelectableText(
-                                items.isEmpty
-                                    ? '来源已失效'
-                                    : '${items.first['text']}',
-                              ),
-                            );
-                          },
-                        ),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(context),
-                            child: const Text('关闭'),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-            icon: const Icon(Icons.source_outlined),
-            label: Text(
-              record?['source_available'] == false
-                  ? '来源已失效'
-                  : source['locator'] is Map
-                  ? sourceLocation(Map<String, dynamic>.from(source['locator']))
-                  : '查看原文',
-            ),
-          ),
+          {
+            ...Map<String, dynamic>.from(source),
+            if (record?['source_available'] == false) 'available': false,
+          },
       ],
     );
   }

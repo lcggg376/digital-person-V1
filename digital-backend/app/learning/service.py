@@ -9,7 +9,7 @@ from uuid import UUID, uuid4, uuid5
 from starlette.concurrency import run_in_threadpool as background
 
 from app.demo import DemoError
-from app.learning import generation
+from app.learning import generation, whole_document
 
 PROMPT = "你现在对这部分已经会什么？"
 RATINGS = {"mastered": "已掌握", "not-mastered": "未掌握", "unclear": "模糊"}
@@ -189,7 +189,7 @@ def _source_status(value, record):
     if isinstance(value, dict):
         if {"document_id", "parse_version", "block_id", "display_name", "locator"} <= value.keys():
             value["display_name"] = record["document_name"]
-            value["available"] = record["source_available"]
+            value.setdefault("available", record["source_available"])
         for child in value.values():
             _source_status(child, record)
     elif isinstance(value, list):
@@ -201,6 +201,18 @@ def _record_public(record):
     if record is None:
         return None
     record = deepcopy(record)
+    if record.get("workflow") == "whole_document":
+        state = record["state"]
+        if plan := state.get("plan"):
+            for item in plan["readings"]:
+                item.pop("source", None)
+        if assessment := state.get("assessment"):
+            assessment["questions"] = [
+                {key: question[key] for key in ("id", "type", "topic", "text")}
+                for question in assessment["questions"]
+            ]
+        _source_status(state, record)
+        return record
     finished = record["status"] != "active"
     for stage in record["state"]["stages"]:
         assessment = stage.get("assessment")
@@ -251,6 +263,9 @@ class LearningService:
 
     async def record(self, record_id):
         return _record_public(await background(self.store.get, record_id))
+
+    async def open_whole_document(self, scope):
+        return _reply(await background(self.store.open_whole_document, scope))
 
     async def prepare(self, scope):
         target = await background(self.store.resolve_scope, scope)
@@ -441,11 +456,16 @@ class LearningService:
         if previous:
             replay = (
                 self._replay_message(previous, operation_id, action, inputs)
-                if previous["source_available"]
+                if previous["source_available"] and previous.get("workflow") != "whole_document"
                 else None
             )
             return _reply(previous, replay)
         record = await background(self.store.get, record_id)
+        workflow = record.get("workflow", "guided")
+        if action.startswith("document-") != (workflow == "whole_document"):
+            raise problem("此操作不适用于当前学习记录", status=422)
+        if workflow == "whole_document":
+            return await self._whole_document(record, revision, operation_id, action, inputs)
         waiting = self._matches_pending(record, operation_id, action)
         if not waiting and action == "end" and record["revision"] == revision + 1:
             current = _current(record)
@@ -473,6 +493,84 @@ class LearningService:
             raise
         finally:
             self.registry.unregister(token)
+
+    async def _whole_document(self, record, revision, operation_id, action, inputs):
+        if record["revision"] != revision or record["status"] != "active":
+            raise problem("学习进度已更新，请刷新后重试", "LEARNING_CONFLICT")
+        scope = scope_for(record)
+        token = self.registry.register(scope, asyncio.current_task(), learning_id=record["id"])
+        try:
+            async with self.registry.guard(token):
+                await background(self.store.resolve_scope, scope, workflow="whole_document")
+            async with asyncio.timeout(180):
+                return await self._whole_document_action(
+                    record, operation_id, action, inputs, scope, token
+                )
+        except TimeoutError:
+            raise problem("整份资料学习操作超时，请重试", "UPSTREAM_TIMEOUT", 504) from None
+        except asyncio.CancelledError:
+            if token.learning_deleted:
+                raise problem("学习记录已删除", "LEARNING_NOT_FOUND", 404) from None
+            if token.invalid:
+                raise problem("所选资料已删除，请重新选择", "SCOPE_INVALID") from None
+            raise
+        finally:
+            self.registry.unregister(token)
+
+    async def _whole_document_action(self, record, operation_id, action, inputs, scope, token):
+        state = record["state"]
+        if action == "document-answer":
+            return await self._whole_document_answer(record, operation_id, inputs, token)
+        field = {
+            "document-summary": "summary",
+            "document-plan": "plan",
+            "document-assessment": "assessment",
+        }[action]
+        if field in state:
+            return _reply(record)
+        if field == "assessment" and "plan" not in state:
+            raise problem("请先生成学习规划，再开始考核", "LEARNING_PLAN_REQUIRED")
+        batches, coverage = await background(whole_document.read_material, self.repository, scope)
+        anchors = []
+        if field == "summary":
+            outcome = await whole_document.summarize(self.mimo, batches, coverage)
+        elif field == "plan":
+            outcome, anchors = await whole_document.plan(
+                self.mimo, batches, coverage, inputs.get("text") or ""
+            )
+        else:
+            questions = await whole_document.assess(self.mimo, batches, state["plan"])
+            anchors = [source for question in questions for source in question["sources"]]
+            outcome = {"questions": questions, "results": {}}
+
+        def update(saved):
+            saved[field] = outcome
+
+        return _reply(await self._save(record, operation_id, token, update, anchors=anchors))
+
+    async def _whole_document_answer(self, record, operation_id, inputs, token):
+        assessment = record["state"].get("assessment")
+        if assessment is None:
+            raise problem("请先生成整份资料题组")
+        question_id = str(inputs.get("question_id"))
+        question = next(
+            (item for item in assessment["questions"] if item["id"] == question_id), None
+        )
+        if question is None:
+            raise problem("题目不属于当前题组")
+        if question_id in assessment["results"]:
+            return _reply(record)
+        answer = (inputs.get("text") or "").strip()
+        if not answer:
+            raise problem("请输入答案", status=422)
+        anchors = question["sources"]
+        await background(self.store.validate_anchors, anchors)
+        result = await whole_document.grade(self.mimo, question, answer)
+
+        def update(saved):
+            saved["assessment"]["results"][question_id] = result
+
+        return _reply(await self._save(record, operation_id, token, update, anchors=anchors))
 
     @staticmethod
     def _matches_pending(record, operation_id, action):
@@ -746,6 +844,7 @@ class LearningService:
         question = _question(assessment)
         if question is None or question["id"] != question_id:
             raise problem("当前题目已改变，请刷新后重试")
+        anchors = []
         if action == "skip":
             result = {"status": "skipped", "rating": "未作答"}
         else:
@@ -755,6 +854,9 @@ class LearningService:
             pending = assessment.get("pending_answer")
             if pending and pending["answer"] != text:
                 raise problem("这道题已有待处理的答案，请重试原答案或跳过")
+            if question["basis"] == "source":
+                anchors = [{**question["source"], "quote": question["quote"]}]
+                await background(self.store.validate_anchors, anchors)
             if not pending:
 
                 def save_pending(state):
@@ -766,7 +868,11 @@ class LearningService:
                     }
 
                 record = await self._save(
-                    record, uuid5(operation_id, "pending-answer"), token, save_pending
+                    record,
+                    uuid5(operation_id, "pending-answer"),
+                    token,
+                    save_pending,
+                    anchors=anchors,
                 )
             result = {
                 **await generation.feedback(self.mimo, question, text),
@@ -784,7 +890,7 @@ class LearningService:
                 stage_record["review_points"] = _review_points(stage_record, active)
             state["phase"] = "results" if active["position"] == 5 else "assessment"
 
-        updated = await self._save(record, operation_id, token, update)
+        updated = await self._save(record, operation_id, token, update, anchors=anchors)
         latest = _stage_or_error(updated["state"], stage["id"])["assessment"]
         spoken = (
             _result_message(result) if action == "answer" else _question_message(_question(latest))

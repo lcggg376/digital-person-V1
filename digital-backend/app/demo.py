@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import io
+import logging
 import wave
 from contextlib import suppress
 from dataclasses import dataclass
@@ -73,6 +74,7 @@ class ScopedChatResponse(JSONResponse):
         self.active, self.conversation_id = active, conversation_id
 
     async def __call__(self, scope, receive, send):
+        delivery = "delivery_failed"
         try:
             async with self.registry.lock:
                 if self.token.invalid:
@@ -86,12 +88,21 @@ class ScopedChatResponse(JSONResponse):
                 async with asyncio.timeout(5):
                     if response is self:
                         await super().__call__(scope, receive, send)
+                        delivery = "published"
                     else:
                         await response(scope, receive, send)
+                        delivery = error.code
         finally:
+            log_knowledge_delivery(self.current.turn_id, delivery)
             self.registry.unregister(self.token)
             if self.active.get(self.conversation_id) is self.current:
                 del self.active[self.conversation_id]
+
+
+def log_knowledge_delivery(turn_id, status):
+    logging.getLogger("uvicorn.error.knowledge").info(
+        "knowledge_delivery turn_id=%s state=%s", turn_id, status
+    )
 
 
 class ChatInput(BaseModel):
@@ -271,7 +282,9 @@ async def validate_answer_scope(request, scope):
     return current.repository, scope
 
 
-async def answer_turn(app, request, question, history, scope, retrieval_mode="hybrid"):
+async def answer_turn(
+    app, request, question, history, scope, retrieval_mode="hybrid", turn_id=None
+):
     if scope is None:
         text = await app.state.mimo.chat(question, history)
         return {"assistant_text": text, "speech_text": text}
@@ -279,7 +292,13 @@ async def answer_turn(app, request, question, history, scope, retrieval_mode="hy
 
     current_repository, scope = await validate_answer_scope(request, scope)
     return await answer(
-        app.state.mimo, current_repository, question, history, scope, retrieval_mode
+        app.state.mimo,
+        current_repository,
+        question,
+        history,
+        scope,
+        retrieval_mode,
+        turn_id=turn_id,
     )
 
 
@@ -308,7 +327,13 @@ async def respond(body: ChatInput, request: Request):
         body.turn_id,
         asyncio.create_task(
             answer_turn(
-                request.app, request, body.user_text, body.history, scope, body.retrieval_mode
+                request.app,
+                request,
+                body.user_text,
+                body.history,
+                scope,
+                body.retrieval_mode,
+                body.turn_id,
             )
         ),
         scoped=token is not None,
@@ -336,9 +361,16 @@ async def respond(body: ChatInput, request: Request):
         return response
     except asyncio.CancelledError:
         if token is not None and token.invalid:
+            log_knowledge_delivery(body.turn_id, "SCOPE_INVALID")
             raise DemoError("SCOPE_INVALID", "所选资料已删除，请重新选择", 409) from None
         if current.cancelled:
+            if token is not None:
+                log_knowledge_delivery(body.turn_id, "TURN_CANCELLED")
             raise DemoError("TURN_CANCELLED", "本次文字请求已取消", 409) from None
+        raise
+    except DemoError as error:
+        if token is not None:
+            log_knowledge_delivery(body.turn_id, error.code)
         raise
     finally:
         if token is not None and not response_owns_cleanup:

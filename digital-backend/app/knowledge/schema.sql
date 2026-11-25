@@ -24,6 +24,13 @@ CREATE TABLE IF NOT EXISTS ingestion_jobs (
     UNIQUE(document_id,generation)
 );
 CREATE INDEX IF NOT EXISTS ingestion_jobs_queue ON ingestion_jobs(created_at) WHERE status='queued';
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS stage_started_at TIMESTAMPTZ;
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS stage_ms JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS block_count INTEGER;
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS chunk_count INTEGER;
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS warning_count INTEGER;
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS warnings JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS diagnostic_code TEXT;
 CREATE TABLE IF NOT EXISTS import_requests (
     request_id UUID PRIMARY KEY, sha256 TEXT NOT NULL, format TEXT NOT NULL,
     document_id UUID NOT NULL REFERENCES documents(id), job_id UUID NOT NULL REFERENCES ingestion_jobs(id)
@@ -147,8 +154,11 @@ CREATE TABLE IF NOT EXISTS learning_records (
             AND document_name IS NOT NULL AND (chapter_id IS NULL)=(chapter_name IS NULL))
     )
 );
-CREATE UNIQUE INDEX IF NOT EXISTS learning_active_document
-    ON learning_records(document_id) WHERE status='active' AND chapter_id IS NULL;
+ALTER TABLE learning_records ADD COLUMN IF NOT EXISTS workflow TEXT NOT NULL DEFAULT 'guided'
+    CHECK (workflow IN ('guided','whole_document'));
+CREATE UNIQUE INDEX IF NOT EXISTS learning_active_document_workflow
+    ON learning_records(document_id,workflow) WHERE status='active' AND chapter_id IS NULL;
+DROP INDEX IF EXISTS learning_active_document;
 CREATE UNIQUE INDEX IF NOT EXISTS learning_active_chapter
     ON learning_records(document_id,chapter_id) WHERE status='active' AND chapter_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS learning_history

@@ -30,6 +30,10 @@ Action = Literal[
     "remove-stages",
     "propose-stage-edit",
     "confirm-stage-edit",
+    "document-summary",
+    "document-plan",
+    "document-assessment",
+    "document-answer",
 ]
 
 
@@ -49,6 +53,10 @@ class PlanInput(Input):
     draft_id: UUID | None = None
     instruction: str | None = Field(default=None, min_length=1, max_length=1500)
     request_id: UUID | None = None
+
+
+class WholeDocumentInput(Input):
+    scope: Scope
 
 
 class Confirmation(Input):
@@ -124,12 +132,19 @@ async def records(
     chapter_id: UUID | None = None,
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=20, ge=1, le=100),
+    workflow: Literal["guided", "whole_document"] = "guided",
 ):
     service = await learning_service_for(request)
-    values = {"document_id": document_id, "offset": offset, "limit": limit}
+    values = {"document_id": document_id, "offset": offset, "limit": limit, "workflow": workflow}
     if chapter_id is not None or "chapter_id" in request.query_params:
         values["chapter_id"] = chapter_id
     return await service.records(**values)
+
+
+@router.post("/whole-documents")
+async def open_whole_document(values: WholeDocumentInput, request: Request):
+    service = await learning_service_for(request)
+    return await service.open_whole_document(values.scope.model_dump(mode="json"))
 
 
 @router.get("/records/{record_id}")

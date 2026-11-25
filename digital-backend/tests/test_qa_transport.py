@@ -42,8 +42,8 @@ def test_scoped_http_uses_shared_answer_and_preserves_citations(monkeypatch):
     scope = {"documents": [{"document_id": document, "parse_version": version}]}
     received = []
 
-    async def answer(mimo, repo, question, history, requested_scope, retrieval_mode):
-        received.append((repo, question, requested_scope, retrieval_mode))
+    async def answer(mimo, repo, question, history, requested_scope, retrieval_mode, *, turn_id):
+        received.append((repo, question, requested_scope, retrieval_mode, turn_id))
         return {
             "assistant_text": "结论（《讲义》第 1 页第 1 段）",
             "speech_text": "结论",
@@ -68,6 +68,7 @@ def test_scoped_http_uses_shared_answer_and_preserves_citations(monkeypatch):
         assert received[0][0] is repository
         assert received[0][2]["documents"][0]["document_id"] == document
         assert received[0][3] == "keyword"
+        assert received[0][4] == UUID(body["turn_id"])
         body["retrieval_mode"] = "unknown"
         assert client.post("/api/v1/chat/respond", json=body).status_code == 422
         body["retrieval_mode"] = "hybrid"
@@ -101,8 +102,8 @@ def test_voice_and_text_share_scope_and_speech_omits_citation(monkeypatch):
         spoken.append(text)
         return audio
 
-    async def answer(mimo, repo, question, history, scope, retrieval_mode):
-        calls.append((question, scope, retrieval_mode))
+    async def answer(mimo, repo, question, history, scope, retrieval_mode, *, turn_id):
+        calls.append((question, scope, retrieval_mode, turn_id))
         return {
             "assistant_text": "结论（《讲义》第 1 页第 1 段）",
             "speech_text": "结论",
@@ -140,3 +141,4 @@ def test_voice_and_text_share_scope_and_speech_omits_citation(monkeypatch):
         assert calls[0][0] == "请解释"
         assert calls[0][1]["documents"][0]["document_id"] == document
         assert calls[0][2] == "vector"
+        assert calls[0][3] == UUID(turn)

@@ -1,0 +1,34 @@
+{
+  "version": "2026-11-25-v1",
+  "k": 10,
+  "samples": {
+    "expenses": {"file": "monthly-expenses.md", "format": "markdown", "sha256": "b9bd9837bcd78a29e822260af47f0ce449224e3dc4d4d62a12573df28cdf2a5a"},
+    "inventory": {"file": "inventory.html", "format": "html", "sha256": "86d9d4d6e12c44ccec4041431f96e3909f6eb513fba83027f29e36105a61704a"},
+    "old-rule": {"file": "old-stock-rule.docx", "format": "docx", "sha256": "4c107f7212ea6cecc6269a63f5f403a7219adb5c04d225437471e5ad34a3c2d2"},
+    "current-rule": {"file": "current-stock-rule.pdf", "format": "pdf", "sha256": "0f3f881dbbb769f5fa6b20236535e13df87222e771c275cbf719c0891a838437"}
+  },
+  "anchors": {
+    "sumif-parameters": {"sample": "expenses", "locator": {"block": 3, "line": 5}, "quote": "条件范围、条件和求和范围"},
+    "sumif-formula": {"sample": "expenses", "locator": {"block": 5, "line": 9}, "quote": "=SUMIF(A2:A10,\"餐饮\",C2:C10)"},
+    "dynamic-condition": {"sample": "expenses", "locator": {"block": 7, "line": 13}, "quote": "更改 D2 的类别会自动重算对应金额"},
+    "review": {"sample": "expenses", "locator": {"block": 9, "line": 17}, "quote": "复核合计和分类明细。抽查至少三条原始消费记录"},
+    "mismatch": {"sample": "expenses", "locator": {"block": 10, "line": 19}, "quote": "先检查类别末尾是否有空格"},
+    "table-header-in": {"sample": "inventory", "locator": {"block": 2}, "quote": "步骤 | 字段 | 说明\n入库 | 批次号 | 记录可追溯批次"},
+    "table-header-out": {"sample": "inventory", "locator": {"block": 2}, "quote": "出库 | 盘点差 | 发现差异时暂停出库"},
+    "old-threshold": {"sample": "old-rule", "locator": {"block": 2, "paragraph": 2}, "quote": "低于五件时发起补货"},
+    "current-threshold": {"sample": "current-rule", "locator": {"page": 1, "block": 1}, "quote": "低于八件时发起补货"}
+  },
+  "cases": [
+    {"id": "formula", "group": "公式", "question": "只根据资料，汇总餐饮支出的 SUMIF 公式怎么写？", "scope": [{"sample": "expenses", "chapter": "分类求和"}], "expected": "answered", "required": [["sumif-formula"]]},
+    {"id": "parameters", "group": "短词", "question": "SUMIF 的三个参数是什么？", "scope": [{"sample": "expenses"}], "expected": "answered", "required": [["sumif-parameters"]]},
+    {"id": "paraphrase", "group": "同义改写", "question": "总账对不上，第一步要排除哪个字符问题？", "scope": [{"sample": "expenses", "chapter": "发布复核"}], "expected": "answered", "required": [["mismatch"]]},
+    {"id": "follow-up", "group": "指代追问", "question": "它变了会发生什么？", "history": [{"role": "user", "content": "我把可变的分类条件放在单元格 D2。"}], "scope": [{"sample": "expenses", "chapter": "可变条件"}], "expected": "answered", "required": [["dynamic-condition"]]},
+    {"id": "two-parts", "group": "跨段", "question": "只根据资料，D2 类别变化有什么作用，报表发布前又要复核什么？", "scope": [{"sample": "expenses"}], "expected": "answered", "required": [["dynamic-condition"], ["review"]]},
+    {"id": "thresholds", "group": "多资料冲突", "question": "仅依据资料，请分别说出新旧规程的库存补货阈值。", "scope": [{"sample": "old-rule"}, {"sample": "current-rule"}], "expected": "answered", "required": [["old-threshold"], ["current-threshold"]]},
+    {"id": "table", "group": "表头跨行", "question": "库存操作表的说明列写了什么？给出至少一项对应的操作。", "scope": [{"sample": "inventory"}], "expected": "answered", "required": [["table-header-in", "table-header-out"]]},
+    {"id": "partial", "group": "部分依据", "question": "只根据资料，盘点有差异时要怎么办，且要向哪位同事报告？", "scope": [{"sample": "inventory"}], "expected": "partial", "required": [["table-header-out"]]},
+    {"id": "similar-words", "group": "材料未覆盖", "question": "只根据资料，汇总餐饮支出的 SUMIF 公式怎么写？", "scope": [{"sample": "inventory"}], "expected": "uncovered", "required": []},
+    {"id": "clarify", "group": "澄清", "question": "它是什么？", "scope": [{"sample": "expenses"}], "expected": "clarification", "required": []},
+    {"id": "deleted-scope", "group": "范围失效", "question": "库存低于多少件发起补货？", "scope": [{"sample": "current-rule"}], "delete_before": "current-rule", "expected": "scope_invalid", "required": []}
+  ]
+}
