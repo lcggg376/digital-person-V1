@@ -1,5 +1,9 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
+import '../demo_controller.dart';
+import '../learning/feedback_speech.dart';
 import '../learning/page.dart';
 import 'controller.dart';
 import 'source_answer.dart';
@@ -30,11 +34,13 @@ class LearningProgressPage extends StatefulWidget {
     required this.library,
     this.documentId,
     this.onResume,
+    this.feedbackAudio,
   });
 
   final LibraryController library;
   final String? documentId;
   final ResumeWholeDocument? onResume;
+  final DemoController? feedbackAudio;
 
   @override
   State<LearningProgressPage> createState() => _LearningProgressPageState();
@@ -92,8 +98,11 @@ class _LearningProgressPageState extends State<LearningProgressPage> {
   Future<void> _record(String recordId) async {
     final changed = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
-        builder: (_) =>
-            LearningRoundHistory(library: widget.library, recordId: recordId),
+        builder: (_) => LearningRoundHistory(
+          library: widget.library,
+          recordId: recordId,
+          feedbackAudio: widget.feedbackAudio,
+        ),
       ),
     );
     if (changed == true && mounted) _reload();
@@ -285,10 +294,12 @@ class LearningRoundHistory extends StatefulWidget {
     super.key,
     required this.library,
     required this.recordId,
+    this.feedbackAudio,
   });
 
   final LibraryController library;
   final String recordId;
+  final DemoController? feedbackAudio;
 
   @override
   State<LearningRoundHistory> createState() => _LearningRoundHistoryState();
@@ -297,6 +308,8 @@ class LearningRoundHistory extends StatefulWidget {
 class _LearningRoundHistoryState extends State<LearningRoundHistory> {
   late Future<Map<String, dynamic>> _record;
   bool _working = false;
+  int? _playbackEpoch;
+  Object? _spokenQuestion;
 
   @override
   void initState() {
@@ -309,6 +322,19 @@ class _LearningRoundHistoryState extends State<LearningRoundHistory> {
     'records/${widget.recordId}',
     query: {'history': true},
   );
+
+  @override
+  void dispose() {
+    unawaited(_stopSpeech());
+    super.dispose();
+  }
+
+  Future<void> _stopSpeech() async {
+    final audio = widget.feedbackAudio;
+    final owned = audio != null && audio.epoch == _playbackEpoch;
+    _playbackEpoch = null;
+    if (owned && audio.busy) await audio.stop();
+  }
 
   Future<void> _delete() async {
     final confirmed = await showDialog<bool>(
@@ -331,6 +357,7 @@ class _LearningRoundHistoryState extends State<LearningRoundHistory> {
     if (confirmed != true || !mounted) return;
     setState(() => _working = true);
     try {
+      await _stopSpeech();
       await widget.library.learningRequest(
         'DELETE',
         'records/${widget.recordId}',
@@ -346,60 +373,66 @@ class _LearningRoundHistoryState extends State<LearningRoundHistory> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('本轮学习记录')),
-    body: FutureBuilder<Map<String, dynamic>>(
-      future: _record,
-      builder: (context, snapshot) {
-        if (snapshot.hasError) {
-          return Center(
-            child: TextButton(
-              onPressed: () => setState(() => _record = _load()),
-              child: Text('${snapshot.error} · 重试'),
-            ),
-          );
-        }
-        final record = snapshot.data;
-        if (record == null)
-          return const Center(child: CircularProgressIndicator());
-        final state = record['state'] as Map? ?? const {};
-        final assessment = state['assessment'] as Map? ?? const {};
-        final results = assessment['results'] as Map? ?? const {};
-        final review = state['review'];
-        return ListView(
-          padding: const EdgeInsets.all(16),
-          children: [
-            Text(
-              '${record['document_name'] ?? '资料'}',
-              style: Theme.of(context).textTheme.titleLarge,
-            ),
-            if (record['source_available'] == false) const Text('来源已失效'),
-            if (state['summary'] case {'text': final String summary})
-              SelectableText(summary),
-            for (final item in _items((state['plan'] as Map?)?['readings']))
-              ListTile(
-                title: Text('${item['title'] ?? ''}'),
-                subtitle: Text('${item['text'] ?? item['goal'] ?? ''}'),
+  Widget build(BuildContext context) => PopScope<bool>(
+    onPopInvokedWithResult: (didPop, _) {
+      if (didPop) unawaited(_stopSpeech());
+    },
+    child: Scaffold(
+      appBar: AppBar(title: const Text('本轮学习记录')),
+      body: FutureBuilder<Map<String, dynamic>>(
+        future: _record,
+        builder: (context, snapshot) {
+          if (snapshot.hasError) {
+            return Center(
+              child: TextButton(
+                onPressed: () => setState(() => _record = _load()),
+                child: Text('${snapshot.error} · 重试'),
               ),
-            for (final question in _items(assessment['questions']))
-              _historyQuestion(question, results[question['id']] as Map?),
-            if (review is String) SelectableText(review),
-            if (review is Map) ...[
-              if ((review['text'] ?? review['advice']) case final String advice)
-                SelectableText(advice),
-              SourceReferences(
-                library: widget.library,
-                sources: _items(review['sources']),
-                learning: true,
+            );
+          }
+          final record = snapshot.data;
+          if (record == null)
+            return const Center(child: CircularProgressIndicator());
+          final state = record['state'] as Map? ?? const {};
+          final assessment = state['assessment'] as Map? ?? const {};
+          final results = assessment['results'] as Map? ?? const {};
+          final review = state['review'];
+          return ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              Text(
+                '${record['document_name'] ?? '资料'}',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              if (record['source_available'] == false) const Text('来源已失效'),
+              if (state['summary'] case {'text': final String summary})
+                SelectableText(summary),
+              for (final item in _items((state['plan'] as Map?)?['readings']))
+                ListTile(
+                  title: Text('${item['title'] ?? ''}'),
+                  subtitle: Text('${item['text'] ?? item['goal'] ?? ''}'),
+                ),
+              for (final question in _items(assessment['questions']))
+                _historyQuestion(question, results[question['id']] as Map?),
+              if (review is String) SelectableText(review),
+              if (review is Map) ...[
+                if ((review['text'] ?? review['advice'])
+                    case final String advice)
+                  SelectableText(advice),
+                SourceReferences(
+                  library: widget.library,
+                  sources: _items(review['sources']),
+                  learning: true,
+                ),
+              ],
+              TextButton(
+                onPressed: _working ? null : _delete,
+                child: const Text('删除本次学习记录'),
               ),
             ],
-            TextButton(
-              onPressed: _working ? null : _delete,
-              child: const Text('删除本次学习记录'),
-            ),
-          ],
-        );
-      },
+          );
+        },
+      ),
     ),
   );
 
@@ -423,6 +456,9 @@ class _LearningRoundHistoryState extends State<LearningRoundHistory> {
               SelectableText(reason),
             if (result['reference_answer'] case final String reference)
               SelectableText('参考答案：$reference'),
+            if (widget.feedbackAudio case final DemoController audio)
+              if (savedFeedbackSpeech(result) case final String speech)
+                _replay(audio, question['id'], speech),
             SourceReferences(
               library: widget.library,
               sources: _items(result['sources']),
@@ -433,4 +469,40 @@ class _LearningRoundHistoryState extends State<LearningRoundHistory> {
       ),
     ),
   );
+
+  Widget _replay(DemoController audio, Object? questionId, String speech) =>
+      ListenableBuilder(
+        listenable: audio,
+        builder: (_, _) {
+          final current = _spokenQuestion == questionId;
+          final playing =
+              current && audio.busy && audio.epoch == _playbackEpoch;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextButton.icon(
+                onPressed: playing
+                    ? _stopSpeech
+                    : audio.busy || audio.libraryCleanupPending || _working
+                    ? null
+                    : () {
+                        final before = audio.epoch;
+                        unawaited(audio.readSavedFeedbackInLibrary(speech));
+                        if (audio.epoch != before) {
+                          setState(() {
+                            _playbackEpoch = audio.epoch;
+                            _spokenQuestion = questionId;
+                          });
+                        }
+                      },
+                icon: Icon(playing ? Icons.stop : Icons.volume_up),
+                label: Text(playing ? '停止朗读' : '朗读反馈'),
+              ),
+              if (current && audio.error.isNotEmpty) Text(audio.error),
+              if (playing && audio.subtitle.isNotEmpty)
+                Semantics(liveRegion: true, child: Text(audio.subtitle)),
+            ],
+          );
+        },
+      );
 }

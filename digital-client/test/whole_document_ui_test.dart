@@ -274,6 +274,189 @@ void main() {
     },
   );
 
+  testWidgets('stable retry plays only the first saved feedback', (
+    tester,
+  ) async {
+    final requests = <Map<String, dynamic>>[];
+    final spoken = <String>[];
+    var record = _record(
+      'pending_review',
+      2,
+      exam: {
+        'pending_answer': {
+          'question_id': 'third',
+          'answer': '避免重计',
+          'operation_id': 'original-op',
+        },
+      },
+    );
+    final client = MockClient((request) async {
+      if (request.url.path.endsWith('/speech/render')) {
+        spoken.add((jsonDecode(request.body) as Map)['text'] as String);
+        return fixture.speechResponse(request);
+      }
+      if (request.method == 'GET') return _json(record);
+      final body = Map<String, dynamic>.from(jsonDecode(request.body) as Map);
+      requests.add(body);
+      record = _record(
+        'feedback',
+        3,
+        exam: {
+          'completed': 3,
+          'feedback': {
+            'question_id': 'third',
+            'feedback_id': 'feedback-id',
+            'rating': '答对',
+            'reason': '指出关键风险',
+            'reference_answer': '复核可以避免重计',
+          },
+        },
+      );
+      return _json({
+        'record': record,
+        'assessment_receipt': {
+          'status': 'saved',
+          'auto_play': true,
+          'operation_id': 'original-op',
+          'question_id': 'third',
+          'feedback_id': 'feedback-id',
+        },
+      });
+    });
+    final players = fixture.TestPlayers();
+    final demo = DemoController(
+      client: client,
+      recorder: fixture.TestRecorder(),
+      createPlayer: players.create,
+    );
+    final library = LibraryController(api: 'http://local', client: client);
+    Widget pane() => MaterialApp(
+      home: WholeDocumentLearningPane(
+        library: library,
+        demo: demo,
+        recordId: 'round',
+        writable: true,
+      ),
+    );
+    await tester.pumpWidget(pane());
+    await _settle(tester);
+    expect(spoken, isEmpty);
+    await tester.tap(find.text('重试评阅'));
+    await _settle(tester);
+    expect(requests.single, {
+      'revision': 2,
+      'operation_id': 'original-op',
+      'action': 'document-answer',
+      'question_id': 'third',
+      'text': '避免重计',
+      'retry_pending': true,
+    });
+    expect(spoken, ['评阅结果：答对。理由：指出关键风险。参考答案：复核可以避免重计']);
+    expect(players.plays, 1);
+    players.complete.add(null);
+    await _settle(tester);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpWidget(pane());
+    await _settle(tester);
+    expect(spoken, hasLength(1));
+    expect(find.text('参考答案 · 复核可以避免重计'), findsOneWidget);
+    await tester.tap(find.text('朗读反馈'));
+    await _settle(tester);
+    expect(spoken, hasLength(2));
+    expect(spoken.last, spoken.first);
+    players.complete.add(null);
+    await _settle(tester);
+    await tester.pumpWidget(const SizedBox.shrink());
+    library.dispose();
+    demo.dispose();
+  });
+
+  testWidgets(
+    'assessment dictation fills the current field after completion without submitting',
+    (tester) async {
+      final socket = fixture.TestSocket();
+      final actions = <Map<String, dynamic>>[];
+      final client = MockClient((request) async {
+        if (request.method == 'GET') return _json(_record('question', 2));
+        actions.add(Map<String, dynamic>.from(jsonDecode(request.body) as Map));
+        return _json({'record': _record('question', 2)});
+      });
+      final library = LibraryController(api: 'http://local', client: client);
+      final demo = DemoController(
+        recorder: fixture.TestRecorder(),
+        connect: (_) => socket,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: WholeDocumentLearningPane(
+            library: library,
+            demo: demo,
+            recordId: 'round',
+            writable: true,
+          ),
+        ),
+      );
+      await _settle(tester);
+      final voice = find.text('语音填入作答');
+      await tester.ensureVisible(voice);
+      await tester.tap(voice);
+      await _settle(tester);
+      socket.event(demo, 'session.ready', {
+        'capabilities': [
+          'sentence_cues',
+          'document_qa',
+          'assessment_dictation',
+        ],
+      });
+      await _settle(tester);
+      final start = socket.commands.last;
+      expect(start['event'], 'voice.start');
+      expect(start['payload']['dictation'], {
+        'record_id': 'round',
+        'revision': 2,
+        'question_id': 'third',
+      });
+      expect(start['payload']['history'], isNull);
+      final oldTurn = demo.turn;
+      const transcript = '这题什么意思？';
+      socket.event(demo, 'asr.final', {'text': transcript});
+      await _settle(tester);
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty,
+      );
+      socket.event(demo, 'turn.completed');
+      await _settle(tester);
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        transcript,
+      );
+      expect(demo.messages, isEmpty);
+      expect(actions, isEmpty);
+      expect(
+        socket.commands.where((command) => command['event'] == 'voice.start'),
+        hasLength(1),
+      );
+      socket.event(demo, 'asr.final', {'text': '迟到转写'}, oldTurn);
+      await _settle(tester);
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        transcript,
+      );
+      await tester.enterText(find.byType(TextField), '复核可避免重计');
+      final submit = find.text('提交答案');
+      await tester.ensureVisible(submit);
+      await tester.tap(submit);
+      await _settle(tester);
+      expect(actions.single['text'], '复核可避免重计');
+      expect(actions.single['action'], 'document-answer');
+      await tester.pumpWidget(const SizedBox.shrink());
+      await socket.incoming.close();
+      library.dispose();
+      demo.dispose();
+    },
+  );
+
   testWidgets(
     'mobile recommendation click plays matching first sentence and retains controls on failure',
     (tester) async {

@@ -86,7 +86,12 @@ class ConversationJournal {
     _saveError = hasPendingWrites ? '本页未保存的消息仍待写入' : '';
   }
 
-  Future<void> begin(String id, String text, TurnSource source) {
+  Future<void> begin(
+    String id,
+    String text,
+    TurnSource source, {
+    String? studyRecordId,
+  }) {
     if (_contextChanging) {
       return Future.error(const ConversationConflict('正在保存资料范围，请稍后再提问'));
     }
@@ -103,6 +108,7 @@ class ConversationJournal {
       createdAt: now,
       updatedAt: now,
       scopeEpoch: scopeEpoch,
+      studyRecordId: studyRecordId,
     );
     records.add(record);
     return _queue(record);
@@ -116,6 +122,8 @@ class ConversationJournal {
     List<Map<String, dynamic>>? citations,
     List<Map<String, dynamic>>? segments,
     String? speechText,
+    AnswerStatus? answerStatus,
+    String? historyProof,
   }) {
     final index = records.indexWhere((r) => r.id == id);
     if (index < 0 || records[index].status != GenerationStatus.pending)
@@ -127,6 +135,8 @@ class ConversationJournal {
       citations: citations,
       segments: segments,
       speechText: speechText,
+      answerStatus: answerStatus,
+      historyProof: historyProof,
       at: DateTime.now().millisecondsSinceEpoch,
     );
     records[index] = record;
@@ -227,6 +237,8 @@ class ConversationJournal {
           'role': 'assistant',
           'content': record.assistantText!,
           'turn_id': record.id,
+          if (record.answerStatus != null)
+            'answer_status': record.answerStatus!.wireValue,
         },
     ],
     for (final copy in _localCopies) ...[

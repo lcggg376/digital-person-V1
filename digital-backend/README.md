@@ -29,6 +29,8 @@ Set-Location digital-backend
 配置优先级为环境变量、`.env`、代码默认值。无 `.env` 时也能启动。
 Flutter Web 需要跨域访问时，将 `.env` 的 `DIGITAL_CORS_ORIGINS` 设为实际页面地址的 JSON 数组，例如 `DIGITAL_CORS_ORIGINS=["http://localhost:3000"]`。修改后重启服务。
 
+Agent Harness V3.1 默认使用旧派发。可先在验证环境中将 `DIGITAL_AGENT_SCOPED_QA_ENABLED` 设为 `true`，测试限定资料的文字和桌面语音问答，再用 `DIGITAL_AGENT_STUDY_QA_ENABLED` 独立开启自学追问。将对应开关恢复为 `false` 并重启即可回退新回合。 [验收记录](../docs/poc/agent-harness-v3-1.md)
+
 ## 检查
 
 在 `digital-backend/` 中执行：

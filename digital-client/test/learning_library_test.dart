@@ -5,9 +5,11 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../lib/demo_controller.dart';
 import '../lib/library/controller.dart';
 import '../lib/library/learning_progress.dart';
 import '../lib/library/learning_topics.dart';
+import 'demo_controller_test.dart' as fixture;
 
 http.Response _json(Object data, [int status = 200]) => http.Response(
   jsonEncode(data),
@@ -242,4 +244,92 @@ void main() {
     await tester.pumpAndSettle();
     expect(resumed, [('document', 'latest'), ('document', 'older')]);
   });
+
+  testWidgets(
+    'finished history only replays saved feedback by explicit action',
+    (tester) async {
+      final spoken = <String>[];
+      final client = MockClient((request) async {
+        switch (request.url.path) {
+          case '/api/v1/learning/progress':
+            return _json({
+              'total': 1,
+              'items': [
+                {
+                  'document_id': 'material',
+                  'document_name': '业务讲义',
+                  'record_id': 'round',
+                  'phase': 'completed',
+                  'graded_count': 5,
+                  'can_resume': false,
+                },
+              ],
+            });
+          case '/api/v1/learning/records/round':
+            expect(request.url.queryParameters['history'], 'true');
+            return _json({
+              'id': 'round',
+              'document_name': '业务讲义',
+              'source_available': true,
+              'status': 'finished',
+              'state': {
+                'phase': 'results',
+                'review': {'text': '已生成复习建议'},
+                'assessment': {
+                  'questions': [
+                    {'id': 'q1', 'text': '为什么人工复核？'},
+                  ],
+                  'results': {
+                    'q1': {
+                      'rating': '答对',
+                      'reason': '说明风险',
+                      'reference_answer': '金额异常需要人工复核。',
+                    },
+                  },
+                },
+              },
+            });
+          case '/api/v1/speech/render':
+            spoken.add((jsonDecode(request.body) as Map)['text'] as String);
+            return fixture.speechResponse(request);
+          default:
+            throw StateError(
+              'Unexpected ${request.method} ${request.url.path}',
+            );
+        }
+      });
+      final players = fixture.TestPlayers();
+      final audio = DemoController(
+        client: client,
+        recorder: fixture.TestRecorder(),
+        createPlayer: players.create,
+      )..inLibrary = true;
+      final library = LibraryController(api: 'http://local', client: client);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: LearningProgressPage(library: library, feedbackAudio: audio),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('继续复习'), findsNothing);
+      await tester.tap(find.text('查看本轮'));
+      await tester.pumpAndSettle();
+      expect(find.text('参考答案：金额异常需要人工复核。'), findsOneWidget);
+      expect(spoken, isEmpty);
+      await tester.tap(find.text('朗读反馈'));
+      await tester.runAsync(fixture.flush);
+      await tester.pumpAndSettle();
+      expect(spoken, ['评阅结果：答对。理由：说明风险。参考答案：金额异常需要人工复核。']);
+      expect(players.plays, 1);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.runAsync(fixture.flush);
+      expect(find.text('本轮学习记录'), findsNothing);
+      expect(players.current.active, isFalse);
+      expect(audio.inLibrary, isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+      library.dispose();
+      audio.dispose();
+    },
+  );
 }

@@ -1,5 +1,9 @@
+import asyncio
 import json
+import logging
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from threading import Event
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -116,6 +120,186 @@ def test_v28_open_keeps_prototype_round_and_recovers_the_same_v28_record(reposit
             legacy["id"]: "1",
             current["id"]: "2.8",
         }
+
+
+def test_v31_retry_keeps_original_operation_after_restart_and_never_replays_autoplay(
+    repository, caplog
+):
+    quote = "发现异常先暂停导入，并核对证据后再恢复。"
+    scope = _document(repository, [(None, quote)])
+    topic_id, question_id, submission = str(uuid4()), str(uuid4()), str(uuid4())
+    store = LearningStore(repository)
+    calls = []
+    reviewing, finish = Event(), Event()
+    caplog.set_level(logging.INFO, logger="uvicorn.error.learning")
+
+    class Grader(DeepSeekGrader):
+        async def grade(self, question, answer):
+            calls.append((question["id"], answer))
+            if len(calls) == 1:
+                raise DemoError("UPSTREAM_TIMEOUT", "评阅超时", 504, True)
+            reviewing.set()
+            assert await asyncio.to_thread(finish.wait, 20)
+            return {"rating": "答对", "reason": "覆盖了暂停和核对。", "reference_answer": quote}
+
+        async def request_json(self, *args, **kwargs):
+            return {"supported": [True]}
+
+    def app():
+        application = _app(repository)
+        application.state.learning_service = LearningService(
+            store,
+            application.state.mimo,
+            application.state.qa_registry,
+            grader=Grader(application.state.mimo.settings),
+        )
+        return application
+
+    with TestClient(app()) as client:
+        record = _start(client, scope, rules_version="2.8")
+        source = repository.content(UUID(record["document_id"]))["items"][0]
+        question = {
+            "id": question_id,
+            "type": "业务运用",
+            "topic": "导入",
+            "topic_id": topic_id,
+            "text": "发现异常应怎样处理？",
+            "criterion": quote,
+            "number": 4,
+            "type_order": 1,
+            "sources": [
+                {
+                    **scope["documents"][0],
+                    "block_id": str(source["id"]),
+                    "locator": source["locator"],
+                    "display_name": record["document_name"],
+                    "start_offset": 0,
+                    "end_offset": len(quote),
+                    "quote": quote,
+                }
+            ],
+        }
+        earlier = [
+            {**question, "id": str(uuid4()), "number": number, "type": kind}
+            for number, kind in enumerate(("概念", "取舍权衡", "成本风险"), 1)
+        ]
+        last = {**question, "id": str(uuid4()), "number": 5, "type_order": 2}
+        prior_feedback = {
+            item["id"]: {
+                "rating": "答对",
+                "topic_id": topic_id,
+                "answer": quote,
+                "reference_answer": quote,
+                "reason": "能按规则处置异常。",
+                "sources": item["sources"],
+                "graded_at": "2026-11-25T02:00:00+00:00",
+            }
+            for item in earlier
+        }
+        with repository.transaction() as connection:
+            connection.execute(
+                "UPDATE learning_records SET state=%s WHERE id=%s",
+                [
+                    Jsonb(
+                        {
+                            "phase": "question",
+                            "assessment": {
+                                "current_question_id": question_id,
+                                "questions": [*earlier, question, last],
+                                "results": prior_feedback,
+                            },
+                        }
+                    ),
+                    UUID(record["id"]),
+                ],
+            )
+        request = {"operation": submission, "question_id": question_id, "text": quote}
+        _act(client, record, "document-answer", expect=504, **request)
+        pending_response = _act(client, record, "document-answer", **request)
+        assert pending_response["assessment_receipt"]["auto_play"] is False
+        assert len(calls) == 1
+
+    with TestClient(app()) as restarted, TestClient(app()) as other:
+        path = f"{BASE}/records/{record['id']}"
+        pending = restarted.get(path).json()
+        assert pending["state"]["assessment"]["pending_answer"]["operation_id"] == submission
+        assert pending["state"]["assessment"]["completed"] == 3
+        assert pending["state"]["assessment"]["total"] == 5
+        with ThreadPoolExecutor() as requests:
+            retry = requests.submit(
+                _act, restarted, pending, "document-answer", retry_pending=True, **request
+            )
+            try:
+                assert reviewing.wait(15)
+                parallel = other.get(path).json()
+                duplicate = _act(
+                    other, parallel, "document-answer", question_id=question_id, text=quote
+                )["assessment_receipt"]
+                assert duplicate["status"] == "pending"
+                assert duplicate["operation_id"] == submission
+                assert duplicate["auto_play"] is False
+                parallel_retry = _act(
+                    other, parallel, "document-answer", retry_pending=True, **request
+                )["assessment_receipt"]
+                assert parallel_retry["status"] == "pending"
+                assert parallel_retry["auto_play"] is False
+                assert (
+                    _act(
+                        other,
+                        parallel,
+                        "document-answer",
+                        question_id=question_id,
+                        text="不同的同时提交",
+                        expect=409,
+                    )["error"]["code"]
+                    == "LEARNING_CONFLICT"
+                )
+                assert len(calls) == 2
+            finally:
+                finish.set()
+            response = retry.result()
+        receipt = response["assessment_receipt"]
+        assert receipt["status"] == "saved"
+        assert receipt["operation_id"] == submission
+        assert receipt["auto_play"] is True
+        assert len(calls) == 2
+        saved = restarted.get(path).json()
+        assert saved["state"]["assessment"]["completed"] == 4
+        assert saved["state"]["assessment"]["feedback"]["feedback_id"] == receipt["feedback_id"]
+        assert "assessment_receipt" not in saved
+        replay = _act(restarted, record, "document-answer", **request)
+        assert replay["assessment_receipt"]["status"] == "replayed"
+        assert replay["assessment_receipt"]["auto_play"] is False
+        assert replay["assessment_receipt"]["feedback_id"] == receipt["feedback_id"]
+        assert (
+            _act(
+                restarted,
+                pending,
+                "document-answer",
+                expect=409,
+                retry_pending=True,
+                **{**request, "text": "使用不同答案"},
+            )["error"]["code"]
+            == "LEARNING_CONFLICT"
+        )
+        assert len(calls) == 2
+    diagnostics = [
+        entry.getMessage() for entry in caplog.records if entry.name == "uvicorn.error.learning"
+    ]
+    assert any(
+        f"operation_id={submission} step=attempt" in entry
+        and "elapsed_ms=" in entry
+        and "outcome=saved" in entry
+        for entry in diagnostics
+    )
+    assert all(
+        any(f"outcome={outcome}" in entry for entry in diagnostics)
+        for outcome in ("pending", "replayed", "UPSTREAM_TIMEOUT", "LEARNING_CONFLICT")
+    )
+    assert all(
+        not any(secret in entry for secret in (quote, "不同的同时提交", "评阅超时"))
+        for entry in diagnostics
+    )
 
 
 def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question(repository):

@@ -20,6 +20,14 @@ const _uuid = Uuid();
 
 enum InteractionPhase { idle, listening, processing, speaking, error }
 
+class _AssessmentDictation {
+  _AssessmentDictation(this.scope, this.binding, this.onTranscript);
+
+  final Map<String, dynamic> scope, binding;
+  final ValueChanged<String> onTranscript;
+  String? transcript;
+}
+
 class DemoController extends ChangeNotifier {
   DemoController({
     String? conversationId,
@@ -81,11 +89,19 @@ class DemoController extends ChangeNotifier {
   List<_SpeechCue> _cues = [];
   final List<String> _remainingReadSegments = [];
   int? _learningPlaybackEpoch;
+  int? _libraryFeedbackEpoch;
   dynamic _incomingCues;
   String _incomingSpeechText = '';
   String status = '安静待机', error = '', subtitle = '';
   bool textAutoSpeak = false, audioAvailable = true;
-  String retrievalMode = 'hybrid';
+  String _retrievalMode = 'hybrid';
+  bool _retrievalModeExplicit = false;
+  String get retrievalMode => _retrievalMode;
+  set retrievalMode(String mode) {
+    _retrievalMode = mode;
+    _retrievalModeExplicit = true;
+  }
+
   bool voiceOn = false,
       gated = true,
       busy = false,
@@ -97,6 +113,8 @@ class DemoController extends ChangeNotifier {
   bool _awaitCapture = false;
   bool _supportsDocumentQa = false;
   bool _supportsGuidedLearning = false;
+  bool _supportsAssessmentDictation = false;
+  _AssessmentDictation? _dictation;
   bool _learningVoiceTurn = false;
   Object? _openingVoice;
   int seq = 0, frameSeq = 0, audioSeq = 0, expectedBytes = 0, epoch = 0;
@@ -143,6 +161,10 @@ class DemoController extends ChangeNotifier {
     return InteractionPhase.idle;
   }
 
+  List<Map<String, String>> scopedHarnessHistory() => journal == null
+      ? const []
+      : harnessContext(journal!.records, conversation, journal!.scopeEpoch);
+
   void changed() {
     if (!_closed) notifyListeners();
   }
@@ -175,6 +197,8 @@ class DemoController extends ChangeNotifier {
     List<Map<String, dynamic>>? citations,
     List<Map<String, dynamic>>? segments,
     String? speechText,
+    AnswerStatus? answerStatus,
+    String? historyProof,
   }) async {
     if (id == null) return;
     final question = messages
@@ -190,7 +214,12 @@ class DemoController extends ChangeNotifier {
     if (reason != null) question['generation_error'] = reason;
     if (status == GenerationStatus.completed) {
       question.remove('pending');
-      messages.add({'role': 'assistant', 'content': answer!, 'turn_id': id});
+      messages.add({
+        'role': 'assistant',
+        'content': answer!,
+        'turn_id': id,
+        if (answerStatus != null) 'answer_status': answerStatus.wireValue,
+      });
     }
     await journal?.finish(
       id,
@@ -200,6 +229,8 @@ class DemoController extends ChangeNotifier {
       citations: citations,
       segments: segments,
       speechText: speechText,
+      answerStatus: answerStatus,
+      historyProof: historyProof,
     );
   }
 
@@ -250,6 +281,8 @@ class DemoController extends ChangeNotifier {
     error = '';
     changed();
     final past = history;
+    final scoped = journal?.scope != null;
+    final harnessHistory = scoped ? scopedHarnessHistory() : const [];
     final userMessage = {
       'role': 'user',
       'content': text.trim(),
@@ -277,9 +310,11 @@ class DemoController extends ChangeNotifier {
         'turn_id': requestTurn,
         'user_text': text.trim(),
         'history': past,
-        if (journal?.scope != null) 'scope': journal!.scope,
-        if (journal?.scope != null) 'retrieval_mode': retrievalMode,
-      }, timeout: journal?.scope == null ? null : const Duration(seconds: 180));
+        if (scoped) 'scope': journal!.scope,
+        if (scoped) 'retrieval_mode': retrievalMode,
+        if (scoped) 'retrieval_mode_explicit': _retrievalModeExplicit,
+        if (harnessHistory.isNotEmpty) 'harness_history': harnessHistory,
+      }, timeout: scoped ? const Duration(seconds: 180) : null);
       if (current != epoch || _closed) return;
       final result = jsonDecode(utf8.decode(response.bodyBytes));
       final answer = result['assistant_text'] as String;
@@ -300,6 +335,12 @@ class DemoController extends ChangeNotifier {
             ? List<Map<String, dynamic>>.from(result['segments'])
             : null,
         speechText: result['speech_text'] as String?,
+        answerStatus: scoped
+            ? AnswerStatus.fromWire(result['answer_status'])
+            : null,
+        historyProof: scoped && result['history_proof'] is String
+            ? result['history_proof'] as String
+            : null,
       );
       if (current != epoch || _closed) return;
       status = '安静待机';
@@ -327,20 +368,31 @@ class DemoController extends ChangeNotifier {
 
   void prepareLearningPlayback() => activateLearningAudio();
 
-  Future<void> readAnswer(
+  Future<void> readAnswer(String text, {bool allowMobilePlayback = false}) =>
+      _readAnswer(text, useLearningPlayback: allowMobilePlayback);
+
+  Future<void> readSavedFeedbackInLibrary(String text) async {
+    if (!inLibrary) return;
+    prepareLearningPlayback();
+    await _readAnswer(text, useLearningPlayback: true, libraryFeedback: true);
+  }
+
+  Future<void> _readAnswer(
     String text, {
-    bool allowMobilePlayback = false,
+    required bool useLearningPlayback,
+    bool libraryFeedback = false,
   }) async {
-    if (inLibrary ||
+    if (inLibrary != libraryFeedback ||
         libraryCleanupPending ||
         audioBlocked ||
         busy ||
-        !(audioAvailable || allowMobilePlayback) ||
+        !(audioAvailable || useLearningPlayback) ||
         !foreground ||
         text.trim().isEmpty)
       return;
     final current = ++epoch;
-    if (allowMobilePlayback) _learningPlaybackEpoch = current;
+    if (useLearningPlayback) _learningPlaybackEpoch = current;
+    if (libraryFeedback) _libraryFeedbackEpoch = current;
     busy = true;
     await closeVoice();
     if (_closed || current != epoch) return;
@@ -364,6 +416,11 @@ class DemoController extends ChangeNotifier {
     await _render(_remainingReadSegments.removeAt(0), _uuid.v4(), current);
   }
 
+  bool _speechIsSilenced(int current) =>
+      libraryCleanupPending ||
+      _silencedEpoch == current ||
+      inLibrary != (_libraryFeedbackEpoch == current);
+
   Future<void> _render(String text, String requestTurn, int current) async {
     final learningPlayback = _learningPlaybackEpoch == current;
     if (!(audioAvailable || learningPlayback) ||
@@ -371,7 +428,7 @@ class DemoController extends ChangeNotifier {
         current != epoch ||
         _closed)
       return;
-    if (inLibrary || libraryCleanupPending || _silencedEpoch == current) {
+    if (_speechIsSilenced(current)) {
       busy = false;
       status = '安静待机';
       changed();
@@ -393,8 +450,7 @@ class DemoController extends ChangeNotifier {
         'text': text.trim(),
       });
       if (current != epoch || _closed) return;
-      if (_silencedEpoch == current || inLibrary || libraryCleanupPending)
-        return;
+      if (_speechIsSilenced(current)) return;
       final result = jsonDecode(utf8.decode(response.bodyBytes));
       if (result is! Map ||
           identity.entries.any((e) => result[e.key] != e.value) ||
@@ -472,6 +528,30 @@ class DemoController extends ChangeNotifier {
     return operation;
   }
 
+  bool get dictatingAssessment => _dictation != null;
+
+  Future<void> dictateAssessment({
+    required Map<String, dynamic> scope,
+    required Map<String, dynamic> binding,
+    required ValueChanged<String> onTranscript,
+  }) async {
+    if (busy || voiceOn || _dictation != null) return;
+    final dictation = _AssessmentDictation(scope, binding, onTranscript);
+    _dictation = dictation;
+    try {
+      await toggleVoice();
+    } finally {
+      if (!voiceOn && identical(dictation, _dictation)) {
+        _dictation = null;
+        changed();
+      }
+    }
+  }
+
+  Future<void> cancelAssessmentDictation() async {
+    if (_dictation != null) await stop();
+  }
+
   Future<void> _toggleVoice() async {
     if (voiceOn) {
       await closeVoice();
@@ -537,7 +617,12 @@ class DemoController extends ChangeNotifier {
             );
         voiceOn = true;
         command('session.init', {
-          'capabilities': ['sentence_cues', 'document_qa', 'guided_learning'],
+          'capabilities': [
+            'sentence_cues',
+            'document_qa',
+            'guided_learning',
+            'assessment_dictation',
+          ],
         });
       } else {
         voiceOn = true;
@@ -569,11 +654,17 @@ class DemoController extends ChangeNotifier {
 
   Future<void> _startTurn() async {
     if (!voiceOn || !foreground || _closed) return;
-    if (journal?.scope != null && !_supportsDocumentQa) {
+    final dictation = _dictation;
+    final scope = dictation?.scope ?? journal?.scope;
+    if (scope != null && !_supportsDocumentQa) {
       await fail('请更新本机服务以支持资料语音问答');
       return;
     }
-    final learning = learningVoiceContext?.call();
+    if (dictation != null && !_supportsAssessmentDictation) {
+      await fail('请更新本机服务以支持题卡转写，可继续文字作答');
+      return;
+    }
+    final learning = dictation == null ? learningVoiceContext?.call() : null;
     if (learning != null && !_supportsGuidedLearning) {
       await fail('请更新本机服务以支持教学语音');
       return;
@@ -591,11 +682,19 @@ class DemoController extends ChangeNotifier {
     _awaitCapture = true;
     outputAudio = BytesBuilder(copy: false);
     audioSeq = expectedBytes = 0;
+    final harnessHistory =
+        scope != null && learning == null && dictation == null
+        ? scopedHarnessHistory()
+        : const [];
     command('voice.start', {
-      'history': history,
-      if (journal?.scope != null) 'scope': journal!.scope,
-      if (journal?.scope != null) 'retrieval_mode': retrievalMode,
+      if (dictation == null) 'history': history,
+      if (scope != null) 'scope': scope,
+      if (scope != null && dictation == null) 'retrieval_mode': retrievalMode,
+      if (scope != null && dictation == null)
+        'retrieval_mode_explicit': _retrievalModeExplicit,
+      if (harnessHistory.isNotEmpty) 'harness_history': harnessHistory,
       if (learning != null) 'learning': learning,
+      if (dictation != null) 'dictation': dictation.binding,
     });
   }
 
@@ -679,7 +778,7 @@ class DemoController extends ChangeNotifier {
   Future<void> _event(dynamic raw) async {
     if (_closed) return;
     if (raw is List<int>) {
-      if (_discardTurnAudio || _turnAudioStarted) return;
+      if (_discardTurnAudio || _turnAudioStarted || _dictation != null) return;
       final data = Uint8List.fromList(raw);
       if (data.length < 32 || turn == null) return;
       final header = ByteData.sublistView(data);
@@ -726,6 +825,9 @@ class DemoController extends ChangeNotifier {
       _supportsGuidedLearning = (payload['capabilities'] as List).contains(
         'guided_learning',
       );
+      _supportsAssessmentDictation = (payload['capabilities'] as List).contains(
+        'assessment_dictation',
+      );
       if (journal?.scope != null && !_supportsDocumentQa) {
         await fail('请更新本机服务以支持资料语音问答');
         return;
@@ -767,6 +869,10 @@ class DemoController extends ChangeNotifier {
         break;
       case 'asr.final':
         if ((payload['text'] as String).trim().isEmpty) break;
+        if (_dictation case final dictation?) {
+          dictation.transcript = payload['text'];
+          break;
+        }
         if (journal?.scope != null) status = '正在检索资料并生成回答';
         if (_learningVoiceTurn) break;
         if (messages.any((m) => m['role'] == 'user' && m['turn_id'] == turn))
@@ -782,6 +888,10 @@ class DemoController extends ChangeNotifier {
         unawaited(journal?.begin(turn!, payload['text'], TurnSource.voice));
         break;
       case 'llm.done':
+        if (_dictation != null) {
+          await fail('题卡转写返回了无效答复，可重试录音或改用文字');
+          return;
+        }
         if (_learningVoiceTurn) {
           if (payload['learning_record'] is! Map) {
             await fail('本机服务未返回教学进度');
@@ -811,12 +921,20 @@ class DemoController extends ChangeNotifier {
                   ? List<Map<String, dynamic>>.from(payload['segments'])
                   : null,
               speechText: payload['speech_text'] as String?,
+              answerStatus: journal?.scope == null
+                  ? null
+                  : AnswerStatus.fromWire(payload['answer_status']),
+              historyProof:
+                  journal?.scope != null && payload['history_proof'] is String
+                  ? payload['history_proof'] as String
+                  : null,
             ),
           );
         }
         _stopLibraryPlayback();
         break;
       case 'tts.segment_start':
+        if (_dictation != null) break;
         if (_incomingCues != null || _turnAudioStarted) break;
         expectedBytes = payload['bytes'];
         audioSeq = 0;
@@ -827,6 +945,7 @@ class DemoController extends ChangeNotifier {
         }
         break;
       case 'tts.done':
+        if (_dictation != null) break;
         if (_turnAudioStarted) break;
         if (outputAudio.length != expectedBytes) {
           await fail('音频不完整');
@@ -842,6 +961,22 @@ class DemoController extends ChangeNotifier {
         }
         break;
       case 'turn.completed':
+        if (_dictation case final dictation?) {
+          final current = epoch;
+          _dictation = null;
+          voiceOn = false;
+          turn = null;
+          _awaitCapture = false;
+          await _stopCapture();
+          if (current == epoch && !_closed) {
+            busy = false;
+            status = '安静待机';
+            if (dictation.transcript case final String transcript) {
+              dictation.onTranscript(transcript);
+            }
+          }
+          break;
+        }
         if (_waitingCompletion || !gated || _libraryTurn != null) {
           _waitingCompletion = false;
           _awaitCapture = false;
@@ -963,6 +1098,10 @@ class DemoController extends ChangeNotifier {
   }
 
   Future<void> closeVoice() async {
+    if (_dictation != null) {
+      await cancelAssessmentDictation();
+      return;
+    }
     final current = epoch;
     final capturing =
         _openingVoice != null ||
@@ -993,6 +1132,7 @@ class DemoController extends ChangeNotifier {
 
   /// Browsing documents stops audio but preserves the accepted answer in this runtime.
   Future<void> enterLibrary() async {
+    if (_dictation != null) await cancelAssessmentDictation();
     _remainingReadSegments.clear();
     inLibrary = true;
     _silencedEpoch = epoch;
@@ -1057,11 +1197,16 @@ class DemoController extends ChangeNotifier {
   }
 
   void leaveLibrary() {
+    if (_libraryFeedbackEpoch == epoch && busy) unawaited(stop());
     inLibrary = false;
     changed();
   }
 
   Future<void> stop() async {
+    if (_dictation != null) {
+      _dictation = null;
+      voiceOn = false;
+    }
     _remainingReadSegments.clear();
     epoch++;
     unawaited(
@@ -1194,6 +1339,7 @@ class DemoController extends ChangeNotifier {
   Future<void> fail(String message) async {
     if (_closed) return;
     _remainingReadSegments.clear();
+    _dictation = null;
     unawaited(
       _finishTurn(_httpTurn ?? turn, GenerationStatus.failed, reason: message),
     );

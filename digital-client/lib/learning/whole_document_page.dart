@@ -3,10 +3,12 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'package:uuid/uuid.dart';
 
+import '../conversations/models.dart';
 import '../demo_controller.dart';
 import '../library/controller.dart';
 import '../library/source_answer.dart';
 import 'api.dart';
+import 'feedback_speech.dart';
 
 const _questionTypes = ['概念', '业务运用', '取舍权衡', '成本风险'];
 const _ratings = ['答对', '部分答对', '答错'];
@@ -41,7 +43,9 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
   String? error, activeOperation;
   bool busy = false;
   int epoch = 0;
-  int? questionSpeechEpoch;
+  int? speechEpoch;
+  String? speechContent;
+  final spokenFeedback = <String>{};
   Timer? refreshTimer;
 
   LearningApi get api => LearningApi(widget.library);
@@ -84,7 +88,8 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
   }
 
   void cancelOperation() {
-    unawaited(stopQuestionPlayback());
+    unawaited(widget.demo.cancelAssessmentDictation());
+    unawaited(stopPlayback());
     epoch++;
     final operation = activeOperation;
     activeOperation = null;
@@ -98,36 +103,132 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
     }
   }
 
-  void accept(Map<String, dynamic> next) {
+  bool accept(Map<String, dynamic> next) {
     if (next['id'] != widget.recordId) throw const FormatException('学习记录不匹配');
     if (next['revision'] case final int revision) {
       if (record?['revision'] case final int current when revision < current) {
-        return;
+        return false;
       }
     }
     final priorQuestion = question['id'];
+    final priorPhase = phase;
+    final priorRevision = record?['revision'];
     record = next;
     if (priorQuestion != question['id']) answer.clear();
-    if (priorQuestion != question['id'] || phase != 'question' || !available) {
-      unawaited(stopQuestionPlayback());
+    if (priorQuestion != question['id'] || priorPhase != phase || !available) {
+      unawaited(stopPlayback());
+    }
+    if (priorQuestion != question['id'] ||
+        phase != 'question' ||
+        !available ||
+        priorRevision != record?['revision']) {
+      unawaited(widget.demo.cancelAssessmentDictation());
+    }
+    return true;
+  }
+
+  bool get speaking => speechEpoch == widget.demo.epoch && widget.demo.busy;
+
+  void speak(String text) {
+    final demo = widget.demo;
+    final prior = demo.epoch;
+    unawaited(demo.readAnswer(text, allowMobilePlayback: true));
+    if (demo.epoch != prior && mounted) {
+      setState(() {
+        speechEpoch = demo.epoch;
+        speechContent = text;
+      });
     }
   }
 
-  bool get readingQuestion =>
-      questionSpeechEpoch == widget.demo.epoch && widget.demo.busy;
-
-  void readQuestion(String text) {
-    final demo = widget.demo;
-    demo.prepareLearningPlayback();
-    final prior = demo.epoch;
-    unawaited(demo.readAnswer(text, allowMobilePlayback: true));
-    if (demo.epoch != prior) setState(() => questionSpeechEpoch = demo.epoch);
+  Future<void> stopPlayback() async {
+    final shouldStop = speaking;
+    speechEpoch = null;
+    speechContent = null;
+    if (shouldStop) await widget.demo.stop();
   }
 
-  Future<void> stopQuestionPlayback() async {
-    final shouldStop = readingQuestion;
-    questionSpeechEpoch = null;
-    if (shouldStop) await widget.demo.stop();
+  void playFeedback(
+    Map<String, dynamic> outcome,
+    String operation,
+    Object? questionId,
+  ) {
+    final receipt = learningMap(outcome['assessment_receipt']);
+    final item = learningMap(assessment['feedback']);
+    final identity = receipt['feedback_id'];
+    if (phase != 'feedback' ||
+        receipt['status'] != 'saved' ||
+        receipt['auto_play'] != true ||
+        receipt['operation_id'] != operation ||
+        receipt['question_id'] != questionId ||
+        item['question_id'] != questionId ||
+        identity is! String ||
+        item['feedback_id'] != identity) {
+      return;
+    }
+    final speech = savedFeedbackSpeech(item);
+    if (speech != null && spokenFeedback.add(identity)) speak(speech);
+  }
+
+  void dictate() {
+    final document = record?['document_id'];
+    final version = record?['parse_version'];
+    final revision = record?['revision'];
+    final currentQuestion = question['id'];
+    if (document is! String ||
+        version is! String ||
+        revision is! int ||
+        currentQuestion is! String)
+      return;
+    final currentEpoch = epoch;
+    final demo = widget.demo;
+    unawaited(
+      demo.dictateAssessment(
+        scope: {
+          'documents': [
+            {'document_id': document, 'parse_version': version},
+          ],
+        },
+        binding: {
+          'record_id': widget.recordId,
+          'revision': revision,
+          'question_id': currentQuestion,
+        },
+        onTranscript: (text) {
+          if (mounted &&
+              epoch == currentEpoch &&
+              widget.demo == demo &&
+              phase == 'question' &&
+              widget.writable &&
+              available &&
+              question['id'] == currentQuestion &&
+              record?['revision'] == revision) {
+            answer.value = TextEditingValue(
+              text: text,
+              selection: TextSelection.collapsed(offset: text.length),
+            );
+          }
+        },
+      ),
+    );
+  }
+
+  Future<void> retryAnswer(Map<String, dynamic> pending) {
+    final operation = pending['operation_id'];
+    final submitted = pending['answer'];
+    final questionId = pending['question_id'];
+    if (operation is! String || submitted is! String || questionId is! String) {
+      return run('document-retry', inputs: {'question_id': question['id']});
+    }
+    return run(
+      'document-answer',
+      operationId: operation,
+      inputs: {
+        'question_id': questionId,
+        'text': submitted,
+        'retry_pending': true,
+      },
+    );
   }
 
   Future<void> load({bool quiet = false}) async {
@@ -168,16 +269,30 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
     String action, {
     Map<String, dynamic> inputs = const {},
     bool preparePlan = false,
+    String? operationId,
   }) async {
     if (!canAct || record == null) return;
+    final grading = action == 'document-answer' || action == 'document-retry';
+    if (grading) widget.demo.prepareLearningPlayback();
     final current = ++epoch;
-    final operation = const Uuid().v4();
+    final operation = operationId ?? const Uuid().v4();
+    final journal = widget.demo.journal;
+    final isFollowUp = action == 'document-ask';
+    final history = isFollowUp && journal != null
+        ? harnessContext(
+            journal.records,
+            widget.demo.conversation,
+            journal.scopeEpoch,
+            studyRecordId: widget.recordId,
+          )
+        : const [];
     setState(() {
       busy = true;
       error = null;
     });
     try {
-      await stopQuestionPlayback();
+      await widget.demo.cancelAssessmentDictation();
+      await stopPlayback();
       if (!mounted || current != epoch) return;
       activeOperation = operation;
       final outcome = await api.request(
@@ -187,17 +302,45 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
           'revision': record!['revision'],
           'operation_id': operation,
           'action': action,
+          if (isFollowUp) 'conversation_id': widget.demo.conversation,
+          if (history.isNotEmpty) 'harness_history': history,
           ...inputs,
         },
       );
       if (!mounted || current != epoch) return;
+      final message = learningMap(outcome['message']);
+      var accepted = false;
       setState(() {
-        accept(learningMap(outcome['record']));
-        if (action == 'document-ask') {
-          reply = learningMap(outcome['message']);
+        accepted = accept(learningMap(outcome['record']));
+        if (accepted && isFollowUp) {
+          reply = message;
           followUp.clear();
         }
       });
+      if (accepted && grading)
+        playFeedback(outcome, operation, inputs['question_id']);
+      if (accepted && isFollowUp && journal != null) {
+        final proof = message['history_proof'];
+        final text = message['assistant_text'];
+        if (proof is String &&
+            proof.isNotEmpty &&
+            text is String &&
+            text.isNotEmpty) {
+          await journal.begin(
+            operation,
+            inputs['text'] as String,
+            TurnSource.text,
+            studyRecordId: widget.recordId,
+          );
+          await journal.finish(
+            operation,
+            GenerationStatus.completed,
+            answer: text,
+            historyProof: proof,
+            answerStatus: AnswerStatus.fromWire(message['answer_status']),
+          );
+        }
+      }
     } catch (failure) {
       if (!mounted || current != epoch) return;
       error = '$failure';
@@ -238,7 +381,8 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
   }
 
   Future<void> history() async {
-    await stopQuestionPlayback();
+    await widget.demo.cancelAssessmentDictation();
+    await stopPlayback();
     if (!mounted) return;
     final result = api.request('GET', path, query: {'history': 'true'});
     await showDialog<void>(
@@ -264,8 +408,14 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
                     for (final item in learningItems(exam['questions'])) ...[
                       const Divider(),
                       Text('${item['type']} · ${item['text']}'),
-                      if (results[item['id']] is Map)
+                      if (results[item['id']] is Map) ...[
                         ..._feedback(learningMap(results[item['id']])),
+                        if (savedFeedbackSpeech(
+                              learningMap(results[item['id']]),
+                            )
+                            case final String speech)
+                          _speechControls(speech, feedback: true),
+                      ],
                     ],
                   ],
                 ),
@@ -281,6 +431,7 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
         ],
       ),
     );
+    if (mounted) await stopPlayback();
   }
 
   List<Widget> _plan(Map<String, dynamic> state) {
@@ -318,6 +469,105 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
       ),
   ];
 
+  Widget _speechControls(String text, {required bool feedback}) =>
+      ListenableBuilder(
+        listenable: widget.demo,
+        builder: (context, _) {
+          final currentSpeech = text == speechContent;
+          final isPlaying = currentSpeech && speaking;
+          return Column(
+            children: [
+              TextButton.icon(
+                onPressed: isPlaying
+                    ? stopPlayback
+                    : widget.demo.busy
+                    ? null
+                    : () {
+                        widget.demo.prepareLearningPlayback();
+                        speak(text);
+                      },
+                icon: Icon(isPlaying ? Icons.stop : Icons.volume_up),
+                label: Text(
+                  isPlaying
+                      ? '停止朗读'
+                      : feedback
+                      ? '朗读反馈'
+                      : '朗读题目',
+                ),
+              ),
+              if (currentSpeech && widget.demo.error.isNotEmpty)
+                Text(widget.demo.error),
+              if (widget.inlineSubtitle &&
+                  isPlaying &&
+                  widget.demo.subtitle.isNotEmpty)
+                Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    widget.demo.subtitle,
+                    key: ValueKey(
+                      feedback
+                          ? 'learning-feedback-subtitle'
+                          : 'learning-question-subtitle',
+                    ),
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+            ],
+          );
+        },
+      );
+
+  Widget _answerInput() => ListenableBuilder(
+    listenable: widget.demo,
+    builder: (context, _) {
+      final demo = widget.demo;
+      final dictating = demo.dictatingAssessment;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            controller: answer,
+            maxLength: 4000,
+            minLines: 2,
+            maxLines: 6,
+            enabled: canAct && !dictating,
+            decoration: const InputDecoration(labelText: '作答'),
+          ),
+          if (demo.audioAvailable)
+            TextButton.icon(
+              onPressed: dictating
+                  ? demo.cancelAssessmentDictation
+                  : canAct && !demo.busy
+                  ? dictate
+                  : null,
+              icon: Icon(dictating ? Icons.stop : Icons.mic_outlined),
+              label: Text(dictating ? '取消录音' : '语音填入作答'),
+            ),
+          if (dictating) Text('${demo.status} · 转写后请确认并提交'),
+          if (demo.error.isNotEmpty) Text(demo.error),
+          FilledButton(
+            onPressed: canAct && !dictating
+                ? () {
+                    final value = answer.text.trim();
+                    if (value.isEmpty) {
+                      setState(() => error = '请先填写作答');
+                      return;
+                    }
+                    unawaited(
+                      run(
+                        'document-answer',
+                        inputs: {'question_id': question['id'], 'text': value},
+                      ),
+                    );
+                  }
+                : null,
+            child: const Text('提交答案'),
+          ),
+        ],
+      );
+    },
+  );
+
   List<Widget> _study() => [
     ..._plan(data),
     TextButton(
@@ -338,6 +588,9 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
       ),
     if (phase == 'study') ...[
       if (reply?['assistant_text'] case final String text) ...[
+        if (AnswerStatus.fromWire(reply?['answer_status'])?.label
+            case final String label)
+          Text(label, style: Theme.of(context).textTheme.labelSmall),
         SelectableText(text),
         if (learningItems(reply?['citations']).isNotEmpty)
           SourceReferences(
@@ -406,79 +659,21 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
         const SizedBox(height: 8),
         Text('第 ${question['number']} / 5 题 · ${question['type']}'),
         SelectableText(text),
-        if (phase == 'question')
-          ListenableBuilder(
-            listenable: widget.demo,
-            builder: (context, _) => Column(
-              children: [
-                TextButton.icon(
-                  onPressed: !canAct
-                      ? null
-                      : readingQuestion
-                      ? stopQuestionPlayback
-                      : widget.demo.busy
-                      ? null
-                      : () => readQuestion(text),
-                  icon: Icon(readingQuestion ? Icons.stop : Icons.volume_up),
-                  label: Text(readingQuestion ? '停止朗读' : '朗读题目'),
-                ),
-                if (widget.inlineSubtitle &&
-                    readingQuestion &&
-                    widget.demo.subtitle.isNotEmpty)
-                  Semantics(
-                    liveRegion: true,
-                    child: Text(
-                      widget.demo.subtitle,
-                      key: const ValueKey('learning-question-subtitle'),
-                      textAlign: TextAlign.center,
-                    ),
-                  ),
-              ],
-            ),
-          ),
+        if (phase == 'question' && canAct)
+          _speechControls(text, feedback: false),
       ],
-      if (phase == 'question') ...[
-        TextField(
-          controller: answer,
-          maxLength: 4000,
-          minLines: 2,
-          maxLines: 6,
-          enabled: canAct,
-          decoration: const InputDecoration(labelText: '作答'),
-        ),
-        FilledButton(
-          onPressed: canAct
-              ? () {
-                  final value = answer.text.trim();
-                  if (value.isEmpty) {
-                    setState(() => error = '请先填写作答');
-                    return;
-                  }
-                  unawaited(
-                    run(
-                      'document-answer',
-                      inputs: {'question_id': question['id'], 'text': value},
-                    ),
-                  );
-                }
-              : null,
-          child: const Text('提交答案'),
-        ),
-      ],
+      if (phase == 'question') _answerInput(),
       if (phase == 'pending_review') ...[
         SelectableText('已提交 · ${pendingAnswer['answer'] ?? ''}'),
         FilledButton(
-          onPressed: canAct
-              ? () => run(
-                  'document-retry',
-                  inputs: {'question_id': question['id']},
-                )
-              : null,
+          onPressed: canAct ? () => retryAnswer(pendingAnswer) : null,
           child: const Text('重试评阅'),
         ),
       ],
       if (phase == 'feedback') ...[
         ..._feedback(item),
+        if (savedFeedbackSpeech(item) case final String speech)
+          _speechControls(speech, feedback: true),
         FilledButton(
           onPressed: canAct
               ? () => run(

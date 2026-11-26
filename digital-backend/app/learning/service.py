@@ -1,15 +1,24 @@
 """Explicit learning actions shared by text controls and speech transcripts."""
 
+from __future__ import annotations
+
 import asyncio
 import re
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
+from dataclasses import dataclass, replace
+from time import monotonic
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4, uuid5
 
 from starlette.concurrency import run_in_threadpool as background
 
 from app.demo import DemoError
 from app.learning import generation, whole_document, whole_document_session
+
+if TYPE_CHECKING:
+    from app.agent_harness.runtime import Turn
 
 PROMPT = "你现在对这部分已经会什么？"
 RATINGS = {"mastered": "已掌握", "not-mastered": "未掌握", "unclear": "模糊"}
@@ -28,6 +37,13 @@ CHINESE_STAGE = {value: index for index, value in enumerate("一二三四五六�
 
 def problem(message, code="LEARNING_INVALID_ACTION", status=409):
     return DemoError(code, message, status, status == 409)
+
+
+@dataclass(frozen=True)
+class StudyReply:
+    content: dict
+    turn: Turn
+    verify: Callable[[], Awaitable[None]]
 
 
 def message(text, citations=()):
@@ -252,8 +268,9 @@ def _previous_target(scope, target):
 
 
 class LearningService:
-    def __init__(self, store, mimo, registry, *, grader=None):
+    def __init__(self, store, mimo, registry, *, grader=None, harness_state=None):
         self.store, self.mimo, self.registry = store, mimo, registry
+        self.harness_state = harness_state
         self.repository = store.repository
         self.drafts = OrderedDict()
         self.stage_drafts = OrderedDict()
@@ -441,27 +458,92 @@ class LearningService:
         return await self.act(record_id, revision, operation_id, action, text=text)
 
     async def act(self, record_id, revision, operation_id, action, **inputs):
+        if action not in whole_document_session.ASSESSMENT_ACTIONS:
+            return await self._act(record_id, revision, operation_id, action, inputs)
+        started, outcome = monotonic(), "error"
+        try:
+            result = await self._act(record_id, revision, operation_id, action, inputs)
+            outcome = result.get("assessment_receipt", {}).get("status", "legacy")
+            return result
+        except DemoError as error:
+            outcome = error.code
+            raise
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        finally:
+            whole_document_session.log_assessment(operation_id, started, outcome)
+
+    async def _act(self, record_id, revision, operation_id, action, inputs):
         key = (record_id, operation_id)
+        if inputs.get("retry_pending") and action != "document-answer":
+            raise problem("重试标记只适用于整份资料作答", status=422)
         fingerprint = (
             whole_document_session.request_hash(action, inputs)
             if action.startswith("document-")
             else None
         )
-        if key in self.cancelled:
+        if key in self.cancelled and not inputs.get("retry_pending"):
             if fingerprint is not None:
                 previous = await background(
                     self.store.operation_applied, record_id, operation_id, fingerprint
                 )
                 if previous:
-                    return _reply(previous)
+                    response = _reply(previous)
+                    if previous.get("rules_version") == "2.8" and action in (
+                        whole_document_session.ASSESSMENT_ACTIONS
+                    ):
+                        response["assessment_receipt"] = whole_document_session.assessment_receipt(
+                            previous, str(inputs.get("question_id")), operation_id, "replayed"
+                        )
+                    return response
             raise problem("本次学习操作已停止", "LEARNING_CANCELLED")
         if existing := self.operations.get(key):
             if self.operation_hashes.get(key) != fingerprint:
                 raise problem("此操作标识对应不同请求，请刷新后重试", "LEARNING_CONFLICT")
-            return await asyncio.shield(existing)
-        task = asyncio.create_task(
-            self._perform(record_id, revision, operation_id, action, inputs, fingerprint)
-        )
+            response = await asyncio.shield(existing)
+            if isinstance(response, StudyReply):
+                return response
+            if receipt := response.get("assessment_receipt"):
+                return {
+                    **response,
+                    "assessment_receipt": {**receipt, "status": "replayed", "auto_play": False},
+                }
+            return response
+        deadline = None
+        if (
+            action == "document-ask"
+            and self.harness_state is not None
+            and self.harness_state.settings.agent_study_qa_enabled
+        ):
+            from app.agent_harness.history import HistoryPair
+            from app.agent_harness.runtime import Turn
+
+            pairs = [HistoryPair.model_validate(item) for item in inputs.get("harness_history", [])]
+            turn = Turn.start(
+                operation_id,
+                inputs.get("conversation_id"),
+                pairs,
+                learning_id=record_id,
+                revision=revision,
+            )
+            inputs["_harness_turn"] = turn
+            deadline = turn.deadline
+
+        async def perform():
+            try:
+                async with asyncio.timeout_at(deadline):
+                    return await self._perform(
+                        record_id, revision, operation_id, action, inputs, fingerprint
+                    )
+            except TimeoutError:
+                if deadline is None:
+                    raise
+                from app.agent_harness.runtime import timeout_error
+
+                raise timeout_error() from None
+
+        task = asyncio.create_task(perform())
         self.operations[key] = task
         self.operation_hashes[key] = fingerprint
         try:
@@ -475,6 +557,15 @@ class LearningService:
             self.operation_hashes.pop(key, None)
 
     async def _perform(self, record_id, revision, operation_id, action, inputs, fingerprint):
+        record = None
+        if action in whole_document_session.ASSESSMENT_ACTIONS:
+            record = await background(self.store.get, record_id)
+            if record.get("rules_version") == "2.8":
+                return await self._whole_document(
+                    record, revision, operation_id, action, inputs, fingerprint
+                )
+            if inputs.get("retry_pending"):
+                raise problem("原答案重试只适用于 V2.8 整份资料学习", status=422)
         text = inputs.get("text")
         if action == "text" and text and text.strip().rstrip("。！! ") in END_COMMANDS:
             action = "end"
@@ -488,7 +579,8 @@ class LearningService:
                 else None
             )
             return _reply(previous, replay)
-        record = await background(self.store.get, record_id)
+        if record is None:
+            record = await background(self.store.get, record_id)
         workflow = record.get("workflow", "guided")
         if action.startswith("document-") != (workflow == "whole_document"):
             raise problem("此操作不适用于当前学习记录", status=422)
@@ -526,18 +618,21 @@ class LearningService:
 
     async def _whole_document(self, record, revision, operation_id, action, inputs, fingerprint):
         is_v28 = record.get("rules_version") == "2.8"
+        is_assessment = is_v28 and action in whole_document_session.ASSESSMENT_ACTIONS
         can_read_results = (
             is_v28 and action == "document-results" and record["status"] == "finished"
         )
-        if record["revision"] != revision or (
-            record["status"] != "active" and not can_read_results
+        if not is_assessment and (
+            record["revision"] != revision
+            or (record["status"] != "active" and not can_read_results)
         ):
             raise problem("学习进度已更新，请刷新后重试", "LEARNING_CONFLICT")
         scope = scope_for(record)
         token = self.registry.register(scope, asyncio.current_task(), learning_id=record["id"])
         try:
-            async with self.registry.guard(token):
-                await background(self.store.resolve_scope, scope, workflow="whole_document")
+            if not is_assessment:
+                async with self.registry.guard(token):
+                    await background(self.store.resolve_scope, scope, workflow="whole_document")
             async with asyncio.timeout(180):
                 if is_v28:
 
@@ -547,28 +642,50 @@ class LearningService:
                         )
 
                     if action == "document-ask":
-                        spoken = await self.whole_document_session.ask(record, scope, inputs)
-                        async with self.registry.guard(token):
+                        turn = inputs.get("_harness_turn")
+                        if turn is not None:
+                            from app.agent_harness.runtime import answer
+
+                            if record["state"]["phase"] != "study":
+                                raise problem("请先进入自学环节再追问资料")
+                            question = (inputs.get("text") or "").strip()
+                            if not question:
+                                raise problem("请输入问题", status=422)
+                            spoken = await answer(
+                                self.harness_state.harness_provider,
+                                self.harness_state.harness_key,
+                                self.repository,
+                                question,
+                                scope,
+                                replace(turn, title=record["document_name"]),
+                                mode="hybrid",
+                                locked=False,
+                            )
+                        else:
+                            spoken = await self.whole_document_session.ask(record, scope, inputs)
+
+                        async def verify():
+                            if (record["id"], operation_id) in self.cancelled:
+                                raise problem("本次学习操作已停止", "LEARNING_CANCELLED")
                             await background(
                                 self.store.resolve_scope, scope, workflow="whole_document"
                             )
                             current = await background(self.store.get, record["id"])
                             if current["revision"] != record["revision"]:
                                 raise problem("学习进度已更新，请刷新后重试", "LEARNING_CONFLICT")
+                            if (record["id"], operation_id) in self.cancelled:
+                                raise problem("本次学习操作已停止", "LEARNING_CANCELLED")
+
+                        if turn is not None:
+                            return StudyReply(_reply(record, spoken), turn, verify)
+                        async with self.registry.guard(token):
+                            await verify()
                             return _reply(record, spoken)
-                    if action == "document-retry":
-                        assessment = record["state"].get("assessment") or {}
-                        pending = assessment.get("pending_answer")
-                        if (
-                            pending
-                            and (
-                                attempt := self.operations.get(
-                                    (record["id"], UUID(pending["operation_id"]))
-                                )
-                            )
-                            and not attempt.done()
-                        ):
-                            raise problem("正在评阅本题，请稍候", "LEARNING_REVIEW_IN_PROGRESS")
+                    if is_assessment:
+                        updated, receipt = await self.whole_document_session.assess_answer(
+                            record["id"], revision, operation_id, action, inputs, fingerprint, save
+                        )
+                        return {**_reply(updated), "assessment_receipt": receipt}
                     return _reply(
                         await self.whole_document_session.act(
                             record, scope, operation_id, action, inputs, save

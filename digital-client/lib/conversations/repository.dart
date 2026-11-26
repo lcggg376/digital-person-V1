@@ -486,6 +486,7 @@ class DriftConversationRepository
       if (old.conversationId != turn.conversationId ||
           old.ordinal != turn.ordinal ||
           old.scopeEpoch != turn.scopeEpoch ||
+          old.studyRecordId != turn.studyRecordId ||
           old.userText != turn.userText ||
           old.status != GenerationStatus.pending &&
               jsonEncode(old.toJson()) != jsonEncode(turn.toJson())) {
@@ -501,7 +502,7 @@ class DriftConversationRepository
         [turn.id, turn.conversationId, turn.ordinal, jsonEncode(turn.toJson())],
       );
     }
-    if (turn.ordinal == 0) {
+    if (turn.ordinal == 0 && turn.studyRecordId == null) {
       final title = turn.userText.replaceAll(RegExp(r'\s+'), ' ').trim();
       await _write('UPDATE conversations SET title=? WHERE id=?', [
         String.fromCharCodes(title.runes.take(32)),

@@ -173,6 +173,32 @@ def search_hybrid(repository, query, vector, scope, *, mode="hybrid", limit=12):
     return result
 
 
+def _source_key(row, block_key="block_id"):
+    fields = ("document_id", "parse_version", block_key)
+    try:
+        return tuple(
+            str(value if isinstance(value, UUID) else UUID(value))
+            for value in (row.get(field) for field in fields)
+        )
+    except (AttributeError, TypeError, ValueError):
+        return ()
+
+
+def _scoped_source_statuses(repository, connection, scope, sources):
+    wanted = {_source_key(source) for source in sources}
+    allowed = {}
+    for document, blocks, start, end in repository._scope_bounds(connection, scope):
+        for index, (block, locator) in enumerate(
+            zip(blocks, source_locators(blocks, document["format"]), strict=True)
+        ):
+            key = _source_key(block, "id")
+            if start <= index < end and key in wanted:
+                allowed[key] = {**block, "locator": locator}
+    for source, status in zip(sources, source_statuses(connection, sources), strict=True):
+        block = allowed.get(_source_key(source)) if status["status"] == "available" else None
+        yield source, status, block
+
+
 def revalidate_evidence(repository, scope, sources):
     """Read and assign fresh turn-local IDs to previously recorded source anchors."""
     sources = list(sources)
@@ -180,22 +206,13 @@ def revalidate_evidence(repository, scope, sources):
         raise KnowledgeError("INVALID_SEARCH", "待核对证据数量超过限制", 422)
     with repository.transaction() as connection:
         connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        bounds = repository._scope_bounds(connection, scope)
-        allowed = {
-            (block["document_id"], block["parse_version"], block["id"]): block
-            for _, blocks, start, end in bounds
-            for block in blocks[start:end]
-        }
         checked, seen = [], set()
-        for source, status in zip(sources, source_statuses(connection, sources), strict=True):
-            if status["status"] != "available":
+        for source, status, block in _scoped_source_statuses(
+            repository, connection, scope, sources
+        ):
+            if block is None:
                 continue
-            key = tuple(
-                UUID(str(source[field])) for field in ("document_id", "parse_version", "block_id")
-            )
-            if key not in allowed:
-                continue
-            block = allowed[key]
+            key = _source_key(block, "id")
             start, end = source.get("start_offset"), source.get("end_offset")
             if start is None:
                 quote = source.get("quote")
@@ -209,14 +226,98 @@ def revalidate_evidence(repository, scope, sources):
             checked.append(
                 {
                     "evidence_id": f"E-{uuid4().hex}",
-                    "document_id": str(key[0]),
-                    "parse_version": str(key[1]),
-                    "block_id": str(key[2]),
+                    "document_id": key[0],
+                    "parse_version": key[1],
+                    "block_id": key[2],
                     "locator": block["locator"],
                     "start_offset": start,
                     "end_offset": end,
                     "text": block["text"][start:end],
+                    "display_name": status["display_name"],
                 }
             )
     repository.validate_scope(scope)
     return checked
+
+
+def refresh_scoped_citations(repository, scope, sources):
+    """Return current public names for valid citations in the same source order."""
+    if not sources:
+        repository.validate_scope(scope)
+        return []
+    with repository.transaction() as connection:
+        connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        refreshed = []
+        for source, status, block in _scoped_source_statuses(
+            repository, connection, scope, sources
+        ):
+            if block is None:
+                refreshed.append(None)
+                continue
+            updated = {
+                **source,
+                "locator": block["locator"],
+                "display_name": status["display_name"],
+            }
+            if status["name_collision"]:
+                updated["identity_hint"] = str(source["document_id"])[:8]
+            else:
+                updated.pop("identity_hint", None)
+            refreshed.append(updated)
+    repository.validate_scope(scope)
+    return refreshed
+
+
+def read_scoped_context(repository, scope, source, *, limit=1200):
+    """Read the issued block and adjacent readable blocks inside the original scope."""
+    wanted = _source_key(source)
+    with repository.transaction() as connection:
+        connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        bounds = repository._scope_bounds(connection, scope)
+        [status] = source_statuses(connection, [source])
+        if status["status"] != "available":
+            raise KnowledgeError("INVALID_ARGUMENT", "本轮证据已不可读", 422)
+        selection = next((item for item in bounds if str(item[0]["id"]) == wanted[0]), None)
+        if selection is None:
+            raise KnowledgeError("INVALID_ARGUMENT", "本轮证据不在当前资料范围内", 422)
+        document, blocks, start, end = selection
+        center = next(
+            (i for i in range(start, end) if _source_key(blocks[i], "id") == wanted),
+            None,
+        )
+        if center is None:
+            raise KnowledgeError("INVALID_ARGUMENT", "本轮证据不在当前资料范围内", 422)
+        locators = list(source_locators(blocks, document["format"]))
+        previous = next(
+            (i for i in range(center - 1, start - 1, -1) if blocks[i]["kind"] != "heading"),
+            None,
+        )
+        following = next(
+            (i for i in range(center + 1, end) if blocks[i]["kind"] != "heading"),
+            None,
+        )
+        rows = []
+        for index in (center, previous, following):
+            if index is None:
+                continue
+            block = blocks[index]
+            text = block["text"]
+            if index == center:
+                padding = (limit - (source["end_offset"] - source["start_offset"])) // 2
+                offset = max(0, min(source["start_offset"] - padding, len(text) - limit))
+            else:
+                offset = max(0, len(text) - limit) if index == previous else 0
+            rows.append(
+                {
+                    "document_id": block["document_id"],
+                    "parse_version": block["parse_version"],
+                    "block_id": block["id"],
+                    "locator": locators[index],
+                    "start_offset": offset,
+                    "end_offset": min(offset + limit, len(text)),
+                    "text": text[offset : offset + limit],
+                    "display_name": document["display_name"],
+                }
+            )
+    repository.validate_scope(scope)
+    return rows

@@ -6,6 +6,7 @@ import logging
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from time import monotonic
 
@@ -39,12 +40,16 @@ def _vectorize(query):
         raise DemoError("KNOWLEDGE_VECTOR_UNAVAILABLE", "本机向量暂不可用", 503, True) from error
 
 
-async def _run_local(function, *args, **kwargs):
+async def _run_local(function, *args, local_timeout=None, on_late=None, **kwargs):
     from functools import partial
 
+    timeout = _LOCAL_TIMEOUT_SECONDS if local_timeout is None else local_timeout
+    if timeout <= 0:
+        raise DemoError("KNOWLEDGE_TIMEOUT", "资料检索超时，请重试", 504, True)
     slots = _local_slots
     if not slots.acquire(blocking=False):
         raise DemoError("KNOWLEDGE_BUSY", "资料检索繁忙，请稍后重试", 503, True)
+    future = None
     try:
         try:
             future = _executor.submit(partial(function, *args, **kwargs))
@@ -52,9 +57,20 @@ async def _run_local(function, *args, **kwargs):
             slots.release()
             raise
         future.add_done_callback(lambda _: slots.release())
-        async with asyncio.timeout(_LOCAL_TIMEOUT_SECONDS):
+        async with asyncio.timeout(timeout):
             return await asyncio.wrap_future(future)
-    except TimeoutError as exc:
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        if on_late is not None and future is not None:
+            loop = asyncio.get_running_loop()
+
+            def report_late(completed):
+                if not completed.cancelled():
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(on_late)
+
+            future.add_done_callback(report_late)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         raise DemoError("KNOWLEDGE_TIMEOUT", "资料检索超时，请重试", 504, True) from exc
     except (ValueError, OSError) as exc:
         raise DemoError("KNOWLEDGE_UNAVAILABLE", "资料检索暂不可用，请重试", 503, True) from exc
@@ -123,6 +139,18 @@ def _location(source):
     elif locator.get("block"):
         location.append(f"正文块 {locator['block']}")
     return locator, " ".join(location)
+
+
+def only_materials(question):
+    return bool(
+        re.search(
+            r"(?:只|仅).{0,8}(?:依据|根据|基于|凭|使用|用|参考|读|看|限于)"
+            r".{0,8}(?:资料|材料|文档|原文|章节|讲义|正文)"
+            r"|(?:不要|不需要|无需|禁止).{0,8}(?:补充|使用|加入|引入|参考|引用)"
+            r".{0,8}(?:常识|一般知识|外部知识|资料外)",
+            question,
+        )
+    )
 
 
 async def _query_vector(repository, query, scope):
@@ -325,12 +353,7 @@ async def _answer(mimo, repository, question, history, scope, retrieval_mode, me
         display.append(message)
         speech.append(message)
         segments.append({"text": message, "citations": [], "kind": "insufficient"})
-    only_materials = re.search(
-        r"(?:只|仅).{0,8}(?:依据|根据|基于|使用|参考|看).{0,8}(?:资料|材料|文档|原文)"
-        r"|(?:不要|不需要|无需|禁止).{0,8}(?:补充|使用|加入).{0,8}(?:常识|一般知识|资料外)",
-        question,
-    )
-    general = "" if only_materials else draft["general"].strip()[:2000]
+    general = "" if only_materials(question) else draft["general"].strip()[:2000]
     if general:
         display.append(f"模型补充：{general}")
         speech.append(f"模型补充，{general}")

@@ -30,6 +30,81 @@ void main() {
     updatedAt: 1000,
   );
 
+  test('harness history projects only signed, completed pairs for the same scope and study', () {
+    TurnRecord pair(
+      String text, {
+      String conversation = 'current',
+      int scopeEpoch = 3,
+      String? study,
+      String? proof = 'proof',
+      GenerationStatus status = GenerationStatus.completed,
+      String answer = '正文及空白必须与原回执一致  ',
+    }) => TurnRecord(
+      id: text,
+      conversationId: conversation,
+      ordinal: 0,
+      source: TurnSource.text,
+      userText: text,
+      assistantText: answer,
+      status: status,
+      createdAt: 0,
+      updatedAt: 0,
+      scopeEpoch: scopeEpoch,
+      studyRecordId: study,
+      historyProof: proof,
+      answerStatus: AnswerStatus.partial,
+    );
+
+    final records = [
+      pair('最早'),
+      pair('第一'),
+      pair('第二'),
+      pair('第三'),
+      pair('其他会话', conversation: 'other'),
+      pair('旧范围', scopeEpoch: 2),
+      pair('自学追问', study: 'round'),
+      pair('旧轮未签名', proof: null),
+      pair('待完成', status: GenerationStatus.pending),
+    ];
+    expect(
+      harnessContext(records, 'current', 3).map((pair) => pair['question']),
+      ['第一', '第二', '第三'],
+    );
+    expect(harnessContext(records, 'current', 3, studyRecordId: 'round'), [
+      {'question': '自学追问', 'answer': '正文及空白必须与原回执一致  ', 'proof': 'proof'},
+    ]);
+    final oversized = pair('大回复', answer: '证' * 6000);
+    expect(
+      harnessContext(
+        [...records, oversized],
+        'current',
+        3,
+      ).map((pair) => pair['question']),
+      ['第一', '第二', '第三'],
+    );
+    final longAnswer1 = pair('长回复一', answer: '证' * 4000);
+    final longAnswer2 = pair('长回复二', answer: '证' * 4000);
+    expect(
+      harnessContext(
+        [...records, longAnswer1, longAnswer2],
+        'current',
+        3,
+      ).map((pair) => pair['question']),
+      ['长回复二'],
+    );
+    final restored = TurnRecord.fromJson(records[1].toJson());
+    expect(restored.answerStatus, AnswerStatus.partial);
+    expect(restored.historyProof, 'proof');
+    expect(
+      validContext(
+        records,
+        'current',
+        scopeEpoch: 3,
+      ).map((message) => message['content']),
+      isNot(contains('自学追问')),
+    );
+  });
+
   test('save and reload preserve history and last selection', () async {
     final a = await repository.create();
     await repository.claim(a.id, 'page-a');

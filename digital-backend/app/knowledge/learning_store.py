@@ -1,9 +1,13 @@
 """Durable learning records and atomic, replay-safe revision updates."""
 
+import asyncio
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from uuid import UUID, uuid4
 
+import psycopg
 from psycopg.types.json import Jsonb
+from starlette.concurrency import run_in_threadpool as background
 
 from app.knowledge.repository import KnowledgeError, KnowledgeRepository
 
@@ -298,6 +302,48 @@ class LearningStore:
         with self.repository.transaction() as connection:
             applied = self._operation(connection, record_id, operation_id, request_hash)
             return self._public_record(connection, record_id) if applied else None
+
+    def _claim_assessment_attempt(self, record_id):
+        try:
+            connection = psycopg.connect(
+                **self.repository.connection,
+                connect_timeout=3,
+                autocommit=True,
+                options="-c statement_timeout=3000",
+            )
+            try:
+                (owned,) = connection.execute(
+                    "SELECT pg_try_advisory_lock(hashtextextended(%s, 0))",
+                    [f"{self.repository.schema}:learning-assessment:{record_id}"],
+                ).fetchone()
+                return connection, owned
+            except BaseException:
+                connection.close()
+                raise
+        except psycopg.Error as error:
+            raise KnowledgeError(
+                "KNOWLEDGE_STORAGE", "本机资料数据库操作未成功，请检查服务后重试", 503, True
+            ) from error
+
+    @asynccontextmanager
+    async def own_assessment_attempt(self, record_id):
+        """Serialize attempts across processes without an open transaction during grading."""
+        claiming = asyncio.create_task(background(self._claim_assessment_attempt, record_id))
+        try:
+            connection, owned = await asyncio.shield(claiming)
+        except asyncio.CancelledError:
+
+            def close_abandoned_claim(task):
+                if not task.cancelled() and task.exception() is None:
+                    task.result()[0].close()
+
+            claiming.add_done_callback(close_abandoned_claim)
+            raise
+        try:
+            # PostgreSQL frees a session lock when the connection or process exits.
+            yield owned
+        finally:
+            connection.close()
 
     def enabled_topics(self, document_id):
         with self.repository.transaction() as connection:

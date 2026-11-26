@@ -1,10 +1,13 @@
 """Transitions and public state for a V2.8 whole-document learning round."""
 
+import asyncio
 import json
+import logging
 from collections import Counter
 from datetime import UTC, datetime
 from hashlib import sha256
-from uuid import uuid5
+from time import monotonic
+from uuid import UUID, uuid4, uuid5
 
 from starlette.concurrency import run_in_threadpool as background
 
@@ -13,10 +16,16 @@ from app.learning import generation, whole_document
 from app.learning.deepseek import RATINGS
 
 _CARD_FIELDS = ("id", "type", "topic", "topic_id", "text", "number", "type_order")
+ASSESSMENT_ACTIONS = frozenset(("document-answer", "document-retry"))
+_assessment_logger = logging.getLogger("uvicorn.error.learning")
 
 
 def request_hash(action, inputs):
-    arguments = {key: value for key, value in inputs.items() if value is not None and value != []}
+    arguments = {
+        key: value
+        for key, value in inputs.items()
+        if key != "retry_pending" and value is not None and value != []
+    }
     encoded = json.dumps([action, arguments], sort_keys=True, default=str).encode()
     return sha256(encoded).hexdigest()
 
@@ -29,6 +38,48 @@ def _current(assessment):
     identity = assessment.get("current_question_id")
     return next(
         (question for question in assessment["questions"] if question["id"] == identity), None
+    )
+
+
+def _feedback(result):
+    if result is None:
+        return None
+    public = {key: val for key, val in result.items() if key != "submission_operation_id"}
+    if question_id := result.get("question_id"):
+        public.setdefault("feedback_id", str(uuid5(UUID(question_id), "learning-feedback")))
+    return public
+
+
+def assessment_receipt(record, question_id, operation_id, status):
+    assessment = record["state"].get("assessment") or {}
+    result = _feedback(assessment.get("results", {}).get(question_id))
+    if status == "saved" and result is None:
+        raise _conflict()
+    pending = assessment.get("pending_answer")
+    logical_id = (
+        ((assessment.get("results") or {}).get(question_id) or {}).get("submission_operation_id")
+        or (pending["operation_id"] if pending and pending["question_id"] == question_id else None)
+        or str(operation_id)
+    )
+    receipt = {
+        "status": status,
+        "question_id": question_id,
+        "operation_id": logical_id,
+        "auto_play": status == "saved",
+    }
+    if result:
+        receipt.update(feedback_id=result.get("feedback_id"), feedback=result)
+    return receipt
+
+
+def log_assessment(operation_id, started, outcome, *, attempt_id=None):
+    _assessment_logger.info(
+        "learning_assessment operation_id=%s step=%s attempt_id=%s elapsed_ms=%d outcome=%s",
+        operation_id,
+        "attempt" if attempt_id is not None else "delivery",
+        attempt_id or "-",
+        int((monotonic() - started) * 1000),
+        outcome,
     )
 
 
@@ -77,11 +128,11 @@ def present(state, *, history=False):
             "current_question_id": current["id"] if current else None,
             "current_question": _card(current) if current else None,
             "pending_answer": (
-                {"question_id": pending["question_id"], "answer": pending["answer"]}
+                {field: pending[field] for field in ("question_id", "answer", "operation_id")}
                 if pending
                 else None
             ),
-            "feedback": assessment["results"].get(current["id"]) if current else None,
+            "feedback": _feedback(assessment["results"].get(current["id"])) if current else None,
         }
         if history:
             view.update(
@@ -90,7 +141,9 @@ def present(state, *, history=False):
                     for question in assessment["questions"]
                     if question["id"] in assessment["results"]
                 ],
-                results=assessment["results"],
+                results={
+                    identity: _feedback(item) for identity, item in assessment["results"].items()
+                },
             )
         public["assessment"] = view
     return public
@@ -98,6 +151,10 @@ def present(state, *, history=False):
 
 def _invalid(message, code="LEARNING_INVALID_ACTION"):
     return DemoError(code, message, 409, True)
+
+
+def _conflict(message="学习进度已更新，请刷新后重试"):
+    return _invalid(message, "LEARNING_CONFLICT")
 
 
 class Session:
@@ -122,8 +179,6 @@ class Session:
             return await self.material(record, scope, action, inputs, save)
         if action in {"document-select", "document-continue"}:
             return await self.card(state, action, inputs, save)
-        if action in {"document-answer", "document-retry"}:
-            return await self.assess_answer(state, operation_id, action, inputs, save)
         if action == "document-results":
             return await self.results(state, operation_id, save)
         raise DemoError("LEARNING_INVALID_ACTION", "此操作不适用于当前学习记录", 422)
@@ -202,22 +257,83 @@ class Session:
 
         return await save(select, anchors=question["sources"])
 
-    async def assess_answer(self, state, operation_id, action, inputs, save):
-        assessment = state.get("assessment")
-        question = _current(assessment) if assessment else None
-        if not question or question["id"] != str(inputs.get("question_id")):
-            raise _invalid("本次提交不属于当前的题卡")
-        if action == "document-retry":
+    async def assess_answer(
+        self, record_id, revision, operation_id, action, inputs, fingerprint, save
+    ):
+        question_id = str(inputs.get("question_id"))
+        answer = (inputs.get("text") or "").strip()
+        legacy_retry = action == "document-retry"
+        retry = legacy_retry or inputs.get("retry_pending") is True
+        async with self.store.own_assessment_attempt(record_id) as owned:
+            record = await background(self.store.get, record_id)
+            state = record["state"]
+            assessment = state.get("assessment") or {}
+            question = _current(assessment) if assessment else None
             pending = assessment.get("pending_answer")
-            if state["phase"] != "pending_review" or not pending:
-                raise _invalid("当前题没有可以重试的原答案")
-            answer = pending["answer"]
-        else:
-            if state["phase"] != "question":
-                raise _invalid("这道题已提交，请查看反馈或重试原答案")
-            answer = (inputs.get("text") or "").strip()
-            if not answer:
-                raise DemoError("LEARNING_INVALID_ACTION", "请输入答案", 422)
+            result = assessment.get("results", {}).get(question_id)
+            logical = result or (
+                pending if pending and pending["question_id"] == question_id else {}
+            )
+            submission_id = logical.get("submission_operation_id") or logical.get("operation_id")
+            same_submission = submission_id == str(operation_id)
+
+            def receipt(current, status):
+                return current, assessment_receipt(current, question_id, operation_id, status)
+
+            if same_submission:
+                if legacy_retry or answer != logical.get("answer"):
+                    raise _conflict("此操作标识对应不同作答")
+                if result or not retry or record["revision"] > revision:
+                    return receipt(record, "replayed")
+            else:
+                previous = await background(
+                    self.store.operation_applied, record_id, operation_id, fingerprint
+                )
+                if previous:
+                    return receipt(previous, "replayed")
+                if retry and not legacy_retry:
+                    raise _conflict("重试必须使用当前待评答案的原提交标识")
+
+            if not question:
+                raise _invalid("请先打开当前考核题")
+            if question["id"] != question_id:
+                raise _conflict("本次提交不属于当前的题卡")
+            if result:
+                if not retry and answer == result["answer"]:
+                    return receipt(record, "replayed")
+                raise _conflict("本题已有正式评阅，请查看原反馈")
+            if pending:
+                if not legacy_retry and answer != pending["answer"]:
+                    raise _conflict("本题已有不同的待评答案")
+                if not retry or not owned:
+                    return receipt(record, "pending")
+                answer = pending["answer"]
+                submission_id = pending["operation_id"]
+            elif retry:
+                raise _conflict("当前题没有可以重试的原答案")
+            elif state["phase"] != "question" or not answer:
+                raise DemoError("LEARNING_INVALID_ACTION", "请输入当前题的作答", 422)
+            else:
+                submission_id = str(operation_id)
+            if record["status"] != "active" or record["revision"] != revision:
+                raise _conflict()
+            if not owned:
+                raise _invalid("正在评阅本题，请稍候", "LEARNING_REVIEW_IN_PROGRESS")
+            completed = await self._grade(
+                record,
+                question,
+                answer,
+                submission_id,
+                operation_id,
+                save,
+                new_attempt_operation=retry and not legacy_retry,
+            )
+            return receipt(completed, "saved")
+
+    async def _grade(
+        self, record, question, answer, submission_id, operation_id, save, *, new_attempt_operation
+    ):
+        attempt_id = uuid4()
         anchors = question["sources"]
 
         def save_pending(saved):
@@ -225,38 +341,64 @@ class Session:
             saved["assessment"]["pending_answer"] = {
                 "answer": answer,
                 "question_id": question["id"],
-                "operation_id": str(operation_id),
+                "operation_id": submission_id,
+                "attempt_id": str(attempt_id),
             }
 
-        pending_record = await save(save_pending, anchors=anchors)
-        grade = await self.grader.grade(question, answer)
-        await generation.verify(
-            self.grader,
-            [(grade["reference_answer"], "\n".join(source["quote"] for source in anchors))],
-        )
-        finished = len(assessment["results"]) == 4
+        finished = len(record["state"]["assessment"]["results"]) == 4
 
         def publish(saved):
-            saved["phase"] = "feedback"
             saved_assessment = saved["assessment"]
+            pending = saved_assessment.get("pending_answer")
+            if not pending or pending.get("attempt_id") != str(attempt_id):
+                raise _conflict()
+            saved["phase"] = "feedback"
             saved_assessment.pop("pending_answer")
             saved_assessment["results"][question["id"]] = {
                 **grade,
                 "question_id": question["id"],
                 "question": question["text"],
+                "submission_operation_id": submission_id,
+                "feedback_id": str(uuid5(UUID(question["id"]), "learning-feedback")),
                 "topic_id": question["topic_id"],
                 "answer": answer,
                 "sources": [whole_document.public_anchor(source) for source in anchors],
                 "graded_at": datetime.now(UTC).isoformat(),
             }
 
-        return await save(
-            publish,
-            current=pending_record,
-            identity=uuid5(operation_id, "v2.8-feedback"),
-            anchors=anchors,
-            finish=finished,
-        )
+        started, outcome = monotonic(), "error"
+        try:
+            pending_record = await save(
+                save_pending,
+                current=record,
+                identity=attempt_id if new_attempt_operation else operation_id,
+                anchors=anchors,
+            )
+            pending = pending_record["state"]["assessment"].get("pending_answer")
+            if not pending or pending.get("attempt_id") != str(attempt_id):
+                raise _conflict()
+            grade = await self.grader.grade(question, answer)
+            await generation.verify(
+                self.grader,
+                [(grade["reference_answer"], "\n".join(source["quote"] for source in anchors))],
+            )
+            result = await save(
+                publish,
+                current=pending_record,
+                identity=uuid5(attempt_id, "learning-feedback"),
+                anchors=anchors,
+                finish=finished,
+            )
+            outcome = "saved"
+            return result
+        except DemoError as error:
+            outcome = error.code
+            raise
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        finally:
+            log_assessment(submission_id, started, outcome, attempt_id=attempt_id)
 
     async def results(self, state, operation_id, save):
         assessment = state.get("assessment")

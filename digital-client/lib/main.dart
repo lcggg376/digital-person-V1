@@ -1276,6 +1276,12 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                       style: const TextStyle(fontSize: 12),
                     ),
                     const SizedBox(height: 4),
+                    if (AnswerStatus.fromWire(message['answer_status'])?.label
+                        case final String label)
+                      Text(
+                        label,
+                        style: Theme.of(context).textTheme.labelSmall,
+                      ),
                     if (record != null &&
                         (record.segments.isNotEmpty ||
                             record.citations.isNotEmpty))
@@ -1329,8 +1335,12 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
 
   static const exchangeStyle = TextStyle(fontSize: 14, height: 1.4);
 
-  String exchangeText(Map<String, String> message) =>
-      '${message['role'] == 'user' ? '你' : '小七'}：${message['content']}${messageStatus(message, showPending: false)}';
+  String exchangeText(Map<String, String> message) => [
+    if (AnswerStatus.fromWire(message['answer_status'])?.label
+        case final String label)
+      label,
+    '${message['role'] == 'user' ? '你' : '小七'}：${message['content']}${messageStatus(message, showPending: false)}',
+  ].join('\n');
 
   Widget exchangeItem(Map<String, String> message) {
     final record = message['role'] == 'assistant'
@@ -1345,6 +1355,8 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Text('小七：', style: exchangeStyle),
+          if (record.answerStatus?.label case final String label)
+            Text(label, style: const TextStyle(fontSize: 12)),
           SourceAnswer(record: record, library: library),
         ],
       );
@@ -2382,6 +2394,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                     if (libraryOpen) ...[
                       Positioned.fill(
                         child: LibraryPane(
+                          feedbackAudio: demo,
                           controller: library,
                           onClose: closeLibrary,
                           onResumeWholeDocument: resumeWholeLearning,

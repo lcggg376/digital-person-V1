@@ -4,14 +4,17 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request, Response
+from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
+from app.agent_harness.history import HistoryPair
+from app.demo import ScopedResponse, log_knowledge_delivery
 from app.knowledge.api import Scope
 from app.knowledge.api import service as knowledge_service
 from app.knowledge.learning_store import LearningStore
 from app.learning.deepseek import DeepSeekGrader
-from app.learning.service import LearningService
+from app.learning.service import LearningService, StudyReply
 
 router = APIRouter(prefix="/api/v1/learning", tags=["learning"])
 
@@ -77,10 +80,13 @@ class LearningAction(Input):
     operation_id: UUID
     stage_id: UUID | None = None
     question_id: UUID | None = None
+    retry_pending: bool | None = None
     question_type: Literal["概念", "业务运用", "取舍权衡", "成本风险"] | None = None
     point_id: UUID | None = None
     draft_id: UUID | None = None
     text: str | None = Field(default=None, min_length=1, max_length=4000)
+    conversation_id: UUID | None = None
+    harness_history: list[HistoryPair] = Field(default_factory=list, max_length=3)
     rating: str | None = Field(default=None, max_length=20)
     remove_stage_ids: list[UUID] = Field(default_factory=list, max_length=6)
 
@@ -99,6 +105,7 @@ async def learning_service_for(request):
                 state.mimo,
                 state.qa_registry,
                 grader=DeepSeekGrader(state.mimo.settings),
+                harness_state=state,
             )
     return state.learning_service
 
@@ -170,9 +177,18 @@ async def record(record_id: UUID, request: Request, history: bool = False):
 async def actions(record_id: UUID, values: LearningAction, request: Request):
     service = await learning_service_for(request)
     payload = values.model_dump(mode="json", exclude={"action", "revision", "operation_id"})
-    return await service.act(
+    result = await service.act(
         record_id, values.revision, values.operation_id, values.action, **payload
     )
+    if isinstance(result, StudyReply):
+        return ScopedResponse(
+            jsonable_encoder(result.content),
+            service.registry.lock,
+            result.verify,
+            deadline=result.turn.deadline,
+            complete=lambda state: log_knowledge_delivery(result.turn.turn_id, state),
+        )
+    return result
 
 
 @router.post("/records/{record_id}/cancel", status_code=204)

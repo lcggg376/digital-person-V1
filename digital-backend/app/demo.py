@@ -16,6 +16,7 @@ from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.agent_harness.history import HistoryPair
 from app.core.config import Settings
 
 MAX_INPUT_AUDIO = 1024 * 1024
@@ -67,36 +68,86 @@ class HttpTurn:
     scoped: bool = False
 
 
-class ScopedChatResponse(JSONResponse):
-    def __init__(self, content, registry, token, current, active, conversation_id):
+class ScopedResponse(JSONResponse):
+    def __init__(
+        self,
+        content,
+        lock,
+        publisher,
+        *,
+        deadline=None,
+        complete=None,
+    ):
         super().__init__(content)
-        self.registry, self.token, self.current = registry, token, current
-        self.active, self.conversation_id = active, conversation_id
+        self.lock, self.publisher, self.deadline = lock, publisher, deadline
+        self.complete = complete
 
     async def __call__(self, scope, receive, send):
         delivery = "delivery_failed"
+        started = False
+
+        async def track(message):
+            nonlocal started
+            started = True
+            await send(message)
+
         try:
-            async with self.registry.lock:
-                if self.token.invalid:
-                    error = DemoError("SCOPE_INVALID", "所选资料已删除，请重新选择", 409)
-                    response = JSONResponse({"error": error.payload()}, status_code=error.status)
-                elif self.current.cancelled:
-                    error = DemoError("TURN_CANCELLED", "本次文字请求已取消", 409)
-                    response = JSONResponse({"error": error.payload()}, status_code=error.status)
+            async with asyncio.timeout_at(self.deadline), self.lock:
+                try:
+                    await self.publisher()
+                except DemoError as error:
+                    delivery = error.code
+                    async with asyncio.timeout(5):
+                        await _chat_error_response(error)(scope, receive, track)
                 else:
-                    response = self
-                async with asyncio.timeout(5):
-                    if response is self:
-                        await super().__call__(scope, receive, send)
-                        delivery = "published"
-                    else:
-                        await response(scope, receive, send)
-                        delivery = error.code
+                    async with asyncio.timeout(5):
+                        await super().__call__(scope, receive, track)
+                    delivery = "published"
+        except TimeoutError:
+            if started or self.deadline is None:
+                raise
+            from app.agent_harness.runtime import timeout_error
+
+            error = timeout_error()
+            delivery = error.code
+            await _chat_error_response(error)(scope, receive, send)
         finally:
-            log_knowledge_delivery(self.current.turn_id, delivery)
-            self.registry.unregister(self.token)
-            if self.active.get(self.conversation_id) is self.current:
-                del self.active[self.conversation_id]
+            if self.complete is not None:
+                self.complete(delivery)
+
+
+class ScopedChatResponse(ScopedResponse):
+    def __init__(
+        self,
+        content,
+        registry,
+        token,
+        current,
+        active,
+        conversation_id,
+        *,
+        revalidate=None,
+        deadline=None,
+    ):
+        async def verify():
+            if revalidate is not None and not token.invalid and not current.cancelled:
+                await revalidate()
+            if token.invalid:
+                raise DemoError("SCOPE_INVALID", "所选资料已删除，请重新选择", 409)
+            if current.cancelled:
+                raise DemoError("TURN_CANCELLED", "本次文字请求已取消", 409)
+
+        def complete(delivery):
+            log_knowledge_delivery(current.turn_id, delivery)
+            registry.unregister(token)
+            if active.get(conversation_id) is current:
+                del active[conversation_id]
+
+        super().__init__(content, registry.lock, verify, deadline=deadline, complete=complete)
+
+
+def _chat_error_response(error):
+    return JSONResponse({"error": error.payload()}, status_code=error.status)
 
 
 def log_knowledge_delivery(turn_id, status):
@@ -112,6 +163,14 @@ class ChatInput(BaseModel):
     history: list[Message] = Field(default_factory=list, max_length=20)
     scope: dict | None = None
     retrieval_mode: Literal["vector", "keyword", "hybrid"] = "hybrid"
+    retrieval_mode_explicit: bool | None = None
+    harness_history: list[HistoryPair] = Field(default_factory=list, max_length=3)
+
+    @property
+    def mode_locked(self):
+        if self.retrieval_mode_explicit is not None:
+            return self.retrieval_mode_explicit or self.retrieval_mode != "hybrid"
+        return "retrieval_mode" in self.model_fields_set
 
     @model_validator(mode="after")
     def valid_context(self):
@@ -272,24 +331,55 @@ def parse_answer_scope(scope):
     return scope
 
 
-async def validate_answer_scope(request, scope):
+async def validate_answer_scope(request, scope, *, deadline=None):
     from app.knowledge.answer import _run_local
     from app.knowledge.api import service
 
-    scope = parse_answer_scope(scope)
-    current = await _run_local(service, request)
-    await _run_local(current.repository.validate_scope, scope)
+    try:
+        async with asyncio.timeout_at(deadline):
+            scope = parse_answer_scope(scope)
+            current = await _run_local(service, request)
+            await _run_local(current.repository.validate_scope, scope)
+    except TimeoutError:
+        from app.agent_harness.runtime import timeout_error
+
+        raise timeout_error() from None
     return current.repository, scope
 
 
 async def answer_turn(
-    app, request, question, history, scope, retrieval_mode="hybrid", turn_id=None
+    app,
+    request,
+    question,
+    history,
+    scope,
+    retrieval_mode="hybrid",
+    turn_id=None,
+    *,
+    harness=None,
+    locked_mode=False,
 ):
     if scope is None:
         text = await app.state.mimo.chat(question, history)
         return {"assistant_text": text, "speech_text": text}
     from app.knowledge.answer import answer
 
+    if harness is not None:
+        from app.agent_harness.runtime import answer as run_harness
+
+        current_repository, scope = await validate_answer_scope(
+            request, scope, deadline=harness.deadline
+        )
+        return await run_harness(
+            app.state.harness_provider,
+            app.state.harness_key,
+            current_repository,
+            question.strip(),
+            scope,
+            harness,
+            mode=retrieval_mode,
+            locked=locked_mode,
+        )
     current_repository, scope = await validate_answer_scope(request, scope)
     return await answer(
         app.state.mimo,
@@ -314,7 +404,12 @@ def health(request: Request):
 
 @router.post("/chat/respond")
 async def respond(body: ChatInput, request: Request):
+    from app.agent_harness.runtime import Turn
+
     active = request.app.state.http_turns
+    harness = None
+    if body.scope is not None and request.app.state.settings.agent_scoped_qa_enabled:
+        harness = Turn.start(body.turn_id, body.conversation_id, body.harness_history)
     if (body.conversation_id, body.turn_id) in request.app.state.cancelled_http_turns:
         raise DemoError("TURN_CANCELLED", "本次文字请求已取消", 409)
     # Runtime IDs are unguessable UUIDs; no conversation text is stored server-side.
@@ -334,6 +429,7 @@ async def respond(body: ChatInput, request: Request):
                 scope,
                 body.retrieval_mode,
                 body.turn_id,
+                **({"harness": harness, "locked_mode": body.mode_locked} if harness else {}),
             )
         ),
         scoped=token is not None,
@@ -353,8 +449,22 @@ async def respond(body: ChatInput, request: Request):
         }
         if token is not None:
             response.update(result)
+            deadline = harness.deadline if harness else None
+            revalidate = None
+            if harness is not None:
+
+                async def revalidate():
+                    await validate_answer_scope(request, scope, deadline=deadline)
+
             scoped_response = ScopedChatResponse(
-                response, registry, token, current, active, body.conversation_id
+                response,
+                registry,
+                token,
+                current,
+                active,
+                body.conversation_id,
+                revalidate=revalidate,
+                deadline=deadline,
             )
             response_owns_cleanup = True
             return scoped_response

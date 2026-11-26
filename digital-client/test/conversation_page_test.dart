@@ -37,6 +37,76 @@ void main() {
       (_) async => null,
     );
   });
+
+  test('scoped chat persists terminal status and reuses only signed current-scope history', () async {
+    final repository = DriftConversationRepository(NativeDatabase.memory());
+    final requests = <Map<String, dynamic>>[];
+    final client = MockClient((request) async {
+      Object result = {'valid': true};
+      if (request.url.path.endsWith('/chat/respond')) {
+        requests.add(
+          Map<String, dynamic>.from(jsonDecode(request.body) as Map),
+        );
+        result = {
+          'assistant_text': '材料支持第一步，第二步需要核实。',
+          'speech_text': '材料支持第一步，第二步需要核实。',
+          'citations': [],
+          'answer_status': 'partial',
+          'history_proof': 'proof-${requests.length}',
+        };
+      }
+      return http.Response(
+        jsonEncode(result),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    });
+    final manager = ConversationCoordinator(
+      repository,
+      createRuntime: (id, journal) => DemoController(
+        conversationId: id,
+        journal: journal,
+        client: client,
+        recorder: fixture.TestRecorder(),
+      ),
+    );
+    addTearDown(() async {
+      manager.dispose();
+      await repository.close();
+    });
+    await manager.initialize();
+    final demo = manager.current!;
+    await demo.journal!.changeScope({
+      'documents': [
+        {'document_id': 'material', 'parse_version': 'version-a'},
+      ],
+    });
+    await demo.sendText('为什么要先核对？');
+    await demo.sendText('第二步需要什么？');
+    expect(requests.first['retrieval_mode_explicit'], false);
+    expect(requests[1]['harness_history'], [
+      {
+        'question': '为什么要先核对？',
+        'answer': '材料支持第一步，第二步需要核实。',
+        'proof': 'proof-1',
+      },
+    ]);
+    expect(demo.messages.last['answer_status'], 'partial');
+    final saved = await repository.turns(demo.conversation);
+    expect(saved.first.answerStatus, AnswerStatus.partial);
+    expect(saved.first.historyProof, 'proof-1');
+    await demo.journal!.changeScope({
+      'documents': [
+        {'document_id': 'material', 'parse_version': 'version-b'},
+      ],
+    });
+    demo.retrievalMode = 'keyword';
+    await demo.sendText('新版本怎么看？');
+    expect(requests.last['retrieval_mode'], 'keyword');
+    expect(requests.last['retrieval_mode_explicit'], true);
+    expect(requests.last.containsKey('harness_history'), false);
+  });
+
   testWidgets('原聊天与资料已删除后资料库仍能回看失效来源', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);

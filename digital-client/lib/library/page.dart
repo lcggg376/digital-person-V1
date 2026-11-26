@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../demo_controller.dart';
 import 'controller.dart';
 import 'learning_progress.dart';
 import 'learning_topics.dart';
@@ -15,12 +16,14 @@ class LibraryPane extends StatefulWidget {
     this.audioCleanupPending = false,
     this.onRetryAudio,
     this.onResumeWholeDocument,
+    this.feedbackAudio,
   });
   final LibraryController controller;
   final VoidCallback onClose;
   final bool audioCleanupPending;
   final VoidCallback? onRetryAudio;
   final ResumeWholeDocument? onResumeWholeDocument;
+  final DemoController? feedbackAudio;
   @override
   State<LibraryPane> createState() => _LibraryPaneState();
 }
@@ -83,6 +86,7 @@ class _LibraryPaneState extends State<LibraryPane> {
           return LearningProgressPage(
             library: c,
             documentId: documentId,
+            feedbackAudio: widget.feedbackAudio,
             onResume: resume == null
                 ? null
                 : (document, record) async {
