@@ -36,6 +36,7 @@ class Confirmation(Input):
 
 class Mastery(Input):
     mark: Literal["已掌握", "部分掌握", "未掌握"]
+    record_id: UUID | None = None
 
 
 def catalog(service=Depends(knowledge_service)):
@@ -78,7 +79,7 @@ async def confirm(values: Confirmation, request: Request, current=Depends(catalo
     advice, error = None, None
     try:
         advice = await _topic_advice(
-            DeepSeekGrader(request.app.state.mimo.settings), confirmed["suggestion"], review
+            DeepSeekGrader(request.app.state.settings), confirmed["suggestion"], review
         )
     except DemoError as e:
         error = e.message
@@ -133,4 +134,4 @@ def progress(
 
 @router.patch("/progress/{document_id}/mastery")
 def mark_mastery(document_id: UUID, values: Mastery, current=Depends(catalog)):
-    return current.mark_mastery(document_id, values.mark)
+    return current.mark_mastery(document_id, values.mark, values.record_id)

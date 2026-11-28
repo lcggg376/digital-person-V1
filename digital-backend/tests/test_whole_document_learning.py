@@ -11,11 +11,11 @@ import httpx2 as httpx
 import pytest
 from fastapi.testclient import TestClient
 from psycopg.types.json import Jsonb
+from teaching_tool_fixture import material_tool_reply, teaching_input
 from test_knowledge_reindex import vectors
 
 from app.core.config import Settings
 from app.demo import DemoError
-from app.knowledge import answer as question_answering
 from app.knowledge.embedding import make_chunks
 from app.knowledge.learning_store import LearningStore
 from app.knowledge.parsing import parse_document
@@ -302,14 +302,32 @@ def test_v31_retry_keeps_original_operation_after_restart_and_never_replays_auto
     )
 
 
-def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question(repository):
+@pytest.mark.parametrize("with_topic", [False, True], ids=["material", "registered-topic"])
+def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question(
+    repository, with_topic
+):
     original = "发生库存差异时，先暂停出库，核对批次后再恢复。"
     scope = _document(repository, [(None, original)])
     record_id = None
     grading, calls = [], []
+    quiz_budgets = []
     fail_grade = fail_review = reject_questions = True
+    explanation = "发现库存差异时，用暂停出库和核对批次来控制影响范围。"
+    kinds = (
+        ("取舍权衡", "概念", "成本风险", "概念", "业务运用")
+        if with_topic
+        else ("概念", "业务运用", "概念", "概念", "业务运用")
+    )
+    prompts = (
+        "发现库存差异后，第一步应做什么？",
+        "核对批次之前，下游希望继续出库。你会怎么处理？",
+        "没有核对批次就恢复出库，会给定位差异带来什么问题？",
+        "什么条件满足后可以恢复出库？",
+        "模拟一个班次中的差异事件，写出从发现到恢复的处理顺序。",
+    )
     settings = Settings(_env_file=None, deepseek_api_key="fake-deepseek")
     app = create_app(settings)
+    app.state.knowledge_service = SimpleNamespace(repository=repository)
     store = LearningStore(repository)
 
     def mimo(_):
@@ -319,13 +337,17 @@ def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question
         nonlocal fail_grade, fail_review
         body = json.loads(request.content)
         assert body["model"] == settings.deepseek_model
-        system, message = body["messages"]
-        payload = json.loads(message["content"])
-        if "当前一批" in system["content"]:
+        if reply := material_tool_reply(body):
+            return reply
+        system, payload = teaching_input(body)
+        if "用一小段话介绍这份资料" in system["content"]:
             calls.append("summary")
-            result = {"summary": "库存差异处置。"}
+            assert body["messages"][-1]["role"] == "tool"
+            assert original in payload["material"]
+            result = {"summary": "库存差异处置。" + original * 12}
         elif "按学习目标给出" in system["content"]:
             calls.append("plan")
+            assert body["messages"][-1]["role"] == "tool"
             result = {
                 "readings": [
                     {
@@ -334,32 +356,49 @@ def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question
                         "check": "解释如何处置",
                         "text": original,
                         "evidence_id": "E1",
-                        "quote": original,
+                        "quote": original if with_topic else "找不到的引文",
                     }
                 ]
             }
-        elif "从已经取样" in system["content"]:
+        elif "出恰好五道不同的考核题" in system["content"]:
             calls.append("quiz")
-            assert payload["topics"] == {"T1": "库存管理"}
+            assert payload["topics"] == {"T1": "库存管理" if with_topic else "差异处置"}
+            assert body["thinking"] == {"type": "disabled"}
+            quiz_budgets.append(body["max_tokens"])
+            if len(quiz_budgets) == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {"finish_reason": "length", "message": {"content": '{"questions":['}}
+                        ]
+                    },
+                )
             result = {
                 "questions": [
                     {
                         "type": question_type,
                         "topic_id": "T1",
-                        "text": f"第 {index} 批发现库存差异时，运营如何避免扩大影响？",
+                        "text": prompt,
                         "criterion": original,
-                        "sources": [{"evidence_id": "E1", "quote": original}],
+                        **(
+                            {"sources": [{"evidence_id": "E1", "quote": original}]}
+                            if with_topic
+                            else {}
+                        ),
                     }
-                    for index, question_type in enumerate(
-                        (*whole_document.QUESTION_TYPES, "概念"), 1
-                    )
+                    for question_type, prompt in zip(kinds, prompts, strict=True)
                 ]
             }
         elif "独立复核考核题" in system["content"]:
-            calls.append("business_check")
+            calls.append("knowledge_check")
             result = {
                 "verdicts": [
-                    {"business": not reject_questions, "reasoning": True, "type_matches": True}
+                    {
+                        "matches_knowledge": not reject_questions,
+                        "matching_quote_indices": [1] if with_topic else [],
+                        "material_explanation": explanation,
+                    }
                 ]
                 * 5
             }
@@ -368,14 +407,22 @@ def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question
             pending = store.get(UUID(record_id))["state"]["assessment"]["pending_answer"]
             assert pending["answer"] == payload["answer"]
             grading.append(payload["answer"])
-            assert payload["sources"][0]["quote"] == original
+            if with_topic:
+                assert payload["sources"][0]["quote"] == original
+            else:
+                assert payload["sources"] == []
+                assert payload["knowledge_point"] == "差异处置"
+                assert payload["material_explanation"] == explanation
             if fail_grade:
                 fail_grade = False
                 raise httpx.ReadTimeout("test timeout", request=request)
             result = {
                 "rating": "答对",
                 "reason": "说明了停用和核对。",
-                "reference_answer": original,
+                "reference_answer": (
+                    "增大出库范围。" if with_topic and len(grading) == 2 else original
+                ),
+                "review_advice": "试着用另一个批次的差异练习判断暂停时机。",
             }
         elif "简短复习建议" in system["content"]:
             calls.append("review")
@@ -383,10 +430,16 @@ def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question
             if fail_review:
                 fail_review = False
                 raise httpx.ReadTimeout("test timeout", request=request)
-            result = {"text": "回顾发生差异时的处置步骤。", "sources": []}
+            result = {
+                "text": "回顾发生差异时的处置步骤。",
+                "sources": [{"evidence_id": "E1", "quote": "不存在的引文"}],
+            }
         else:
             calls.append("support")
-            result = {"supported": [True] * len(payload["items"])}
+            assert with_topic, "missing plan citations should not need a support check"
+            if len(grading) == 2:
+                assert payload["items"][0]["claim"] == "增大出库范围。"
+            result = {"supported": [len(grading) != 2] * len(payload["items"])}
         return httpx.Response(
             200,
             json={
@@ -412,25 +465,32 @@ def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question
         record = _act(client, record, "document-summary")["record"]
         assert record["state"]["phase"] == "plan"
         assert record["state"]["summary"]["coverage"]["ranges"] == [{"title": "正文"}]
+        assert len(record["state"]["summary"]["text"]) > 280
         record = _act(client, record, "document-plan")["record"]
         assert record["state"]["phase"] == "study"
         assert "source" not in record["state"]["plan"]["readings"][0]
-        assert _act(client, record, "document-assessment", expect=409)["error"]["code"] == (
-            "LEARNING_TOPIC_REQUIRED"
-        )
-
-        topic = uuid4()
-        with repository.transaction() as connection:
-            connection.execute(
-                "INSERT INTO learning_topics(id,document_id,name) VALUES (%s,%s,%s)",
-                [topic, scope["documents"][0]["document_id"], "库存管理"],
-            )
+        topic = None
+        document_id = scope["documents"][0]["document_id"]
+        if with_topic:
+            topic = str(uuid4())
+            with repository.transaction() as connection:
+                connection.execute(
+                    "INSERT INTO learning_topics(id,document_id,name) VALUES (%s,%s,%s)",
+                    [topic, document_id, "库存管理"],
+                )
         assert _act(client, record, "document-assessment", expect=409)["error"]["code"] == (
             "LEARNING_UNSUITABLE_QUESTIONS"
         )
         reject_questions = False
         record = _act(client, record, "document-assessment")["record"]
         assert record["state"]["phase"] == "types"
+        type_counts = record["state"]["assessment"]["type_counts"]
+        assert type_counts == {
+            kind: {"total": kinds.count(kind), "completed": 0}
+            for kind in whole_document.QUESTION_TYPES
+        }
+        if not with_topic:
+            _act(client, record, "document-select", question_type="成本风险", expect=409)
         assert "questions" not in record["state"]["assessment"]
         assert (
             client.get(f"{BASE}/records/{record_id}?history=true").json()["state"]["assessment"][
@@ -450,7 +510,6 @@ def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question
             == "LEARNING_INVALID_ACTION"
         )
 
-        kinds = ("取舍权衡", "概念", "成本风险", "概念", "业务运用")
         question_ids = []
         for index, kind in enumerate(kinds):
             record = _act(client, record, "document-select", question_type=kind)["record"]
@@ -459,10 +518,10 @@ def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question
             question_id = current["id"]
             question_ids.append(question_id)
             assert assessment["feedback"] is None
-            assert {"criterion", "sources"}.isdisjoint(current)
-            assert current["topic_id"] == str(topic)
+            assert {"criterion", "sources", "material_explanation"}.isdisjoint(current)
+            assert current["topic_id"] == topic
             if index == 3:
-                assert current["type_order"] == 2
+                assert current["type_order"] == kinds[: index + 1].count(kind)
             operation = uuid4()
             text = "先停出库并复核批次。"
             request = {"question_id": question_id, "text": text, "operation": operation}
@@ -489,10 +548,16 @@ def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question
             feedback = record["state"]["assessment"]["feedback"]
             assert feedback["question_id"] == question_id
             assert feedback["reference_answer"] == original
+            assert feedback["review_advice"] == "试着用另一个批次的差异练习判断暂停时机。"
             assert feedback["graded_at"].endswith("+00:00")
-            assert "quote" not in feedback["sources"][0]
-            assert feedback["sources"][0]["locator"]["paragraph"] == 1
-            assert feedback["sources"][0]["available"]
+            if with_topic and index != 0:
+                assert "quote" not in feedback["sources"][0]
+                assert feedback["sources"][0]["locator"]["paragraph"] == 1
+                assert feedback["sources"][0]["available"]
+            else:
+                assert feedback["sources"] == []
+                if not with_topic:
+                    assert feedback["material_explanation"] == explanation
             assert record["state"]["assessment"]["completed"] == index + 1
             if index == 0:
                 history = client.get(f"{BASE}/records/{record_id}?history=true").json()
@@ -504,6 +569,9 @@ def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question
                 record = _act(client, record, "document-continue")["record"]
                 assert record["state"]["phase"] == "types"
         assert len(set(question_ids)) == 5 and len(grading) == 6
+        marked = client.patch(f"{BASE}/progress/{document_id}/mastery", json={"mark": "部分掌握"})
+        assert marked.status_code == 200, marked.text
+        assert marked.json() == {"document_id": document_id, "mark": "部分掌握"}
         assert _act(client, record, "document-results", expect=504)["error"]["code"] == (
             "UPSTREAM_TIMEOUT"
         )
@@ -512,19 +580,165 @@ def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question
         assert saved["state"]["assessment"]["distribution"] == {"答对": 5, "部分答对": 0, "答错": 0}
         reviewed = _act(client, saved, "document-results")["record"]
         assert reviewed["state"]["review"]["text"] == "回顾发生差异时的处置步骤。"
+        assert reviewed["state"]["review"]["sources"] == []
         history = client.get(f"{BASE}/records/{record_id}?history=true").json()["state"][
             "assessment"
         ]
         assert len(history["questions"]) == len(history["results"]) == 5
+        assert quiz_budgets == [8192, 16384, 8192, 8192]
         assert set(calls) == {
             "summary",
             "plan",
             "quiz",
-            "business_check",
-            "support",
+            "knowledge_check",
             "grade",
             "review",
+            *(["support"] if with_topic else []),
         }
+        for options in ({}, {"round_id": str(uuid4())}):
+            reopened = _start(client, scope, rules_version="2.8", **options)
+            assert reopened == reviewed
+            assert calls.count("summary") == calls.count("plan") == 1
+        assert (
+            client.get(f"{BASE}/records/{record_id}?history=true").json()["state"]["assessment"]
+            == history
+        )
+
+
+@pytest.mark.parametrize(
+    ("invalid_stage", "recoverable"),
+    [
+        pytest.param("question_structure", True, id="corrected-invalid-type"),
+        pytest.param("question_structure", False, id="still-invalid-type"),
+        pytest.param("knowledge_verdict", True, id="corrected-knowledge-verdicts"),
+        pytest.param("knowledge_fit", True, id="replaced-off-topic-questions"),
+    ],
+)
+def test_v28_corrects_model_output_before_saving_the_whole_assessment(
+    repository, caplog, invalid_stage, recoverable
+):
+    formula = '=SUMIF($A$2:$A$6,"食品",$B$2:$B$6)'
+    original = f"汇总食品支出时，使用 {formula}。绝对引用可以固定范围。"
+    scope = _document(repository, [(None, original)])
+    store = LearningStore(repository)
+    record = store.open_whole_document(scope, rules_version="2.8")
+    with repository.transaction() as connection:
+        connection.execute(
+            "UPDATE learning_records SET state=%s WHERE id=%s",
+            [
+                Jsonb(
+                    {
+                        "phase": "study",
+                        "plan": {
+                            "readings": [{"title": "按条件求和", "goal": "理解公式和引用范围"}]
+                        },
+                    }
+                ),
+                record["id"],
+            ],
+        )
+    calls = []
+
+    def deepseek(request):
+        body = json.loads(request.content)
+        if reply := material_tool_reply(body):
+            return reply
+        system, payload = teaching_input(body)
+        if "出恰好五道不同的考核题" in system["content"]:
+            calls.append("generate")
+            attempt = calls.count("generate")
+            assert store.get(record["id"])["state"]["phase"] == "study"
+            assert "assessment" not in store.get(record["id"])["state"]
+            assert payload["evidence"] == [{"id": "E1", "text": original}]
+            if attempt == 1:
+                assert "repair" not in payload
+            else:
+                assert payload["repair"]["stage"] == invalid_stage
+            result = {
+                "questions": [
+                    {
+                        "type": (
+                            "填空"
+                            if invalid_stage == "question_structure"
+                            and index == 1
+                            and (attempt == 1 or not recoverable)
+                            else "概念"
+                        ),
+                        "topic_id": "T1",
+                        "text": f"第 {index} 组表格改动后，怎样重新核对食品支出？",
+                        "criterion": "固定原数据范围并用类别条件判断金额。",
+                        "sources": [
+                            {
+                                "evidence_id": "E1",
+                                "quote": f"${formula}$" if index == 1 else formula,
+                            }
+                        ],
+                    }
+                    for index in range(1, 6)
+                ]
+            }
+        elif "独立复核考核题" in system["content"]:
+            calls.append("knowledge")
+            assert payload["questions"][0]["quotes"] == []
+            assert payload["questions"][1]["quotes"] == [formula]
+            verdicts = [
+                {"matches_knowledge": True, "material_explanation": "绝对引用用于固定范围。"},
+                {"matches_knowledge": True, "matching_quote_indices": []},
+                *[{"matches_knowledge": True, "matching_quote_indices": [1]}] * 3,
+            ]
+            if invalid_stage == "knowledge_verdict" and calls.count("generate") == 1:
+                verdicts = verdicts[:-1]
+            if invalid_stage == "knowledge_fit" and calls.count("generate") == 1:
+                verdicts[1] = {"matches_knowledge": False}
+            result = {"verdicts": verdicts}
+        else:
+            raise AssertionError("Unexpected model call during formal question generation")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(result)}}]
+            },
+        )
+
+    app = _app(repository)
+    grader = DeepSeekGrader(
+        Settings(_env_file=None, deepseek_api_key="fake-deepseek"),
+        transport=httpx.MockTransport(deepseek),
+    )
+    app.state.learning_service = LearningService(
+        store, app.state.mimo, app.state.qa_registry, grader=grader
+    )
+    with TestClient(app) as client:
+        path = f"{BASE}/records/{record['id']}"
+        before = client.get(path).json()
+        outcome = _act(client, before, "document-assessment", expect=200 if recoverable else 502)
+        if recoverable:
+            after = outcome["record"]
+            assert after["state"]["phase"] == "types"
+            assert after["state"]["assessment"]["total"] == 5
+            assert after["revision"] == before["revision"] + 1
+            assert calls == [
+                "generate",
+                *(["knowledge"] if invalid_stage != "question_structure" else []),
+                "generate",
+                "knowledge",
+            ]
+            questions = store.get(record["id"])["state"]["assessment"]["questions"]
+            assert {question["type"] for question in questions} == {"概念"}
+            assert not questions[0]["sources"]
+            assert questions[0]["material_explanation"] == "绝对引用用于固定范围。"
+            assert not questions[1]["sources"]
+            for question in questions[2:]:
+                (source,) = question["sources"]
+                assert source["quote"] == formula
+                assert source["start_offset"] == original.index(formula)
+                assert source["end_offset"] == original.index(formula) + len(formula)
+        else:
+            assert outcome["error"]["code"] == "LEARNING_INVALID_RESULT"
+            assert client.get(path).json() == before
+            assert calls == ["generate", "generate"]
+    assert "assessment_validation" in caplog.text and f"stage={invalid_stage}" in caplog.text
+    assert original not in caplog.text and formula not in caplog.text
 
 
 def test_v28_source_loss_during_grade_keeps_pending_answer_without_committing_a_result(
@@ -802,21 +1016,44 @@ def test_publish_and_grade_uses_only_fixed_original_evidence(repository, monkeyp
         assert all(quote == first + "\n" + second for _, quote in pairs)
         return [True] * len(pairs)
 
-    async def answer_model(mimo, instructions, payload, **options):
-        if "items" in payload:
-            assert payload["items"][0]["quote"] == first
-            return {"supported": [True]}
-        evidence = next(item for item in payload["evidence"] if first in item["text"])
-        return {
-            "claims": [{"text": first, "evidence_id": evidence["id"], "quote": first}],
-            "insufficient": False,
-            "general": "",
-        }
+    class AnswerAgent:
+        async def complete(self, messages, *, allow_tools, timeout):
+            if messages[-1]["role"] == "tool":
+                evidence = next(
+                    row
+                    for row in json.loads(messages[-1]["content"])["evidence"]
+                    if first in row["text"]
+                )
+                result = {
+                    "status": "answered",
+                    "claims": [
+                        {"text": first, "evidence_id": evidence["evidence_id"], "quote": first}
+                    ],
+                }
+            elif allow_tools:
+                return {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "sumif",
+                            "type": "function",
+                            "function": {
+                                "name": "search_material",
+                                "arguments": '{"query":"SUMIF"}',
+                            },
+                        }
+                    ],
+                }
+            else:
+                assert json.loads(messages[-1]["content"])["items"][0]["quote"] == first
+                result = {"supported": [True]}
+            return {"role": "assistant", "content": json.dumps(result)}
 
     monkeypatch.setattr(generation, "request", model)
     monkeypatch.setattr(generation, "_support_results", verify)
-    monkeypatch.setattr(question_answering, "_call_json", answer_model)
-    with TestClient(_app(repository)) as client:
+    app = _app(repository)
+    app.state.harness_provider = AnswerAgent()
+    with TestClient(app) as client:
         chat = client.post(
             "/api/v1/chat/respond",
             json={

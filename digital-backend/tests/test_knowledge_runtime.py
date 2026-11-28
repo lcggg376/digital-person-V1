@@ -91,8 +91,11 @@ def test_text_voice_protocol_and_cancel_remain_responsive_in_each_worker_stage(
         )
         return httpx.Response(200, json={"choices": [{"message": message}]})
 
-    app = create_app(Settings(_env_file=None, mimo_api_key="test-only"))
+    app = create_app(
+        Settings(_env_file=None, mimo_api_key="test-only", deepseek_api_key="test-only")
+    )
     app.state.mimo.transport = httpx.MockTransport(upstream)
+    app.state.text_model.transport = httpx.MockTransport(upstream)
     app.state.voice_factory = Endpoint
     app.state.knowledge_service = KnowledgeService(repository, files)
     with TestClient(app) as client, ThreadPoolExecutor(1) as pool:

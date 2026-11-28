@@ -6,6 +6,7 @@ import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../conversations/models.dart';
+import '../reading_text.dart';
 import 'controller.dart';
 import 'source_location.dart';
 
@@ -175,11 +176,11 @@ class _Reference {
     final locator = source['locator'] is Map
         ? Map<String, dynamic>.from(source['locator'])
         : <String, dynamic>{};
-    if (learning) return learningSourceLocation(locator);
-    final normalized = sourceLocation(locator, detailed: detailed);
-    return normalized.isEmpty && source['label'] is String
-        ? source['label'] as String
-        : normalized;
+    final position = learningSourceLocation(locator);
+    if (position.isNotEmpty || learning || locator['kind'] == 'pdf') {
+      return position;
+    }
+    return sourceLocation(locator, detailed: detailed);
   }
 
   String? get warning => switch (current?['status']) {
@@ -219,7 +220,9 @@ class _Reference {
             final result = snapshot.data;
             if (result == null) return const LinearProgressIndicator();
             if (result.problem != null) return Text(result.problem!);
-            return SingleChildScrollView(child: SelectableText(result.text!));
+            return SingleChildScrollView(
+              child: ReadingText(result.text!, formatted: false),
+            );
           },
         ),
         actions: [
@@ -327,23 +330,42 @@ class SourceReferences extends StatelessWidget {
     required this.sources,
     this.stacked = false,
     this.learning = false,
+    this.headerBuilder,
+    this.actionLabel,
   });
 
   final LibraryController library;
   final List<Map<String, dynamic>> sources;
   final bool stacked, learning;
+  final Widget Function(BuildContext context, int? availableCount)?
+  headerBuilder;
+  final String? actionLabel;
 
   @override
   Widget build(BuildContext context) => _SourceStatus(
     library: library,
     sources: sources,
-    builder: (context, references) => Wrap(
-      children: [
+    builder: (context, references) {
+      final buttons = [
+        if (headerBuilder case final header?)
+          header(
+            context,
+            references.any((reference) => reference.current != null)
+                ? references.where((reference) => reference.available).length
+                : null,
+          ),
         for (final reference in references)
           TextButton.icon(
             onPressed: reference.available
                 ? () => reference.open(context)
                 : null,
+            style: TextButton.styleFrom(
+              disabledForegroundColor: Theme.of(context)
+                  .colorScheme
+                  .onSurfaceVariant,
+              minimumSize: const Size(0, 44),
+              alignment: Alignment.centerLeft,
+            ),
             icon: const Icon(Icons.source_outlined),
             label: stacked
                 ? Column(
@@ -362,17 +384,37 @@ class SourceReferences extends StatelessWidget {
                       if (reference.warning case final status?) Text(status),
                     ],
                   )
-                : Text(reference.label(detailed: true, learning: learning)),
+                : Text(
+                    [
+                      if (actionLabel case final label?
+                          when reference.available)
+                        label,
+                      reference.label(detailed: true, learning: learning),
+                    ].join(' · '),
+                  ),
           ),
-      ],
-    ),
+      ];
+      return stacked
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: 4,
+              children: buttons,
+            )
+          : Wrap(children: buttons);
+    },
   );
 }
 
 class SourceAnswer extends StatefulWidget {
-  const SourceAnswer({super.key, required this.record, required this.library});
+  const SourceAnswer({
+    super.key,
+    required this.record,
+    required this.library,
+    this.style,
+  });
   final TurnRecord record;
   final LibraryController library;
+  final TextStyle? style;
 
   @override
   State<SourceAnswer> createState() => _SourceAnswerState();
@@ -395,7 +437,7 @@ class _SourceAnswerState extends State<SourceAnswer> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          SelectableText(widget.record.assistantText ?? ''),
+          ReadingText(widget.record.assistantText ?? '', style: widget.style),
           SourceReferences(
             library: widget.library,
             sources: widget.record.citations,
@@ -407,36 +449,53 @@ class _SourceAnswerState extends State<SourceAnswer> {
       library: widget.library,
       sources: widget.record.citations,
       builder: (context, references) {
-        final children = <TextSpan>[];
+        final content = <Widget>[];
         for (final segment in widget.record.segments) {
-          if (children.isNotEmpty) children.add(const TextSpan(text: '\n'));
-          final prefix = segment['kind'] == 'general' ? '模型补充：' : '';
-          children.add(TextSpan(text: '$prefix${segment['text']}'));
+          final prefix = segment['kind'] == 'general' ? '一般知识补充\n' : '';
           final indices = (segment['citations'] as List? ?? const [])
               .whereType<int>()
-              .where((index) => index >= 0 && index < references.length);
-          if (indices.isEmpty) continue;
-          children.add(const TextSpan(text: '（'));
+              .where((index) => index >= 0 && index < references.length)
+              .toList();
+          final citations = <InlineSpan>[];
+          if (indices.isNotEmpty) citations.add(const TextSpan(text: '（'));
           for (final (position, index) in indices.indexed) {
-            if (position > 0) children.add(const TextSpan(text: '；'));
+            if (position > 0) citations.add(const TextSpan(text: '；'));
             final reference = references[index];
             final link = reference.available
                 ? (links[index] ??= TapGestureRecognizer())
                 : null;
             link?.onTap = () => reference.open(context);
-            children.add(
+            citations.add(
               TextSpan(
                 text: reference.label(),
                 recognizer: link,
                 style: link == null
                     ? null
-                    : const TextStyle(decoration: TextDecoration.underline),
+                    : TextStyle(
+                        color: Theme.of(context).colorScheme.primary,
+                        decoration: TextDecoration.underline,
+                      ),
               ),
             );
           }
-          children.add(const TextSpan(text: '）'));
+          if (indices.isNotEmpty) citations.add(const TextSpan(text: '）'));
+          content.add(
+            ReadingText(
+              '$prefix${segment['text'] ?? ''}',
+              style: widget.style,
+              trailing: citations.isEmpty
+                  ? null
+                  : TextSpan(children: citations),
+            ),
+          );
         }
-        return SelectableText.rich(TextSpan(children: children));
+        return SelectionArea(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 8,
+            children: content,
+          ),
+        );
       },
     );
   }

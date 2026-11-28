@@ -228,9 +228,11 @@ void main() {
       await tester.runAsync(() => repository.learningReferences(deletedChat)),
       isEmpty,
     );
-    await tester.tap(find.byTooltip('资料库'));
+    await tester.tap(find.byTooltip('知识库'));
     await settle();
     await settle();
+    await tester.ensureVisible(find.text('学习记录'));
+    await tester.pump();
     await tester.tap(find.text('学习记录'));
     await settle();
     await settle();
@@ -378,6 +380,11 @@ void main() {
     await settle();
     expect(find.text('原普通聊天问题'), findsNothing);
     expect(find.text('原普通回答'), findsNothing);
+    await tester.tap(find.byTooltip('更多'));
+    await tester.pump();
+    await settle();
+    await tester.ensureVisible(find.text('旧版教学'));
+    await tester.pump();
     await tester.tap(find.text('旧版教学'));
     await settle();
     await settle();
@@ -491,12 +498,16 @@ void main() {
     );
     await settle();
     await settle();
-    await tester.tap(find.byTooltip('查看对话'));
+    await tester.tap(find.byTooltip('学习与会话'));
     await settle();
     expect(find.text('查看学习记录'), findsNWidgets(2));
-    await tester.tap(find.byTooltip('资料库'));
+    Navigator.of(tester.element(find.text('查看学习记录').first)).pop();
+    await settle();
+    await tester.tap(find.byTooltip('知识库'));
     await settle();
     await settle();
+    await tester.ensureVisible(find.text('学习记录'));
+    await tester.pump();
     await tester.tap(find.text('学习记录'));
     await settle();
     await settle();
@@ -527,6 +538,8 @@ void main() {
     await settle();
     await tester.tap(find.byTooltip('返回聊天'));
     await settle();
+    await settle();
+    await tester.tap(find.byTooltip('学习与会话'));
     await settle();
     expect(find.text('查看学习记录'), findsOneWidget);
     expect(
@@ -656,6 +669,25 @@ void main() {
         await tester.pump(const Duration(milliseconds: 300));
       }
 
+      Future<void> openList() async {
+        final trigger = find.byTooltip('学习与会话');
+        if (trigger.evaluate().isNotEmpty) {
+          await tester.tap(trigger);
+          await tester.pump();
+          await settle();
+        }
+        final list = find.byKey(const ValueKey('open-conversation-list'));
+        final railScroll = find
+            .descendant(
+              of: find.byKey(const ValueKey('workspace-learning')),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+        await tester.scrollUntilVisible(list, 48, scrollable: railScroll);
+        await tester.tap(list);
+        await settle();
+      }
+
       await tester.pumpWidget(
         MaterialApp(
           home: DemoPage(coordinator: manager, preferences: preferences),
@@ -668,9 +700,13 @@ void main() {
       await tester.enterText(find.byType(TextField), '物理草稿');
       await settle();
       expect(manager.drafts[first], '物理草稿');
-      await tester.tap(find.byTooltip('管理会话'));
-      await settle();
-      await tester.tap(find.text('新建会话'));
+      await openList();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('新建会话'),
+        ),
+      );
       await settle();
       await settle();
       final second = manager.current!.conversation;
@@ -679,8 +715,7 @@ void main() {
         tester.widget<TextField>(find.byType(TextField)).controller!.text,
         isEmpty,
       );
-      await tester.tap(find.byTooltip('管理会话'));
-      await settle();
+      await openList();
       await tester.scrollUntilVisible(
         find.text('物理课'),
         60,
@@ -691,7 +726,8 @@ void main() {
             )
             .first,
       );
-      await tester.tap(find.text('物理课'));
+      await tester.pump();
+      await tester.tap(find.widgetWithText(ListTile, '物理课').hitTestable());
       await settle();
       await settle();
       expect(manager.current!.conversation, first);
@@ -700,8 +736,7 @@ void main() {
         '物理草稿',
       );
       final active = manager.current;
-      await tester.tap(find.byTooltip('管理会话'));
-      await settle();
+      await openList();
       await tester.tap(find.byTooltip('删除会话').first);
       await settle();
       await tester.tap(find.text('取消'));

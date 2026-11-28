@@ -18,14 +18,32 @@ void main() {
       Map<String, dynamic>? record;
       Map<String, dynamic>? spoken;
       var exited = false;
-      demo.learningVoiceContext = () => {'record_id': 'record', 'revision': 4};
+      const previous = [
+        {
+          'turn_id': 'previous',
+          'user_text': '前一问',
+          'assistant_text': '前一回答',
+          'history_proof': 'signed-proof',
+        },
+      ];
+      const scope = {
+        'documents': [
+          {'document_id': 'material', 'parse_version': 'version'},
+        ],
+      };
+      demo.learningVoiceContext = () => {
+        'record_id': 'record',
+        'revision': 4,
+        'scope': scope,
+        'harness_history': previous,
+      };
       demo.onLearningVoiceRecord = (value) => record = value;
       demo.onLearningVoiceMessage = (value) => spoken = value;
       demo.onLearningExitRequested = () => exited = true;
 
       await demo.toggleVoice();
       socket.event(demo, 'session.ready', {
-        'capabilities': ['sentence_cues', 'guided_learning'],
+        'capabilities': ['sentence_cues', 'guided_learning', 'document_qa'],
       });
       await fixture.flush();
       expect(socket.commands.last['event'], 'voice.start');
@@ -33,6 +51,8 @@ void main() {
         'record_id': 'record',
         'revision': 4,
       });
+      expect(socket.commands.last['payload']['harness_history'], previous);
+      expect(socket.commands.last['payload']['scope'], scope);
       socket.event(demo, 'asr.final', {'text': '第 2 阶段学完了'});
       socket.event(demo, 'llm.done', {
         'text': '开始第二阶段',

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:live2d_flutter/live2d_flutter.dart';
 
@@ -10,6 +11,7 @@ import 'demo_controller.dart';
 import 'conversations/coordinator.dart';
 import 'conversations/models.dart';
 import 'conversations/repository.dart';
+import 'conversations/transcript.dart';
 import 'library/controller.dart';
 import 'library/page.dart';
 import 'library/scope_dialog.dart';
@@ -18,7 +20,13 @@ import 'learning/api.dart';
 import 'learning/page.dart';
 import 'learning/suggestion.dart';
 import 'learning/whole_document_page.dart';
+import 'learning/workspace_overview.dart';
+import 'reading_text.dart';
 import 'runtime_health/page.dart';
+import 'runtime_health/turn_activity.dart';
+import 'runtime_health/turn_status_card.dart';
+import 'speech_playback_stub.dart'
+    if (dart.library.js_interop) 'speech_playback_web.dart';
 import 'conversations/open_stub.dart'
     if (dart.library.js_interop) 'conversations/open_web.dart'
     as storage;
@@ -48,7 +56,94 @@ class DemoPage extends StatefulWidget {
   State<DemoPage> createState() => _DemoPageState();
 }
 
+class _PanelResizeHandle extends StatefulWidget {
+  const _PanelResizeHandle({
+    required this.leftPanel,
+    required this.width,
+    required this.minWidth,
+    required this.maxWidth,
+    required this.onResize,
+    required this.onReset,
+  });
+
+  final bool leftPanel;
+  final double width, minWidth, maxWidth;
+  final ValueChanged<double> onResize;
+  final VoidCallback onReset;
+
+  @override
+  State<_PanelResizeHandle> createState() => _PanelResizeHandleState();
+}
+
+class _PanelResizeHandleState extends State<_PanelResizeHandle> {
+  bool hovering = false, focused = false, dragging = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final active = hovering || focused || dragging;
+    const step = 32.0;
+    final increased = math.min(widget.width + step, widget.maxWidth);
+    final decreased = math.max(widget.width - step, widget.minWidth);
+    void increase() => widget.onResize(step);
+    void decrease() => widget.onResize(-step);
+    return SizedBox(
+      width: 16,
+      child: Semantics(
+        label: widget.leftPanel ? '调整学习栏宽度' : '调整对话区宽度',
+        value: '${widget.width.round()} 像素',
+        increasedValue: '${increased.round()} 像素',
+        decreasedValue: '${decreased.round()} 像素',
+        onIncrease: increased > widget.width ? increase : null,
+        onDecrease: decreased < widget.width ? decrease : null,
+        child: CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.arrowLeft):
+                widget.leftPanel ? decrease : increase,
+            const SingleActivator(LogicalKeyboardKey.arrowRight):
+                widget.leftPanel ? increase : decrease,
+            const SingleActivator(LogicalKeyboardKey.home): widget.onReset,
+          },
+          child: FocusableActionDetector(
+            mouseCursor: SystemMouseCursors.resizeLeftRight,
+            onShowHoverHighlight: (value) => setState(() => hovering = value),
+            onShowFocusHighlight: (value) => setState(() => focused = value),
+            child: GestureDetector(
+              key: ValueKey(
+                widget.leftPanel
+                    ? 'learning-resize-handle'
+                    : 'chat-resize-handle',
+              ),
+              behavior: HitTestBehavior.opaque,
+              excludeFromSemantics: true,
+              onDoubleTap: widget.onReset,
+              onHorizontalDragStart: (_) => setState(() => dragging = true),
+              onHorizontalDragEnd: (_) => setState(() => dragging = false),
+              onHorizontalDragCancel: () => setState(() => dragging = false),
+              onHorizontalDragUpdate: (details) => widget.onResize(
+                details.delta.dx * (widget.leftPanel ? 1 : -1),
+              ),
+              child: Center(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: active ? colors.primary : colors.outlineVariant,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                  child: const SizedBox(width: 3, height: 36),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+enum _WorkspaceTab { conversation, sources, status }
+
 class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
+  static const _desktopConversationWidthFactor = .94;
   late DemoController demo;
   late final DemoController placeholder;
   ConversationCoordinator? coordinator;
@@ -58,29 +153,63 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   late final CompanionPreferences preferences;
   final avatar = Live2DViewController();
   final avatarViewKey = GlobalKey();
+  final scaffoldKey = GlobalKey<ScaffoldState>();
+  final questionInputKey = GlobalKey();
   var input = TextEditingController();
   String? avatarError;
   bool loaded = false, updatingMouth = false;
   bool chatOpen = false, inputOpen = false;
+  bool stageDialogueVisible = true;
+  _WorkspaceTab rightTab = _WorkspaceTab.conversation;
+  final learningSources = ValueNotifier<List<Map<String, dynamic>>>(const []);
+  var learningPaneKey = GlobalKey<WholeDocumentLearningPaneState>();
+  final learningTranscript = ValueNotifier<List<Map<String, String>>>(const []);
   bool exchangeCollapsed = false;
   int exchangeStart = 0;
-  double chatPanelWidth = 320;
+  double? chatPanelWidth, learningRailWidth;
   late final LibraryController library;
-  bool libraryOpen = false;
+  bool libraryOpen = false, libraryProgressOpen = false;
   int scopeStatusRevision = 0;
+  int recentLearningRequest = 0;
   String? learningReferenceConversation;
   List<String> learningReferences = [];
   Map<String, String?> learningSession = {'mode': 'free', 'record_id': null};
   String? requestedLearningStart;
   bool openingWholeLearning = false, suggesting = false;
+  bool leavingLearning = false;
+  String? returnConversationId;
+  Map<String, dynamic>? recentLearningRecord;
+  Map<String, dynamic>? activeLearningRecord;
 
-  ConversationRecord? get wholeConversation => coordinator?.conversations
-      .where(
-        (item) => item.id == demo.conversation && item.isWholeDocumentLearning,
-      )
+  ConversationRecord? get currentConversation => coordinator?.conversations
+      .where((item) => item.id == demo.conversation)
       .firstOrNull;
+  ConversationRecord? get wholeConversation =>
+      currentConversation?.isWholeDocumentLearning == true
+      ? currentConversation
+      : null;
   bool get managesConversations =>
       widget.controller == null || widget.coordinator != null;
+  bool get canStartLearning =>
+      !initializing &&
+      !suggesting &&
+      !openingWholeLearning &&
+      wholeConversation == null &&
+      coordinator?.switching != true &&
+      demo.writable;
+  bool get hasDesktopWorkspace {
+    final size = MediaQuery.sizeOf(context);
+    return size.width >= 900 &&
+        size.height - MediaQuery.viewInsetsOf(context).bottom >= 480;
+  }
+
+  BuildContext get surfaceContext => scaffoldKey.currentContext ?? context;
+  bool get audioSupported =>
+      ![
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      ].contains(defaultTargetPlatform) ||
+      supportsBrowserVoiceCapture();
 
   @override
   void initState() {
@@ -90,15 +219,13 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     library = widget.library ?? LibraryController(api: demo.api);
     placeholder = demo;
     preferences = widget.preferences ?? CompanionPreferences();
-    demo.audioAvailable = ![
-      TargetPlatform.android,
-      TargetPlatform.iOS,
-    ].contains(defaultTargetPlatform);
+    demo.audioAvailable = audioSupported;
     demo.textAutoSpeak = preferences.textAutoSpeak;
     preferences.addListener(preferencesChanged);
     WidgetsBinding.instance.addObserver(this);
-    demo.addListener(updateAvatar);
+    demo.addListener(runtimeChanged);
     demo.onLearningRequested = () => unawaited(chooseWholeDocument());
+    demo.onLearningExitRequested = () => unawaited(exitWholeLearning());
     input.addListener(inputChanged);
     unawaited(loadAvatar());
     if (managesConversations) {
@@ -158,18 +285,28 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     if (!identical(next, demo)) {
       final oldInput = input;
       oldInput.removeListener(inputChanged);
-      demo.removeListener(updateAvatar);
+      demo.removeListener(runtimeChanged);
       demo.onLearningRequested = null;
+      demo.onLearningExitRequested = null;
       demo = next;
+      final selected = currentConversation;
+      if (selected != null && !selected.isWholeDocumentLearning) {
+        returnConversationId = selected.id;
+      }
       exchangeStart = demo.messages.length;
       exchangeCollapsed = false;
+      rightTab = _WorkspaceTab.conversation;
+      if (!hasDesktopWorkspace) chatOpen = false;
+      learningSources.value = const [];
+      learningTranscript.value = const [];
+      learningPaneKey = GlobalKey<WholeDocumentLearningPaneState>();
+      activeLearningRecord = null;
+      unawaited(loadRecentLearning());
       demo.onLearningRequested = () => unawaited(chooseWholeDocument());
-      demo.audioAvailable = ![
-        TargetPlatform.android,
-        TargetPlatform.iOS,
-      ].contains(defaultTargetPlatform);
+      demo.onLearningExitRequested = () => unawaited(exitWholeLearning());
+      demo.audioAvailable = audioSupported;
       demo.textAutoSpeak = preferences.textAutoSpeak;
-      demo.addListener(updateAvatar);
+      demo.addListener(runtimeChanged);
       input = TextEditingController(
         text: coordinator?.drafts[demo.conversation] ?? '',
       );
@@ -191,8 +328,14 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     if (mounted) setState(() {});
   }
 
-  Future<void> openLibrary() async {
-    setState(() => libraryOpen = true);
+  void runtimeChanged() => unawaited(updateAvatar());
+
+  Future<void> openLibrary({bool showProgress = false}) async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() {
+      libraryOpen = true;
+      libraryProgressOpen = showProgress;
+    });
     unawaited(library.open());
     await demo.enterLibrary();
   }
@@ -202,23 +345,26 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     demo.leaveLibrary();
     setState(() {
       libraryOpen = false;
+      libraryProgressOpen = false;
       scopeStatusRevision++;
     });
     unawaited(loadLearningReferences(demo));
+    unawaited(loadRecentLearning());
   }
 
-  Future<void> openRuntimeHealth(ThemeData theme) =>
-      Navigator.of(context).push<void>(
-        MaterialPageRoute(
-          builder: (_) => Theme(
-            data: theme,
-            child: RuntimeHealthPage(
-              api: demo.api,
-              repository: coordinator?.repository,
-            ),
+  Future<void> openRuntimeHealth(ThemeData theme) {
+    return Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => Theme(
+          data: theme,
+          child: RuntimeHealthPage(
+            api: demo.api,
+            repository: coordinator?.repository,
           ),
         ),
-      );
+      ),
+    );
+  }
 
   void preferencesChanged() {
     demo.textAutoSpeak = preferences.textAutoSpeak;
@@ -278,22 +424,25 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     preferences.removeListener(preferencesChanged);
     if (widget.preferences == null) preferences.dispose();
-    demo.removeListener(updateAvatar);
+    demo.removeListener(runtimeChanged);
     demo.onLearningRequested = null;
+    demo.onLearningExitRequested = null;
     coordinator?.removeListener(conversationsChanged);
     if (widget.coordinator == null) coordinator?.dispose();
     if (widget.controller == null) placeholder.dispose();
     unawaited(ownedRepository?.close());
     avatar.dispose();
+    learningSources.dispose();
+    learningTranscript.dispose();
     input.removeListener(inputChanged);
     input.dispose();
     super.dispose();
   }
 
   Color get background => switch (preferences.theme) {
-    CompanionTheme.neutral => const Color(0xfff7f3ec),
+    CompanionTheme.neutral => const Color(0xfff6f4ef),
     CompanionTheme.warm => const Color(0xfffff7ec),
-    CompanionTheme.blue => const Color(0xffeaf4fb),
+    CompanionTheme.blue => const Color(0xffedf4fc),
     CompanionTheme.dark => const Color(0xff263545),
   };
 
@@ -306,9 +455,9 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
 
   void openSettings() {
     showDialog<void>(
-      context: context,
+      context: surfaceContext,
       builder: (_) => AnimatedBuilder(
-        animation: preferences,
+        animation: Listenable.merge([preferences, demo]),
         builder: (context, _) => AlertDialog(
           title: const Text('设置'),
           content: SizedBox(
@@ -339,6 +488,23 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                     subtitle: const Text('仅影响新提交的文字问题'),
                     value: preferences.textAutoSpeak,
                     onChanged: preferences.setTextAutoSpeak,
+                  ),
+                  const Text('资料检索方式'),
+                  DropdownButton<String>(
+                    isExpanded: true,
+                    value: demo.retrievalMode,
+                    items: const [
+                      DropdownMenuItem(value: 'hybrid', child: Text('混合检索')),
+                      DropdownMenuItem(value: 'vector', child: Text('向量检索')),
+                      DropdownMenuItem(value: 'keyword', child: Text('关键词检索')),
+                    ],
+                    onChanged: demo.writable && !demo.busy && !demo.voiceOn
+                        ? (value) {
+                            if (value == null) return;
+                            demo.retrievalMode = value;
+                            demo.changed();
+                          }
+                        : null,
                   ),
                   if (!demo.audioAvailable)
                     const Text('移动端本轮支持文字交流，录音与朗读暂不可用。设置会保留。'),
@@ -376,7 +542,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   }
 
   void showCredits() => showDialog<void>(
-    context: context,
+    context: surfaceContext,
     builder: (_) => AlertDialog(
       title: const Text('模型署名'),
       content: const Text(
@@ -396,15 +562,34 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     setState(() => inputOpen = !inputOpen);
   }
 
+  WholeDocumentLearningPaneState? get lesson => learningPaneKey.currentState;
+  bool get composerCanSend =>
+      demo.writable &&
+      coordinator?.switching != true &&
+      !demo.busy &&
+      !leavingLearning &&
+      input.text.trim().isNotEmpty &&
+      (wholeConversation == null || lesson?.acceptsComposerText == true);
+
   void send() {
-    if (!demo.writable ||
-        coordinator?.switching == true ||
-        demo.busy ||
-        input.text.trim().isEmpty)
-      return;
+    if (!composerCanSend) return;
     final text = input.text;
     final runtime = demo;
+    void accepted() {
+      if (mounted && identical(runtime, demo) && input.text == text)
+        input.clear();
+    }
+
     final command = text.trim().replaceAll(RegExp(r'[。！!？?\s]+$'), '');
+    if (wholeConversation != null) {
+      if (const {'退出学习', '结束学习'}.contains(command)) {
+        accepted();
+        unawaited(exitWholeLearning());
+      } else {
+        unawaited(lesson?.submitFromComposer(text, onAccepted: accepted));
+      }
+      return;
+    }
     if (const {
       '带我学习',
       '带我学这一章',
@@ -416,15 +601,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       unawaited(chooseWholeDocument());
       return;
     }
-    unawaited(
-      runtime.sendText(
-        text,
-        onAccepted: () {
-          if (mounted && identical(runtime, demo) && input.text == text)
-            input.clear();
-        },
-      ),
-    );
+    unawaited(runtime.sendText(text, onAccepted: accepted));
   }
 
   Widget action(
@@ -432,47 +609,82 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     IconData icon,
     VoidCallback? onPressed, {
     Color? color,
+    double size = 44,
   }) => IconButton(
     tooltip: tooltip,
-    iconSize: 21,
-    constraints: const BoxConstraints.tightFor(width: 44, height: 44),
+    iconSize: size < 44 ? 18 : 21,
+    constraints: BoxConstraints.tightFor(width: size, height: size),
     padding: EdgeInsets.zero,
     onPressed: onPressed,
     color: color,
     icon: Icon(icon),
   );
 
-  Widget voiceAction() => action(
+  void toggleComposerVoice() {
+    final runtime = demo;
+    if (wholeConversation == null) {
+      unawaited(runtime.toggleVoice());
+    } else if (runtime.voiceOn) {
+      unawaited(runtime.closeVoice());
+    } else {
+      unawaited(
+        lesson?.startVoice(
+          onAnswerTranscript: (text) {
+            if (!mounted || !identical(runtime, demo)) return;
+            final draft = input.text.trim();
+            final combined = draft.isEmpty ? text : '$draft\n$text';
+            input.value = TextEditingValue(
+              text: combined,
+              selection: TextSelection.collapsed(offset: combined.length),
+            );
+          },
+        ),
+      );
+    }
+  }
+
+  Widget voiceAction({double size = 44}) => action(
     !demo.audioAvailable
         ? '移动端语音暂不可用'
         : demo.voiceOn
         ? '关闭语音模式'
+        : lesson?.answering == true
+        ? '语音录入答案'
         : '开启连续语音',
     demo.voiceOn ? Icons.mic : Icons.mic_none,
     demo.writable &&
             !demo.audioBlocked &&
             demo.audioAvailable &&
-            (demo.voiceOn || !demo.busy)
-        ? demo.toggleVoice
+            (demo.voiceOn ||
+                !demo.busy &&
+                    (wholeConversation == null ||
+                        lesson?.acceptsComposerText == true))
+        ? toggleComposerVoice
         : null,
+    size: size,
   );
 
-  Widget turnStopAction() => action(
+  Widget turnStopAction({double size = 44}) => action(
     demo.playing ? '停止播放' : '取消等待',
     Icons.stop_circle_outlined,
     demo.busy ? demo.stop : null,
+    size: size,
   );
 
-  Widget inputToggleAction() => action(
+  Widget inputToggleAction({double size = 44}) => action(
     inputOpen ? '收起输入' : '文字输入',
     inputOpen ? Icons.keyboard_hide : Icons.keyboard,
     toggleInput,
+    size: size,
   );
 
   Widget historyAction() => action(
     chatOpen ? '返回人物' : '查看对话',
     chatOpen ? Icons.person_outline : Icons.chat_outlined,
-    () => setState(() => chatOpen = !chatOpen),
+    () => setState(() {
+      chatOpen = !chatOpen;
+      rightTab = _WorkspaceTab.conversation;
+    }),
   );
 
   Widget restoreExchangeAction() => action(
@@ -481,21 +693,30 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     () => setState(() => exchangeCollapsed = false),
   );
 
-  Widget questionField(double height, {Color? desktopFocus}) => TextField(
-    key: ValueKey('question-input-${demo.conversation}'),
+  Widget questionField(
+    double height, {
+    Color? desktopFocus,
+    bool dense = false,
+  }) => TextField(
+    key: questionInputKey,
     controller: input,
-    autofocus: desktopFocus != null,
+    autofocus: desktopFocus != null && wholeConversation == null,
     maxLength: 4000,
     minLines: 1,
     maxLines: height < 300 ? 1 : 3,
-    style: const TextStyle(fontSize: 16),
+    style: TextStyle(fontSize: dense ? 14 : 16),
     textInputAction: TextInputAction.send,
-    onTap: () => unawaited(demo.closeVoice()),
+    onTap: wholeConversation == null
+        ? () => unawaited(demo.closeVoice())
+        : null,
     decoration: InputDecoration(
-      hintText: '和小七聊聊…',
+      hintText: lesson?.answering == true ? '回答这道题…' : '和小七聊聊…',
       counterText: '',
       isDense: true,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      contentPadding: EdgeInsets.symmetric(
+        horizontal: 12,
+        vertical: dense ? 7 : 10,
+      ),
       border: desktopFocus == null
           ? const OutlineInputBorder()
           : InputBorder.none,
@@ -509,13 +730,10 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     onSubmitted: (_) => send(),
   );
 
-  Widget sendAction() => action(
-    '发送',
-    Icons.send,
-    demo.busy || !demo.writable || coordinator?.switching == true ? null : send,
-  );
+  Widget sendAction() =>
+      action('发送', Icons.send, composerCanSend ? send : null);
 
-  Widget controls(double height) => Column(
+  Widget controls(ThemeData theme, double height) => Column(
     mainAxisSize: MainAxisSize.min,
     children: [
       Row(
@@ -525,9 +743,15 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
           inputToggleAction(),
           turnStopAction(),
           historyAction(),
-          if (exchangeCollapsed && currentExchange.isNotEmpty)
+          if (chatOpen)
+            TextButton.icon(
+              onPressed: () => openSources(theme),
+              style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+              icon: const Icon(Icons.bookmark_border, size: 18),
+              label: const Text('出处'),
+            ),
+          if (!chatOpen && exchangeCollapsed && currentExchange.isNotEmpty)
             restoreExchangeAction(),
-          action('设置', Icons.settings_outlined, openSettings),
         ],
       ),
       if (inputOpen)
@@ -551,26 +775,34 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       InteractionPhase.speaking => Icons.volume_up_outlined,
       InteractionPhase.error => Icons.error_outline,
     };
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Icon(icon, size: 14),
-        const SizedBox(width: 5),
-        Flexible(
-          child: Text(
-            '${demo.voiceOn ? "语音模式已开启 · " : ""}${demo.status}',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 12),
+    final status = demo.playing
+        ? '正在播报'
+        : demo.status == '正在合成语音'
+        ? '正在准备语音'
+        : demo.status;
+    return Semantics(
+      liveRegion: true,
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(icon, size: 14),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              status,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 14),
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
   Future<void> confirmDelete(ConversationRecord conversation) async {
     final confirmed = await showDialog<bool>(
-      context: context,
+      context: surfaceContext,
       builder: (context) => AlertDialog(
         title: const Text('删除会话？'),
         content: Text('删除“${conversation.title}”及其消息。上传资料和学习记录会保留。'),
@@ -601,12 +833,22 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       manager.error = '无法读取列表：$e';
     }
     if (!mounted) return;
+    final compact = MediaQuery.sizeOf(surfaceContext).height < 320;
     await showDialog<void>(
-      context: context,
+      context: surfaceContext,
       builder: (context) => AnimatedBuilder(
         animation: manager,
         builder: (context, _) => AlertDialog(
           insetPadding: const EdgeInsets.all(12),
+          titlePadding: compact
+              ? const EdgeInsets.fromLTRB(16, 12, 16, 4)
+              : null,
+          contentPadding: compact
+              ? const EdgeInsets.symmetric(horizontal: 16)
+              : null,
+          actionsPadding: compact
+              ? const EdgeInsets.fromLTRB(8, 0, 8, 4)
+              : null,
           title: const Text('会话'),
           content: SizedBox(
             width: 420,
@@ -616,7 +858,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                 400,
                 MediaQuery.sizeOf(context).height -
                     MediaQuery.viewInsetsOf(context).bottom -
-                    180,
+                    (compact ? 132 : 180),
               ),
             ),
             child: ListView(
@@ -629,6 +871,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                 if (manager.conversations.isEmpty) const Text('暂无会话，点击新建开始'),
                 ...manager.conversations.map(
                   (conversation) => ListTile(
+                    dense: compact,
                     title: Text(
                       conversation.title,
                       maxLines: 2,
@@ -637,6 +880,8 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                     subtitle: Text(
                       '${conversation.isWholeDocumentLearning ? '学习会话' : '普通会话'} · '
                       '${DateTime.fromMillisecondsSinceEpoch(conversation.updatedAt).toLocal().toString().substring(0, 16)}${manager.hasUnsaved(conversation.id) ? ' · 有未保存消息' : ''}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
                     selected: manager.current?.conversation == conversation.id,
                     onTap: manager.switching
@@ -698,10 +943,10 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     };
   }
 
-  Future<void> changeScope(Map<String, dynamic>? scope) async {
+  Future<bool> changeScope(Map<String, dynamic>? scope) async {
     final runtime = demo;
     final journal = runtime.journal;
-    if (journal == null || !runtime.writable) return;
+    if (journal == null || !runtime.writable) return false;
     runtime.writable = false;
     try {
       await runtime.closeVoice();
@@ -711,11 +956,13 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
         throw StateError('当前话轮尚未完成清理');
       }
       await journal.changeScope(scope);
+      return true;
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text('资料范围未保存：$e')));
       }
+      return false;
     } finally {
       if (!journal.conflicted && identical(runtime, demo))
         runtime.writable = true;
@@ -723,10 +970,41 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> askAboutScope(Map<String, dynamic> scope) async {
+    if (wholeConversation != null) await coordinator?.create();
+    if (!mounted || wholeConversation != null || !await changeScope(scope)) {
+      return;
+    }
+    if (!mounted) return;
+    closeLibrary();
+    setState(() {
+      if (!hasDesktopWorkspace) {
+        chatOpen = true;
+        rightTab = _WorkspaceTab.conversation;
+      }
+      inputOpen = true;
+    });
+  }
+
+  Future<void> startLibraryLearning(String documentId, String version) async {
+    final runtime = demo;
+    if (openingWholeLearning || !runtime.writable) return;
+    runtime.prepareLearningPlayback();
+    setState(() => openingWholeLearning = true);
+    try {
+      await launchWholeLearning(runtime, documentId, version);
+      if (mounted && libraryOpen && !identical(runtime, demo)) closeLibrary();
+    } catch (error) {
+      if (identical(runtime, demo)) showLearningError(error);
+    } finally {
+      if (mounted) setState(() => openingWholeLearning = false);
+    }
+  }
+
   Future<void> selectScope() async {
     final runtime = demo;
     final scope = await showDialog<Map<String, dynamic>>(
-      context: context,
+      context: surfaceContext,
       builder: (_) => ScopeDialog(library: library),
     );
     if (!mounted || scope == null || !identical(runtime, demo)) return;
@@ -800,77 +1078,28 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
 
   Future<void> chooseWholeDocument() async {
     final runtime = demo;
-    if (openingWholeLearning || !runtime.writable || wholeConversation != null)
-      return;
+    if (!canStartLearning) return;
+    runtime.prepareLearningPlayback();
     setState(() => openingWholeLearning = true);
     try {
-      var scope = runtime.journal?.scope;
-      scope ??= await showDialog<Map<String, dynamic>>(
-        context: context,
-        builder: (_) => ScopeDialog(library: library),
-      );
-      if (!mounted || !identical(runtime, demo) || scope == null) return;
-      final result = await library.request(
-        'POST',
-        'scopes/validate',
-        body: scope,
-      );
-      if (!mounted || !identical(runtime, demo)) return;
-      final documents = learningItems(result['documents']);
-      if (documents.isEmpty) throw const FormatException('请选择一份可用资料');
-      final selected = await showDialog<Map<String, dynamic>>(
-        context: context,
-        builder: (dialog) => AlertDialog(
-          title: const Text('选择整份学习资料'),
-          content: SizedBox(
-            width: 450,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (final document in documents)
-                    ListTile(
-                      title: Text('${document['display_name']}'),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: () => Navigator.pop(dialog, document),
-                    ),
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialog),
-              child: const Text('取消'),
-            ),
-          ],
-        ),
-      );
-      if (!mounted || !identical(runtime, demo) || selected == null) return;
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (dialog) => AlertDialog(
-          title: const Text('开始整份学习'),
-          content: Text('学习《${selected['display_name']}》的整份资料。'),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialog, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dialog, true),
-              child: const Text('确认学习'),
-            ),
-          ],
-        ),
-      );
-      if (confirmed != true || !mounted || !identical(runtime, demo)) return;
-      final matchingScope = learningItems(scope['documents'])
-          .firstWhere((item) => item['document_id'] == selected['id']);
+      final selected = learningItems(runtime.journal?.scope?['documents']);
+      final material = selected.length == 1
+          ? selected.single
+          : learningItems(
+              (await showDialog<Map<String, dynamic>>(
+                context: surfaceContext,
+                builder: (_) => ScopeDialog(
+                  library: library,
+                  singleDocument: true,
+                  onConfirmed: runtime.prepareLearningPlayback,
+                ),
+              ))?['documents'],
+            ).singleOrNull;
+      if (!mounted || !identical(runtime, demo) || material == null) return;
       await launchWholeLearning(
         runtime,
-        selected['id'] as String,
-        matchingScope['parse_version'] as String,
+        material['document_id'] as String,
+        material['parse_version'] as String,
       );
     } catch (error) {
       if (identical(runtime, demo)) showLearningError(error);
@@ -897,11 +1126,8 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       },
     );
     if (!mounted || !identical(runtime, demo)) return;
-    await showWholeLearning(
-      runtime,
-      learningMap(response['record']),
-      autoStart: true,
-    );
+    final record = learningMap(response['record']);
+    await showWholeLearning(runtime, record, autoStart: true);
   }
 
   Future<void> showWholeLearning(
@@ -931,6 +1157,11 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
 
   Future<void> resumeWholeLearning(String documentId, String id) async {
     final runtime = demo;
+    if (openingWholeLearning ||
+        coordinator?.switching == true ||
+        !runtime.writable)
+      return;
+    setState(() => openingWholeLearning = true);
     try {
       final record = await learningApi.request('GET', 'records/$id');
       if (!mounted || !identical(runtime, demo)) return;
@@ -940,12 +1171,80 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       await showWholeLearning(runtime, record);
     } catch (error) {
       if (identical(runtime, demo)) showLearningError(error);
+    } finally {
+      if (mounted) setState(() => openingWholeLearning = false);
     }
   }
 
+  Future<void> exitWholeLearning() async {
+    final manager = coordinator;
+    final runtime = demo;
+    if (manager == null || wholeConversation == null || leavingLearning) return;
+    setState(() => leavingLearning = true);
+    try {
+      await learningPaneKey.currentState?.prepareToLeave();
+      if (!mounted || !identical(runtime, demo)) return;
+      final ordinary = manager.conversations.where(
+        (item) => !item.isWholeDocumentLearning,
+      );
+      final target =
+          ordinary
+              .where((item) => item.id == returnConversationId)
+              .firstOrNull ??
+          ordinary.firstOrNull;
+      if (target == null) {
+        await manager.create();
+      } else {
+        await manager.open(target.id);
+      }
+    } catch (error) {
+      if (identical(runtime, demo)) showLearningError(error);
+    } finally {
+      if (mounted) setState(() => leavingLearning = false);
+    }
+  }
+
+  Future<void> loadRecentLearning() async {
+    final runtime = demo;
+    if (coordinator == null || wholeConversation != null) return;
+    final request = ++recentLearningRequest;
+    try {
+      final response = await learningApi.request(
+        'GET',
+        'records',
+        query: {
+          'workflow': 'whole_document',
+          'rules_version': '2.8',
+          'recent': 'true',
+          'limit': '1',
+        },
+      );
+      if (!mounted ||
+          !identical(runtime, demo) ||
+          request != recentLearningRequest) {
+        return;
+      }
+      setState(() {
+        recentLearningRecord = learningItems(response['items']).firstOrNull;
+      });
+    } catch (_) {} // Keep the last successful read if the learning service is unavailable.
+  }
+
+  Future<Map<String, dynamic>?> suggestionDialog(DemoController runtime) =>
+      showDialog<Map<String, dynamic>>(
+        context: surfaceContext,
+        builder: (_) => LearningSuggestionDialog(
+          library: library,
+          demo: runtime,
+          canStudyCurrentMaterial:
+              wholeConversation == null && runtime.journal?.scope != null,
+          isCurrent: () => mounted && identical(demo, runtime) && !libraryOpen,
+        ),
+      );
+
   Future<void> recommendLearning() async {
     final runtime = demo;
-    if (suggesting || openingWholeLearning || !runtime.writable) return;
+    if (!canStartLearning) return;
     runtime.prepareLearningPlayback();
     setState(() => suggesting = true);
     try {
@@ -955,22 +1254,20 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
           !identical(demo, runtime) ||
           runtime.cleanupError.isNotEmpty)
         return;
-      final choice = await showDialog<Map<String, dynamic>>(
-        context: context,
-        builder: (_) => LearningSuggestionDialog(
-          library: library,
-          demo: runtime,
-          isCurrent: () => mounted && identical(demo, runtime) && !libraryOpen,
-        ),
-      );
+      final choice = await suggestionDialog(runtime);
       if (!mounted || !identical(demo, runtime)) return;
       await runtime.stop();
       if (!mounted || !identical(demo, runtime) || choice == null) return;
+      if (identical(choice, studyCurrentMaterialChoice)) {
+        setState(() => suggesting = false);
+        await chooseWholeDocument();
+        return;
+      }
       final suggestion = learningMap(choice['suggestion']);
       if (suggestion['mode'] == 'review') {
         final review = learningMap(choice['review']);
         final resume = await showDialog<String>(
-          context: context,
+          context: surfaceContext,
           builder: (_) => LearningTopicReview(
             library: library,
             suggestion: suggestion,
@@ -999,14 +1296,36 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
 
   Widget wholeLearningPane(
     ConversationRecord conversation, {
-    bool inlineSubtitle = false,
+    required bool denseDesktop,
   }) => WholeDocumentLearningPane(
-    key: ValueKey(conversation.id),
+    key: learningPaneKey,
     library: library,
     demo: demo,
     recordId: conversation.learningRecordId!,
-    writable: demo.writable && coordinator?.switching != true,
-    inlineSubtitle: inlineSubtitle,
+    writable:
+        demo.writable && !leavingLearning && coordinator?.switching != true,
+    stageMode: true,
+    denseDesktopStage: denseDesktop,
+    onStateChanged: () {
+      if (mounted && wholeConversation?.id == conversation.id) setState(() {});
+    },
+    onTranscriptChanged: (messages) {
+      if (mounted && wholeConversation?.id == conversation.id) {
+        setState(() => learningTranscript.value = messages);
+      }
+    },
+    onRecordChanged: (record) {
+      if (mounted && wholeConversation?.id == conversation.id) {
+        setState(() => activeLearningRecord = record);
+      }
+    },
+    onSourcesChanged: (sources) {
+      if (mounted &&
+          wholeConversation?.id == conversation.id &&
+          !listEquals(learningSources.value, sources)) {
+        setState(() => learningSources.value = sources);
+      }
+    },
     startRequested: requestedLearningStart == conversation.learningRecordId,
     onStartConsumed: () {
       if (requestedLearningStart == conversation.learningRecordId) {
@@ -1106,7 +1425,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     if (journal == null || !runtime.writable) return;
     final controller = TextEditingController(text: journal.learningTopic ?? '');
     final result = await showDialog<String>(
-      context: context,
+      context: surfaceContext,
       builder: (context) => AlertDialog(
         title: const Text('学习主题'),
         content: TextField(
@@ -1140,18 +1459,27 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     if (mounted) setState(() {});
   }
 
-  List<Widget> learningControls({bool sidebar = false}) {
+  List<Widget> learningControls({VoidCallback? dismiss}) {
     final journal = demo.journal;
     if (journal == null || wholeConversation != null) return const [];
     final scope = journal.scope;
-    final teaching = learningSession['mode'] == 'teaching';
-    final style = sidebar
-        ? TextButton.styleFrom(alignment: Alignment.centerLeft)
-        : null;
+    final style = TextButton.styleFrom(
+      alignment: Alignment.centerLeft,
+      minimumSize: const Size(44, 44),
+    );
+    VoidCallback fromRail(Future<void> Function() operation) => () {
+      dismiss?.call();
+      unawaited(operation());
+    };
     return [
+      if (scope != null)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+          child: Text('当前资料', style: Theme.of(context).textTheme.labelMedium),
+        ),
       TextButton.icon(
         style: style,
-        onPressed: demo.writable ? selectScope : null,
+        onPressed: demo.writable ? fromRail(selectScope) : null,
         icon: const Icon(Icons.library_books_outlined),
         label: scope == null
             ? const Text('选择资料')
@@ -1166,27 +1494,12 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       if (scope != null)
         TextButton(
           style: style,
-          onPressed: demo.writable ? () => changeScope(null) : null,
+          onPressed: demo.writable ? fromRail(() => changeScope(null)) : null,
           child: const Text('清除范围'),
-        ),
-      if (scope != null)
-        DropdownButton<String>(
-          isExpanded: sidebar,
-          value: demo.retrievalMode,
-          items: const [
-            DropdownMenuItem(value: 'hybrid', child: Text('混合检索')),
-            DropdownMenuItem(value: 'vector', child: Text('向量检索')),
-            DropdownMenuItem(value: 'keyword', child: Text('关键词检索')),
-          ],
-          onChanged: demo.writable && !demo.busy && !demo.voiceOn
-              ? (value) {
-                  if (value != null) setState(() => demo.retrievalMode = value);
-                }
-              : null,
         ),
       TextButton(
         style: style,
-        onPressed: demo.writable ? editLearningTopic : null,
+        onPressed: demo.writable ? fromRail(editLearningTopic) : null,
         child: Text(
           journal.learningTopic == null
               ? '学习主题'
@@ -1194,127 +1507,30 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
           overflow: TextOverflow.ellipsis,
         ),
       ),
-      TextButton.icon(
-        style: style,
-        onPressed: demo.writable && !openingWholeLearning
-            ? chooseWholeDocument
-            : null,
-        icon: const Icon(Icons.school_outlined),
-        label: const Text('带我学习'),
-      ),
-      if (scope != null)
-        TextButton(
-          style: style,
-          onPressed: demo.writable
-              ? () =>
-                    openLearning(teaching ? learningSession['record_id'] : null)
-              : null,
-          child: const Text('旧版教学'),
-        ),
       for (final id in learningReferences)
         TextButton(
           style: style,
-          onPressed: demo.writable ? () => openLearning(id) : null,
+          onPressed: demo.writable ? fromRail(() => openLearning(id)) : null,
           child: const Text('查看学习记录'),
         ),
     ];
   }
 
-  Widget messages() => LayoutBuilder(
-    builder: (context, constraints) => Column(
-      children: [
-        if (managesConversations && constraints.maxHeight >= 100)
-          Row(
-            children: [
-              Expanded(
-                child: TextButton.icon(
-                  onPressed: openConversations,
-                  icon: const Icon(Icons.history),
-                  label: const Text('会话列表'),
-                ),
-              ),
-              IconButton(
-                tooltip: '新建会话',
-                onPressed: coordinator?.switching == true
-                    ? null
-                    : coordinator?.create,
-                icon: const Icon(Icons.add_comment_outlined),
-              ),
-            ],
-          ),
-        if (demo.journal != null && constraints.maxHeight >= 180)
-          Wrap(alignment: WrapAlignment.center, children: learningControls()),
-        Expanded(child: messageList()),
-      ],
-    ),
+  Widget messageList() => ConversationTranscript(
+    key: ValueKey(demo.conversation),
+    messages: wholeConversation == null
+        ? demo.messages
+        : learningTranscript.value,
+    records: demo.journal?.records ?? const [],
+    library: library,
+    scopeStatusRevision: scopeStatusRevision,
+    messageStatus: messageStatus,
+    showReadAloud: wholeConversation == null,
+    audioAvailable: demo.audioAvailable,
+    canReadAloud: !demo.busy && !demo.audioBlocked && demo.audioAvailable,
+    onReadAloud: (text, turnId) =>
+        unawaited(demo.readAnswer(text, turnId: turnId)),
   );
-
-  Widget messageList() => demo.messages.isEmpty
-      ? const Center(child: Text('和小七聊聊，消息会显示在这里'))
-      : ListView.builder(
-          key: const ValueKey('full-conversation'),
-          reverse: true,
-          padding: const EdgeInsets.all(8),
-          itemCount: demo.messages.length,
-          itemBuilder: (_, index) {
-            final message = demo.messages[demo.messages.length - 1 - index];
-            final assistant = message['role'] == 'assistant';
-            final record = assistant
-                ? demo.journal?.records
-                      .where((r) => r.id == message['turn_id'])
-                      .firstOrNull
-                : null;
-            return Card(
-              margin: const EdgeInsets.symmetric(vertical: 4),
-              child: Padding(
-                padding: const EdgeInsets.all(10),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      assistant ? '小七' : '你',
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                    const SizedBox(height: 4),
-                    if (AnswerStatus.fromWire(message['answer_status'])?.label
-                        case final String label)
-                      Text(
-                        label,
-                        style: Theme.of(context).textTheme.labelSmall,
-                      ),
-                    if (record != null &&
-                        (record.segments.isNotEmpty ||
-                            record.citations.isNotEmpty))
-                      SourceAnswer(
-                        key: ValueKey('${record.id}-$scopeStatusRevision'),
-                        record: record,
-                        library: library,
-                      )
-                    else
-                      SelectableText(
-                        '${message['content']}${messageStatus(message)}',
-                        semanticsLabel:
-                            '${message['content']}${messageStatus(message)}',
-                      ),
-                    if (assistant)
-                      Align(
-                        alignment: Alignment.centerRight,
-                        child: action(
-                          demo.audioAvailable ? '朗读此回答' : '移动端朗读暂不可用',
-                          Icons.volume_up_outlined,
-                          demo.busy || demo.audioBlocked || !demo.audioAvailable
-                              ? null
-                              : () => demo.readAnswer(
-                                  record?.speechText ?? message['content']!,
-                                ),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
 
   List<Map<String, String>> get currentExchange {
     final question = demo.messages.lastIndexWhere((m) => m['role'] == 'user');
@@ -1322,51 +1538,22 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     return demo.messages.sublist(question);
   }
 
-  double textHeight(String text, double width, TextStyle style) {
-    final painter = TextPainter(
-      text: TextSpan(text: text.isEmpty ? ' ' : text, style: style),
-      textDirection: Directionality.of(context),
-      textScaler: MediaQuery.textScalerOf(context),
-    )..layout(maxWidth: math.max(1, width));
-    final height = painter.height;
-    painter.dispose();
-    return height;
-  }
-
   static const exchangeStyle = TextStyle(fontSize: 14, height: 1.4);
 
-  String exchangeText(Map<String, String> message) => [
-    if (AnswerStatus.fromWire(message['answer_status'])?.label
-        case final String label)
-      label,
-    '${message['role'] == 'user' ? '你' : '小七'}：${message['content']}${messageStatus(message, showPending: false)}',
-  ].join('\n');
-
   Widget exchangeItem(Map<String, String> message) {
-    final record = message['role'] == 'assistant'
+    final assistant = message['role'] == 'assistant';
+    final record = assistant
         ? demo.journal?.records
               .where((r) => r.id == message['turn_id'])
               .firstOrNull
         : null;
-    if (record != null &&
-        (record.segments.isNotEmpty || record.citations.isNotEmpty)) {
-      return Column(
-        key: const ValueKey('current-answer'),
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text('小七：', style: exchangeStyle),
-          if (record.answerStatus?.label case final String label)
-            Text(label, style: const TextStyle(fontSize: 12)),
-          SourceAnswer(record: record, library: library),
-        ],
-      );
-    }
+    final body = record?.speechText ?? message['content'] ?? '';
     return Text(
-      exchangeText(message),
+      '${assistant ? '小七' : '你'}：$body${messageStatus(message, showPending: false)}',
       style: exchangeStyle,
-      key: ValueKey(
-        message['role'] == 'user' ? 'current-question' : 'current-answer',
-      ),
+      maxLines: 3,
+      overflow: TextOverflow.ellipsis,
+      key: ValueKey(assistant ? 'current-answer' : 'current-question'),
     );
   }
 
@@ -1393,20 +1580,18 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                 color: onScene ? const Color(0xe6232036) : Colors.transparent,
                 borderRadius: BorderRadius.circular(10),
               ),
-              child: SingleChildScrollView(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 4,
-                  ),
-                  child: Text(
-                    demo.subtitle,
-                    key: const ValueKey('subtitle'),
-                    textAlign: TextAlign.center,
-                    style: onScene
-                        ? const TextStyle(color: Colors.white)
-                        : null,
-                  ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 4,
+                ),
+                child: Text(
+                  demo.subtitle,
+                  key: const ValueKey('subtitle'),
+                  textAlign: TextAlign.center,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: onScene ? const TextStyle(color: Colors.white) : null,
                 ),
               ),
             ),
@@ -1471,7 +1656,10 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                   action(
                     '查看全文',
                     Icons.open_in_new,
-                    () => setState(() => chatOpen = true),
+                    () => setState(() {
+                      chatOpen = true;
+                      rightTab = _WorkspaceTab.conversation;
+                    }),
                     color: onScene ? Colors.white : null,
                   ),
                 ],
@@ -1482,48 +1670,69 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     );
   }
 
-  Widget avatarStage({bool onScene = false}) => SizedBox(
-    key: const ValueKey('avatar-stage'),
-    child: Stack(
-      children: [
-        Positioned.fill(
-          child: IgnorePointer(
-            child: Live2DView(key: avatarViewKey, controller: avatar),
-          ),
+  Widget avatarStage({bool onScene = false, bool desktopPortrait = false}) =>
+      SizedBox(
+        key: const ValueKey('avatar-stage'),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: IgnorePointer(
+                child: desktopPortrait
+                    ? LayoutBuilder(
+                        builder: (_, space) {
+                          // Keep the Live2D camera size independent of the side panels.
+                          final width = space.maxHeight;
+                          return ClipRect(
+                            child: OverflowBox(
+                              minWidth: width,
+                              maxWidth: width,
+                              child: SizedBox.expand(
+                                key: const ValueKey('desktop-portrait-frame'),
+                                child: Live2DView(
+                                  key: avatarViewKey,
+                                  controller: avatar,
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      )
+                    : Live2DView(key: avatarViewKey, controller: avatar),
+              ),
+            ),
+            if (!loaded)
+              Center(
+                child: avatarError == null
+                    ? CircularProgressIndicator(
+                        color: onScene ? Colors.white70 : null,
+                      )
+                    : SingleChildScrollView(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              avatarError!,
+                              textAlign: TextAlign.center,
+                              style: onScene
+                                  ? const TextStyle(color: Colors.white)
+                                  : null,
+                            ),
+                            TextButton(
+                              onPressed: loadAvatar,
+                              style: onScene
+                                  ? TextButton.styleFrom(
+                                      foregroundColor: Colors.white,
+                                    )
+                                  : null,
+                              child: const Text('重新加载人物'),
+                            ),
+                          ],
+                        ),
+                      ),
+              ),
+          ],
         ),
-        if (!loaded)
-          Center(
-            child: avatarError == null
-                ? CircularProgressIndicator(
-                    color: onScene ? Colors.white70 : null,
-                  )
-                : SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          avatarError!,
-                          textAlign: TextAlign.center,
-                          style: onScene
-                              ? const TextStyle(color: Colors.white)
-                              : null,
-                        ),
-                        TextButton(
-                          onPressed: loadAvatar,
-                          style: onScene
-                              ? TextButton.styleFrom(
-                                  foregroundColor: Colors.white,
-                                )
-                              : null,
-                          child: const Text('重新加载人物'),
-                        ),
-                      ],
-                    ),
-                  ),
-          ),
-      ],
-    ),
-  );
+      );
 
   Widget turnStatus(ThemeData theme) => Column(
     mainAxisSize: MainAxisSize.min,
@@ -1542,210 +1751,472 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     ],
   );
 
-  Widget desktopComposer(double height, ColorScheme colors) => Padding(
-    padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
-    child: DecoratedBox(
-      decoration: BoxDecoration(
-        color: colors.surfaceContainerLow,
-        border: Border.all(color: colors.outlineVariant),
-        borderRadius: BorderRadius.circular(18),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-        child: Row(
-          children: [
-            Material(
-              color: colors.primaryContainer,
-              shape: const CircleBorder(),
-              child: IconButtonTheme(
-                data: IconButtonThemeData(
-                  style: IconButton.styleFrom(
-                    foregroundColor: colors.onPrimaryContainer,
+  String get interactionLabel => demo.playing
+      ? '正在播报'
+      : demo.status == '正在合成语音'
+      ? '正在准备语音'
+      : demo.status;
+
+  Widget desktopComposer(
+    ThemeData theme,
+    double height, {
+    required bool dense,
+  }) {
+    final colors = theme.colorScheme;
+    final learning = wholeConversation != null;
+    final controlSize = dense ? 38.0 : 44.0;
+    final statusStyle = theme.textTheme.bodySmall?.copyWith(
+      fontSize: dense ? 12 : null,
+      height: dense ? 1.25 : null,
+      color: demo.error.isEmpty ? colors.onSurfaceVariant : colors.error,
+    );
+    return Padding(
+      padding: dense
+          ? const EdgeInsets.only(bottom: 9)
+          : const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      child: Material(
+        key: const ValueKey('stage-composer'),
+        color: dense ? colors.surface.withValues(alpha: .88) : colors.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(dense ? 12 : 14),
+          side: BorderSide(color: colors.outlineVariant),
+        ),
+        child: Padding(
+          padding: dense
+              ? const EdgeInsets.fromLTRB(8, 3, 8, 6)
+              : const EdgeInsets.fromLTRB(10, 4, 10, 8),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Material(
+                    color: dense
+                        ? colors.primaryContainer.withValues(alpha: .80)
+                        : colors.primaryContainer,
+                    borderRadius: BorderRadius.circular(dense ? 9 : 12),
+                    child: voiceAction(size: controlSize),
                   ),
-                ),
-                child: voiceAction(),
-              ),
-            ),
-            const SizedBox(width: 4),
-            Expanded(
-              child: inputOpen
-                  ? questionField(height, desktopFocus: colors.primary)
-                  : Tooltip(
-                      message: '文字输入',
-                      child: TextButton(
-                        onPressed: toggleInput,
-                        style: TextButton.styleFrom(
-                          alignment: Alignment.centerLeft,
-                          foregroundColor: colors.onSurfaceVariant,
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          demo.audioAvailable
+                              ? lesson?.answering == true
+                                    ? '语音作答'
+                                    : '连续语音'
+                              : '文字交流',
+                          style: theme.textTheme.labelLarge?.copyWith(
+                            fontSize: dense ? 13 : null,
+                            height: dense ? 1.2 : null,
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
-                        child: const Text('和小七聊聊…'),
-                      ),
+                        Semantics(
+                          liveRegion: true,
+                          child: Text(
+                            demo.error.isEmpty ? interactionLabel : demo.error,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: statusStyle,
+                          ),
+                        ),
+                      ],
                     ),
-            ),
-            if (inputOpen) ...[sendAction(), inputToggleAction()],
-            turnStopAction(),
-            action('设置', Icons.settings_outlined, openSettings),
-          ],
+                  ),
+                  turnStopAction(size: controlSize),
+                ],
+              ),
+              SizedBox(height: dense ? 3 : 4),
+              Row(
+                children: [
+                  Expanded(
+                    child: Material(
+                      color: dense
+                          ? colors.surfaceContainerLow.withValues(alpha: .78)
+                          : colors.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(9),
+                      child: inputOpen || learning
+                          ? questionField(
+                              height,
+                              desktopFocus: colors.primary,
+                              dense: dense,
+                            )
+                          : Tooltip(
+                              message: '文字输入',
+                              child: TextButton(
+                                onPressed: toggleInput,
+                                style: TextButton.styleFrom(
+                                  minimumSize: Size(44, controlSize),
+                                  tapTargetSize: dense
+                                      ? MaterialTapTargetSize.shrinkWrap
+                                      : null,
+                                  textStyle: dense
+                                      ? const TextStyle(fontSize: 13)
+                                      : null,
+                                  alignment: Alignment.centerLeft,
+                                ),
+                                child: Text(
+                                  input.text.isEmpty
+                                      ? '也可以打字和小七聊…'
+                                      : input.text,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ),
+                    ),
+                  ),
+                  if (inputOpen && !learning)
+                    inputToggleAction(size: controlSize),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      minimumSize: Size(56, controlSize),
+                      tapTargetSize: dense
+                          ? MaterialTapTargetSize.shrinkWrap
+                          : null,
+                      textStyle: dense ? const TextStyle(fontSize: 13) : null,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                    ),
+                    onPressed: composerCanSend ? send : null,
+                    child: Text(lesson?.answering == true ? '提交答案' : '发送'),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 
   Widget stageBackdrop() => Stack(
     fit: StackFit.expand,
     children: [
-      const ColoredBox(color: Color(0xff252542)),
+      const ColoredBox(color: Color(0xffe3effb)),
       Image.asset(
-        'assets/workspace/reading-room.webp',
+        'assets/workspace/daylight-study.webp',
         key: const ValueKey('workspace-reading-room'),
         fit: BoxFit.cover,
+        alignment: const Alignment(0, -.04),
         excludeFromSemantics: true,
         errorBuilder: (_, _, _) => const SizedBox.shrink(),
-      ),
-      const DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [Color(0x13201938), Color(0x00201938), Color(0x57221932)],
-            stops: [0, .54, 1],
-          ),
-        ),
       ),
     ],
   );
 
-  Widget desktopStage(ThemeData theme, double height) {
+  Widget stageCaption(
+    ThemeData theme, {
+    bool dense = false,
+    String? text,
+    String speaker = '小七',
+  }) {
     final colors = theme.colorScheme;
-    return DecoratedBox(
-      key: const ValueKey('workspace-stage'),
+    return Container(
+      key: const ValueKey('stage-caption'),
+      width: double.infinity,
+      margin: dense
+          ? const EdgeInsets.only(bottom: 4)
+          : const EdgeInsets.fromLTRB(16, 0, 16, 6),
+      padding: dense
+          ? const EdgeInsets.symmetric(horizontal: 10, vertical: 4)
+          : const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
       decoration: BoxDecoration(
-        color: colors.surface,
+        color: dense ? colors.surface.withValues(alpha: .90) : colors.surface,
         border: Border.all(color: colors.outlineVariant),
-        borderRadius: BorderRadius.circular(22),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x151b1740),
-            blurRadius: 20,
-            offset: Offset(0, 8),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            speaker,
+            style: theme.textTheme.labelMedium?.copyWith(color: colors.primary),
+          ),
+          Text(
+            text ?? demo.subtitle,
+            key: const ValueKey('subtitle'),
+            style: dense
+                ? theme.textTheme.bodyMedium?.copyWith(
+                    fontSize: 14,
+                    height: 1.35,
+                  )
+                : theme.textTheme.bodyMedium,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
           ),
         ],
       ),
-      child: Column(
+    );
+  }
+
+  Widget stageHeader(
+    ThemeData theme, {
+    VoidCallback? openHistory,
+    bool labelDialogue = false,
+  }) {
+    final colors = theme.colorScheme;
+    final historyVisible = openHistory == null && chatOpen;
+    final dialogueLabel = stageDialogueVisible ? '隐藏对话框' : '显示对话框';
+    void toggleDialogue() =>
+        setState(() => stageDialogueVisible = !stageDialogueVisible);
+    final controlStyle = TextButton.styleFrom(
+      backgroundColor: colors.surface,
+      minimumSize: const Size(44, 44),
+    );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
+      child: Row(
         children: [
-          Expanded(
+          Material(
+            color: colors.surface,
+            borderRadius: BorderRadius.circular(12),
             child: Padding(
-              padding: const EdgeInsets.all(8),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(16),
+              padding: const EdgeInsets.fromLTRB(9, 6, 12, 6),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ClipOval(
+                    child: Image.asset(
+                      'assets/avatar/avatar.png',
+                      width: 32,
+                      height: 32,
+                      fit: BoxFit.cover,
+                      excludeFromSemantics: true,
+                      errorBuilder: (_, _, _) =>
+                          const Icon(Icons.person_outline, size: 24),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '小七',
+                        style: theme.textTheme.labelLarge?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      Text(
+                        wholeConversation != null
+                            ? '学习会话'
+                            : demo.journal?.scope != null &&
+                                  demo.phase == InteractionPhase.idle
+                            ? '资料问答'
+                            : interactionLabel,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const Spacer(),
+          if (openHistory != null &&
+              exchangeCollapsed &&
+              currentExchange.isNotEmpty)
+            restoreExchangeAction(),
+          if (openHistory == null) ...[
+            if (labelDialogue)
+              Tooltip(
+                message: dialogueLabel,
+                excludeFromSemantics: true,
+                child: TextButton(
+                  style: controlStyle,
+                  onPressed: toggleDialogue,
+                  child: Text(dialogueLabel),
+                ),
+              )
+            else
+              Material(
+                color: colors.surface,
+                borderRadius: BorderRadius.circular(22),
+                child: action(
+                  dialogueLabel,
+                  stageDialogueVisible
+                      ? Icons.subtitles_off_outlined
+                      : Icons.subtitles_outlined,
+                  toggleDialogue,
+                ),
+              ),
+            const SizedBox(width: 6),
+          ],
+          Tooltip(
+            message: historyVisible ? '返回人物' : '查看对话',
+            child: TextButton(
+              style: controlStyle,
+              onPressed:
+                  openHistory ??
+                  () => setState(() {
+                    chatOpen = !chatOpen;
+                    rightTab = _WorkspaceTab.conversation;
+                  }),
+              child: Text(historyVisible ? '关闭记录' : '对话记录'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget desktopStage(ThemeData theme, double height, {bool compact = false}) =>
+      Material(
+        key: const ValueKey('workspace-stage'),
+        color: theme.colorScheme.surface,
+        shape: RoundedRectangleBorder(
+          side: BorderSide(color: theme.colorScheme.outlineVariant),
+          borderRadius: BorderRadius.circular(20),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            stageBackdrop(),
+            if (!compact) ...[
+              Positioned(
+                top: 52,
+                bottom: 85,
+                left: 0,
+                right: 0,
+                child: avatarStage(desktopPortrait: true),
+              ),
+              desktopDialogue(theme),
+              Align(
+                alignment: Alignment.topCenter,
                 child: LayoutBuilder(
-                  builder: (context, space) {
-                    final feedbackHeight = math.min(
-                      168.0,
-                      space.maxHeight * .42,
-                    );
-                    return Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        stageBackdrop(),
-                        Positioned.fill(
-                          child: Center(
-                            child: SizedBox(
-                              width: math.min(space.maxWidth, space.maxHeight),
-                              height: space.maxHeight,
-                              child: avatarStage(onScene: true),
-                            ),
-                          ),
-                        ),
-                        if (demo.subtitle.isNotEmpty ||
-                            (!chatOpen &&
-                                !exchangeCollapsed &&
-                                currentExchange.isNotEmpty))
-                          Positioned(
-                            left: 8,
-                            right: 8,
-                            bottom: 6,
-                            height: feedbackHeight,
-                            child: Align(
-                              alignment: Alignment.bottomCenter,
-                              child: feedback(
-                                feedbackHeight,
-                                colors,
-                                showExchange: !chatOpen,
-                                onScene: true,
-                              ),
-                            ),
-                          ),
-                        Positioned(
-                          top: 12,
-                          left: 12,
-                          child: Material(
-                            color: const Color(0xc929243e),
-                            borderRadius: BorderRadius.circular(18),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 7,
-                              ),
-                              child: Row(
-                                children: [
-                                  Icon(
-                                    demo.voiceOn
-                                        ? Icons.graphic_eq
-                                        : Icons.circle,
-                                    size: demo.voiceOn ? 15 : 7,
-                                    color: const Color(0xffb8c8f8),
-                                  ),
-                                  const SizedBox(width: 7),
-                                  const Text(
-                                    '小七',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                        Positioned(
-                          top: 10,
-                          right: 10,
-                          child: Material(
-                            color: colors.surface.withValues(alpha: .94),
-                            borderRadius: BorderRadius.circular(12),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (exchangeCollapsed &&
-                                    currentExchange.isNotEmpty)
-                                  restoreExchangeAction(),
-                                if (wholeConversation == null) historyAction(),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                    );
-                  },
+                  builder: (_, space) =>
+                      stageHeader(theme, labelDialogue: space.maxWidth >= 480),
+                ),
+              ),
+            ] else
+              Column(
+                children: [
+                  if (height >= 360)
+                    stageHeader(
+                      theme,
+                      openHistory: () => openLearningHistory(theme),
+                    ),
+                  Expanded(
+                    child: switch (wholeConversation) {
+                      final learning? => compactLearningStage(learning),
+                      null => avatarStage(),
+                    },
+                  ),
+                  if (demo.subtitle.isNotEmpty && height >= 400)
+                    stageCaption(theme),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 850),
+                    child: desktopComposer(theme, height, dense: false),
+                  ),
+                ],
+              ),
+          ],
+        ),
+      );
+
+  Widget desktopDialogue(ThemeData theme) => LayoutBuilder(
+    builder: (_, space) {
+      final learning = wholeConversation;
+      final message = learning == null ? currentExchange.lastOrNull : null;
+      return Align(
+        alignment: Alignment.bottomCenter,
+        child: FractionallySizedBox(
+          widthFactor: _desktopConversationWidthFactor,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (learning != null)
+                Visibility(
+                  visible: stageDialogueVisible,
+                  maintainState: true,
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: SizedBox(
+                      height: space.maxHeight * .26,
+                      child: wholeLearningPane(learning, denseDesktop: true),
+                    ),
+                  ),
+                ),
+              if (learning != null || stageDialogueVisible) ...[
+                if (demo.subtitle.isNotEmpty)
+                  stageCaption(theme, dense: true)
+                else if (message != null)
+                  stageCaption(
+                    theme,
+                    dense: true,
+                    text: message['content'],
+                    speaker: message['role'] == 'user' ? '你' : '小七',
+                  ),
+              ],
+              desktopComposer(theme, space.maxHeight, dense: true),
+            ],
+          ),
+        ),
+      );
+    },
+  );
+
+  Widget compactLearningStage(ConversationRecord learning) {
+    return LayoutBuilder(
+      builder: (context, space) => Column(
+        children: [
+          if (space.maxHeight >= 220) Expanded(flex: 3, child: avatarStage()),
+          Expanded(
+            flex: 2,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 820),
+                  child: wholeLearningPane(learning, denseDesktop: false),
                 ),
               ),
             ),
           ),
-          turnStatus(theme),
-          if (wholeConversation == null) desktopComposer(height, colors),
         ],
+      ),
+    );
+  }
+
+  void openLearningHistory(ThemeData theme) {
+    unawaited(
+      showModalBottomSheet<void>(
+        context: surfaceContext,
+        useSafeArea: true,
+        isScrollControlled: true,
+        builder: (sheet) => FractionallySizedBox(
+          heightFactor: .76,
+          child: Theme(
+            data: theme,
+            child: ValueListenableBuilder(
+              valueListenable: learningTranscript,
+              builder: (_, _, _) => workspacePanel(
+                theme,
+                compact: true,
+                onClose: () => Navigator.pop(sheet),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
 
   Widget workspaceSection(
     ThemeData theme,
-    IconData icon,
     String title,
     List<Widget> children, {
     Key? key,
+    Widget? trailing,
   }) {
     final colors = theme.colorScheme;
     return Material(
@@ -1762,8 +2233,6 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
           children: [
             Row(
               children: [
-                Icon(icon, color: colors.primary, size: 18),
-                const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     title,
@@ -1772,6 +2241,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
+                if (trailing != null) trailing,
               ],
             ),
             if (children.isNotEmpty) const SizedBox(height: 14),
@@ -1782,194 +2252,645 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     );
   }
 
-  Widget learningRail(ThemeData theme) {
-    final current = coordinator?.conversations
-        .where((entry) => entry.id == demo.conversation)
-        .firstOrNull;
+  Widget conversationListButton(VoidCallback? dismiss) => TextButton.icon(
+    style: TextButton.styleFrom(
+      alignment: Alignment.centerLeft,
+      minimumSize: const Size(44, 44),
+    ),
+    key: const ValueKey('open-conversation-list'),
+    onPressed: () {
+      dismiss?.call();
+      unawaited(openConversations());
+    },
+    icon: const Icon(Icons.history),
+    label: const Text('会话列表'),
+  );
+
+  Widget learningRail(ThemeData theme, {VoidCallback? dismiss}) {
+    final learning = wholeConversation;
+    final record = recentLearningRecord;
+    final state = learningMap(record?['state']);
+    final canResume =
+        record?['source_available'] != false &&
+        (record?['status'] == 'active' ||
+            (record?['status'] == 'finished' &&
+                const ['feedback', 'results'].contains(state['phase']) &&
+                state['review'] == null));
+    final documentId = record?['document_id'];
+    final recordId = record?['id'];
     return ListView(
       key: const ValueKey('workspace-learning'),
       padding: EdgeInsets.zero,
       children: [
-        workspaceSection(theme, Icons.school_outlined, '学习区', [
-          if (current != null)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Text(
-                current.title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodyMedium,
-              ),
-            ),
-          ...learningControls(sidebar: true),
-        ], key: const ValueKey('workspace-learning-card')),
+        if (managesConversations && dismiss != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+            child: conversationListButton(dismiss),
+          ),
+        LearningWorkspaceOverview(
+          key: const ValueKey('workspace-learning-card'),
+          active: learning != null,
+          record: activeLearningRecord,
+          onStart:
+              canStartLearning && (dismiss == null || !managesConversations)
+              ? () {
+                  dismiss?.call();
+                  unawaited(chooseWholeDocument());
+                }
+              : null,
+          onResume:
+              canStartLearning &&
+                  canResume &&
+                  documentId is String &&
+                  recordId is String
+              ? () {
+                  dismiss?.call();
+                  unawaited(resumeWholeLearning(documentId, recordId));
+                }
+              : null,
+          onExit: learning == null || leavingLearning || dismiss != null
+              ? null
+              : () {
+                  dismiss?.call();
+                  unawaited(exitWholeLearning());
+                },
+          onOpenConversations: managesConversations && dismiss == null
+              ? () => unawaited(openConversations())
+              : null,
+          conversationActions: learningControls(dismiss: dismiss),
+        ),
       ],
     );
   }
 
-  Widget contextRail(ThemeData theme) {
-    final journal = demo.journal;
-    final turn = journal == null
-        ? null
-        : journal.records
-              .where((record) => record.scopeEpoch == journal.scopeEpoch)
-              .lastOrNull;
-    final lastMessage = journal == null ? demo.messages.lastOrNull : null;
-    final status = switch (turn?.status.name ??
-        lastMessage?['generation_status']) {
-      'pending' => '正在生成',
-      'completed' => '回答完成',
-      'failed' => '生成失败',
-      'cancelled' => '已取消',
-      'interrupted' => '已中断',
-      _ when demo.busy => '正在处理',
-      _ when lastMessage?['role'] == 'assistant' => '回答完成',
-      _ => '等待提问',
-    };
-    final citations = turn?.citations ?? const <Map<String, dynamic>>[];
-    return ListView(
-      key: const ValueKey('workspace-context'),
-      padding: EdgeInsets.zero,
-      children: [
-        workspaceSection(theme, Icons.graphic_eq, '对话状态', [
-          Align(
-            alignment: Alignment.centerLeft,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: theme.colorScheme.primaryContainer,
-                borderRadius: BorderRadius.circular(20),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 5,
-                ),
-                child: Text(
-                  status,
-                  key: const ValueKey('workspace-turn-status'),
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    color: theme.colorScheme.onPrimaryContainer,
-                  ),
-                ),
+  void openLearningRail(ThemeData theme) {
+    unawaited(
+      showModalBottomSheet<void>(
+        context: surfaceContext,
+        useSafeArea: true,
+        isScrollControlled: true,
+        showDragHandle: true,
+        sheetAnimationStyle: MediaQuery.disableAnimationsOf(context)
+            ? AnimationStyle.noAnimation
+            : null,
+        builder: (sheetContext) => Theme(
+          data: theme,
+          child: SafeArea(
+            top: false,
+            child: FractionallySizedBox(
+              heightFactor: .78,
+              child: learningRail(
+                theme,
+                dismiss: () => Navigator.pop(sheetContext),
               ),
             ),
           ),
-          if (turn != null) ...[
-            const SizedBox(height: 10),
-            Text(turn.source == TurnSource.voice ? '语音提问' : '文字提问'),
-            if (turn.status == GenerationStatus.completed &&
-                turn.updatedAt > turn.createdAt)
-              Text(
-                '话轮耗时 ${((turn.updatedAt - turn.createdAt) / 1000).toStringAsFixed(1)} 秒',
-                style: theme.textTheme.bodySmall,
-              ),
-          ],
-        ], key: const ValueKey('workspace-turn-card')),
-        const SizedBox(height: 12),
-        workspaceSection(theme, Icons.bookmark_border, '资料出处', [
-          if (citations.isEmpty)
-            Text(
-              '本轮暂无资料出处',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
-          if (citations.isNotEmpty)
-            SourceReferences(
-              library: library,
-              sources: citations,
-              stacked: true,
-            ),
-        ]),
+        ),
+      ),
+    );
+  }
+
+  TurnRecord? get currentTurn {
+    final journal = demo.journal;
+    return journal?.records
+        .where((record) => record.scopeEpoch == journal.scopeEpoch)
+        .lastOrNull;
+  }
+
+  List<Map<String, dynamic>> get currentSources {
+    if (wholeConversation != null) return learningSources.value;
+    final turn = currentTurn;
+    return turn?.status == GenerationStatus.completed
+        ? turn!.citations
+        : const [];
+  }
+
+  Widget sourcesPanel() {
+    final sources = currentSources;
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        if (sources.isEmpty)
+          const Text('当前回合暂无出处')
+        else
+          SourceReferences(
+            key: ValueKey((
+              demo.conversation,
+              currentTurn?.id,
+              scopeStatusRevision,
+            )),
+            library: library,
+            sources: sources,
+            stacked: true,
+          ),
       ],
     );
   }
 
-  Widget desktopWorkspace(ThemeData theme, double width, double height) {
+  void openSources(ThemeData theme) {
+    unawaited(
+      showModalBottomSheet<void>(
+        context: surfaceContext,
+        useSafeArea: true,
+        isScrollControlled: true,
+        showDragHandle: true,
+        sheetAnimationStyle: MediaQuery.disableAnimationsOf(context)
+            ? AnimationStyle.noAnimation
+            : null,
+        builder: (_) => Theme(
+          data: theme,
+          child: SafeArea(
+            top: false,
+            child: FractionallySizedBox(
+              heightFactor: .73,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Text('出处', style: theme.textTheme.titleMedium),
+                  ),
+                  Expanded(
+                    child: ListenableBuilder(
+                      listenable: Listenable.merge([demo, learningSources]),
+                      builder: (_, _) => sourcesPanel(),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget turnStatusCard(ThemeData theme) {
+    final saved = currentTurn;
+    final observed = demo.turnActivity;
+    final activity =
+        observed != null &&
+            (saved == null ||
+                observed.turnId == saved.id ||
+                observed.startedAt > saved.createdAt)
+        ? observed
+        : null;
+    final steps = activity?.steps ?? const <TurnActivityStep>[];
+    final turnId = activity?.turnId ?? saved?.id;
+    final turn = saved?.id == turnId ? saved : null;
+    final learning = wholeConversation != null;
+    final playing =
+        demo.playing &&
+        (learning || turnId != null && demo.playingTurnId == turnId);
+    final synthesizing =
+        demo.status == '正在合成语音' &&
+        (learning || turnId != null && demo.synthesizingTurnId == turnId);
+    final working =
+        demo.busy &&
+        !demo.playing &&
+        (learning ||
+            turn?.status == GenerationStatus.pending ||
+            steps.any((step) => step.state == TurnActivityState.running));
+    final (status, tone) = switch (turn?.status) {
+      _ when playing => ('正在播报', 'progress'),
+      GenerationStatus.failed => ('生成失败', 'error'),
+      _
+          when steps.any((step) => step.state == TurnActivityState.failed) ||
+              (learning && demo.error.isNotEmpty) =>
+        ('本轮有错误', 'error'),
+      _ when synthesizing => ('正在准备语音', 'progress'),
+      _ when working || turn?.status == GenerationStatus.pending => (
+        '正在处理',
+        'progress',
+      ),
+      GenerationStatus.completed => ('回答完成', 'done'),
+      GenerationStatus.cancelled => ('已取消', 'idle'),
+      GenerationStatus.interrupted => ('已中断', 'idle'),
+      _
+          when steps.any(
+            (step) =>
+                step.stage == TurnActivityStage.response &&
+                step.state == TurnActivityState.completed,
+          ) =>
+        ('回答完成', 'done'),
+      _ when demo.voiceOn => ('正在倾听', 'progress'),
+      _ => ('待机', 'idle'),
+    };
+    final colors = theme.colorScheme;
+    final (background, foreground) = switch (tone) {
+      'progress' => (colors.primaryContainer, colors.onPrimaryContainer),
+      'done' => (colors.tertiaryContainer, colors.onTertiaryContainer),
+      'error' => (colors.errorContainer, colors.onErrorContainer),
+      _ => (colors.surfaceContainerLow, colors.onSurfaceVariant),
+    };
+    return workspaceSection(
+      theme,
+      '本轮状态',
+      [
+        if (turnId != null)
+          TurnStatusSteps(
+            key: ValueKey(turnId),
+            client: library.client,
+            api: demo.api,
+            turnId: turnId,
+            localSteps: steps,
+            loadRemote:
+                turn != null &&
+                (demo.journal?.scope != null || turn.studyRecordId != null) &&
+                turn.status != GenerationStatus.pending,
+          )
+        else
+          Text(
+            playing || working ? status : '提问后显示处理进度',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: colors.onSurfaceVariant,
+            ),
+          ),
+        if (turn?.status == GenerationStatus.completed &&
+            turn!.updatedAt > turn.createdAt)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              '话轮耗时 ${((turn.updatedAt - turn.createdAt) / 1000).toStringAsFixed(1)} 秒',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colors.onSurfaceVariant,
+              ),
+            ),
+          ),
+      ],
+      key: const ValueKey('runtime-turn-card'),
+      trailing: Semantics(
+        liveRegion: true,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: background,
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            child: Text(
+              status,
+              key: const ValueKey('workspace-turn-status'),
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: foreground,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget turnOverview(ThemeData theme) {
+    final turn = currentTurn;
+    final sources = currentSources;
+    final lastAnswer = currentExchange
+        .where((message) => message['role'] == 'assistant')
+        .lastOrNull;
+    final answer = turn == null
+        ? (lastAnswer?['content'])
+        : turn.status == GenerationStatus.completed
+        ? turn.speechText ?? turn.assistantText
+        : null;
+    final colors = theme.colorScheme;
+    return ListView(
+      key: const ValueKey('turn-overview'),
+      padding: EdgeInsets.zero,
+      children: [
+        if (sources.isEmpty)
+          workspaceSection(theme, '材料出处', [
+            Text('本轮暂无出处', style: theme.textTheme.bodySmall),
+          ])
+        else
+          workspaceSection(theme, '材料出处', [
+            SourceReferences(
+              key: ValueKey((demo.conversation, turn?.id, scopeStatusRevision)),
+              library: library,
+              sources: sources,
+              stacked: true,
+              headerBuilder: (context, count) => count == null
+                  ? const SizedBox.shrink()
+                  : Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        '$count 处有效出处',
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+            ),
+          ]),
+        const SizedBox(height: 12),
+        turnStatusCard(theme),
+        if (demo.subtitle.isEmpty &&
+            answer != null &&
+            answer.trim().isNotEmpty) ...[
+          const SizedBox(height: 12),
+          workspaceSection(theme, '本轮摘要', [
+            Text(
+              answer.trim(),
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(height: 1.55),
+            ),
+            TextButton(
+              onPressed: () => setState(() {
+                chatOpen = true;
+                rightTab = _WorkspaceTab.conversation;
+              }),
+              child: const Text('查看全文'),
+            ),
+          ]),
+        ],
+      ],
+    );
+  }
+
+  Widget workspacePanel(
+    ThemeData theme, {
+    required bool compact,
+    VoidCallback? onClose,
+  }) {
     final learning = wholeConversation;
-    final leftWidth = (width * .185).clamp(190.0, 240.0);
-    final baseRightWidth = (width * .236).clamp(250.0, 316.0);
-    final minChatWidth = math.max(320.0, baseRightWidth);
-    final maxRightWidth = math.min(480.0, width - leftWidth - 432);
-    final rightWidth = learning != null
-        ? width * .38
-        : chatOpen
-        ? chatPanelWidth.clamp(minChatWidth, maxRightWidth)
-        : baseRightWidth;
+    final showTabs = !compact && learning == null;
+    void close() => setState(() {
+      chatOpen = false;
+      rightTab = _WorkspaceTab.conversation;
+    });
+    final selected = showTabs && (!compact || rightTab != _WorkspaceTab.sources)
+        ? rightTab
+        : _WorkspaceTab.conversation;
+    final showingConversation = selected == _WorkspaceTab.conversation;
+    final colors = theme.colorScheme;
+    Widget tab(_WorkspaceTab value, String title) => DecoratedBox(
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(
+            color: selected == value ? colors.primary : Colors.transparent,
+            width: 2,
+          ),
+        ),
+      ),
+      child: TextButton(
+        onPressed: () {
+          if (compact && value == _WorkspaceTab.sources) {
+            openSources(theme);
+          } else {
+            setState(() => rightTab = value);
+          }
+        },
+        style: TextButton.styleFrom(
+          minimumSize: const Size(54, 42),
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          foregroundColor: selected == value
+              ? colors.primary
+              : colors.onSurfaceVariant,
+        ),
+        child: Semantics(
+          selected: selected == value,
+          child: Text(
+            title,
+            style: TextStyle(
+              fontWeight: selected == value ? FontWeight.w700 : FontWeight.w500,
+            ),
+          ),
+        ),
+      ),
+    );
+    return Material(
+      key: ValueKey(compact ? 'chat-view' : 'chat-panel'),
+      color: colors.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: colors.outlineVariant),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        key: const ValueKey('workspace-context'),
+        children: [
+          if (learning != null)
+            Padding(
+              padding: const EdgeInsets.only(left: 14),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text('对话记录', style: theme.textTheme.titleSmall),
+                  ),
+                  action('关闭对话记录', Icons.close, onClose ?? close),
+                ],
+              ),
+            ),
+          if (showTabs)
+            Padding(
+              padding: const EdgeInsets.only(left: 8),
+              child: Row(
+                children: [
+                  tab(_WorkspaceTab.conversation, '会话'),
+                  tab(_WorkspaceTab.sources, '出处'),
+                  tab(_WorkspaceTab.status, '本轮状态'),
+                  const Spacer(),
+                  if (!compact) action('收起工作区', Icons.last_page, close),
+                ],
+              ),
+            ),
+          if (showTabs || learning != null)
+            Divider(height: 1, color: colors.outlineVariant),
+          Expanded(
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Offstage(
+                  offstage: !showingConversation,
+                  child: TickerMode(
+                    enabled: showingConversation,
+                    child: ExcludeFocus(
+                      excluding: !showingConversation,
+                      child: messageList(),
+                    ),
+                  ),
+                ),
+                if (selected == _WorkspaceTab.sources) sourcesPanel(),
+                if (selected == _WorkspaceTab.status && (compact || chatOpen))
+                  ListView(
+                    padding: const EdgeInsets.all(12),
+                    children: [turnStatusCard(theme)],
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget desktopWorkspace(
+    ThemeData theme,
+    double width,
+    double height, {
+    required bool showRail,
+  }) {
+    final learning = wholeConversation;
+    final showRight = chatOpen || learning == null;
+    final usableWidth = width - (showRail ? 64 : 32) - (showRight ? 16 : 0);
+    final minStageWidth = math.max(340.0, usableWidth * .26);
+    final overviewWidth = (width * .214).clamp(288.0, 320.0);
+    final rightReserve = chatOpen
+        ? 288.0
+        : showRight
+        ? overviewWidth
+        : 0.0;
+    const minLeft = 216.0;
+    final maxLeft = usableWidth - rightReserve - minStageWidth;
+    final leftWidth = showRail
+        ? (learningRailWidth ?? (width * .17).clamp(minLeft, 248.0)).clamp(
+            minLeft,
+            maxLeft,
+          )
+        : 0.0;
+    final sharedWidth = usableWidth - leftWidth;
+    final maxWidth = sharedWidth - minStageWidth;
+    final minWidth = math.min(288.0, maxWidth);
+    final baseWidth = learning != null ? 426.0 : 352.0;
+    final rightWidth = chatOpen
+        ? (chatPanelWidth ?? baseWidth).clamp(minWidth, maxWidth)
+        : overviewWidth;
+
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+      padding: EdgeInsets.fromLTRB(
+        showRail ? 24 : 16,
+        16,
+        showRail ? 24 : 16,
+        20,
+      ),
       child: Row(
         key: const ValueKey('desktop-workspace'),
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SizedBox(width: leftWidth, child: learningRail(theme)),
-          const SizedBox(width: 12),
+          if (showRail) ...[
+            SizedBox(width: leftWidth, child: learningRail(theme)),
+            _PanelResizeHandle(
+              leftPanel: true,
+              width: leftWidth,
+              minWidth: minLeft,
+              maxWidth: maxLeft,
+              onResize: (delta) => setState(
+                () => learningRailWidth = (leftWidth + delta).clamp(
+                  minLeft,
+                  maxLeft,
+                ),
+              ),
+              onReset: () => setState(() => learningRailWidth = null),
+            ),
+          ],
           Expanded(child: desktopStage(theme, height)),
-          const SizedBox(width: 12),
-          SizedBox(
-            width: rightWidth,
-            child: learning != null
-                ? wholeLearningPane(learning)
-                : chatOpen
-                ? Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      Positioned.fill(
-                        child: Material(
-                          key: const ValueKey('chat-panel'),
-                          color: theme.colorScheme.surface,
-                          borderRadius: BorderRadius.circular(18),
-                          child: Padding(
-                            padding: const EdgeInsets.all(8),
-                            child: Column(
-                              children: [
-                                Padding(
-                                  padding: const EdgeInsets.fromLTRB(
-                                    8,
-                                    6,
-                                    8,
-                                    0,
-                                  ),
-                                  child: Align(
-                                    alignment: Alignment.centerLeft,
-                                    child: Text(
-                                      '对话记录',
-                                      style: theme.textTheme.titleMedium,
-                                    ),
-                                  ),
-                                ),
-                                Expanded(child: messageList()),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                      Positioned(
-                        top: 0,
-                        bottom: 0,
-                        left: 0,
-                        width: 12,
-                        child: MouseRegion(
-                          cursor: SystemMouseCursors.resizeLeftRight,
-                          child: GestureDetector(
-                            key: const ValueKey('chat-resize-handle'),
-                            behavior: HitTestBehavior.translucent,
-                            onHorizontalDragUpdate: (details) => setState(() {
-                              chatPanelWidth = (rightWidth - details.delta.dx)
-                                  .clamp(minChatWidth, maxRightWidth);
-                            }),
-                            child: const Center(
-                              child: VerticalDivider(width: 1),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  )
-                : contextRail(theme),
-          ),
+          if (chatOpen)
+            _PanelResizeHandle(
+              leftPanel: false,
+              width: rightWidth,
+              minWidth: minWidth,
+              maxWidth: maxWidth,
+              onResize: (delta) => setState(
+                () => chatPanelWidth = (rightWidth + delta).clamp(
+                  minWidth,
+                  maxWidth,
+                ),
+              ),
+              onReset: () => setState(() => chatPanelWidth = null),
+            )
+          else if (learning == null)
+            const SizedBox(width: 16),
+          if (showRight)
+            SizedBox(
+              width: rightWidth,
+              child: chatOpen
+                  ? workspacePanel(theme, compact: false)
+                  : turnOverview(theme),
+            ),
         ],
       ),
+    );
+  }
+
+  Widget compactWorkspace(ThemeData theme, double height) {
+    if (wholeConversation != null) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: desktopStage(theme, height, compact: true),
+      );
+    }
+    final studio = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: Column(
+        children: [
+          Expanded(
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Offstage(
+                  offstage: chatOpen,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(16),
+                    child: LayoutBuilder(
+                      builder: (context, space) {
+                        final hasPreview =
+                            !exchangeCollapsed && currentExchange.isNotEmpty;
+                        return Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            stageBackdrop(),
+                            Column(
+                              children: [
+                                Expanded(child: avatarStage()),
+                                if (demo.subtitle.isNotEmpty &&
+                                    space.maxHeight >= 134)
+                                  stageCaption(theme)
+                                else if (hasPreview && space.maxHeight >= 95)
+                                  ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      maxHeight: math.min(
+                                        120.0,
+                                        space.maxHeight * .38,
+                                      ),
+                                    ),
+                                    child: feedback(
+                                      math.min(120.0, space.maxHeight * .38),
+                                      theme.colorScheme,
+                                    ),
+                                  )
+                                else if (demo.subtitle.isNotEmpty)
+                                  Text(
+                                    demo.subtitle,
+                                    key: const ValueKey('subtitle'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.labelMedium,
+                                  ),
+                              ],
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                ),
+                if (chatOpen) workspacePanel(theme, compact: true),
+              ],
+            ),
+          ),
+          turnStatus(theme),
+          controls(theme, height),
+        ],
+      ),
+    );
+    final width = MediaQuery.sizeOf(context).width;
+    final targetHeight = chatOpen
+        ? height
+        : math.min(height, width * 1.55 + (inputOpen ? 64 : 0));
+    return Align(
+      alignment: Alignment.topCenter,
+      child: SizedBox(height: targetHeight, child: studio),
     );
   }
 
@@ -2023,389 +2944,260 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     );
   }
 
+  PreferredSizeWidget workspaceAppBar(
+    ThemeData theme, {
+    required bool showRail,
+  }) {
+    final colors = theme.colorScheme;
+    final manager = coordinator;
+    final canStart = canStartLearning;
+    final width = MediaQuery.sizeOf(context).width;
+    final showLabels = width >= 720;
+    final title = currentConversation?.title ?? '学习伴侣';
+    return AppBar(
+      automaticallyImplyLeading: false,
+      leadingWidth: 48,
+      titleSpacing: showRail ? 16 : 0,
+      toolbarHeight: showRail ? 56 : 48,
+      leading: !showRail
+          ? Center(
+              child: action('学习与会话', Icons.menu, () => openLearningRail(theme)),
+            )
+          : null,
+      title: Text.rich(
+        TextSpan(
+          text: '小七',
+          children: [
+            TextSpan(
+              text: ' · $title',
+              style: TextStyle(
+                color: colors.onSurfaceVariant,
+                fontSize: 14,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: theme.textTheme.titleLarge?.copyWith(
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+      backgroundColor: colors.surface,
+      elevation: 0,
+      surfaceTintColor: Colors.transparent,
+      shape: Border(bottom: BorderSide(color: colors.outlineVariant)),
+      actions: [
+        if (managesConversations && !showRail && wholeConversation == null)
+          if (showLabels)
+            FilledButton.icon(
+              onPressed: canStart ? chooseWholeDocument : null,
+              icon: const Icon(Icons.school_outlined, size: 18),
+              label: const Text('开始学习'),
+            )
+          else
+            action(
+              '开始学习',
+              Icons.school_outlined,
+              canStart ? chooseWholeDocument : null,
+            ),
+        if (!showRail && wholeConversation != null)
+          action(
+            '退出学习',
+            Icons.logout,
+            leavingLearning ? null : exitWholeLearning,
+          ),
+        if (managesConversations)
+          if (showLabels)
+            OutlinedButton.icon(
+              onPressed: initializing || manager?.switching == true
+                  ? null
+                  : manager?.create,
+              icon: const Icon(Icons.add_comment_outlined, size: 18),
+              label: const Text('新建会话'),
+            )
+          else
+            action(
+              '新建会话',
+              Icons.add_comment_outlined,
+              initializing || manager?.switching == true
+                  ? null
+                  : manager?.create,
+            ),
+        if (showLabels)
+          Tooltip(
+            message: '知识库',
+            child: TextButton.icon(
+              onPressed: initializing ? null : openLibrary,
+              icon: const Icon(Icons.folder_open_outlined, size: 18),
+              label: const Text('知识库'),
+            ),
+          )
+        else
+          action(
+            '知识库',
+            Icons.folder_open_outlined,
+            initializing ? null : openLibrary,
+          ),
+        if (width >= 900)
+          TextButton.icon(
+            onPressed: () => unawaited(openRuntimeHealth(theme)),
+            icon: const Icon(Icons.monitor_heart_outlined, size: 18),
+            label: const Text('运行体检'),
+          ),
+        PopupMenuButton<String>(
+          tooltip: '更多',
+          icon: const Icon(Icons.more_horiz),
+          onSelected: (item) {
+            switch (item) {
+              case 'settings':
+                openSettings();
+              case 'health':
+                unawaited(openRuntimeHealth(theme));
+              case 'credits':
+                showCredits();
+              case 'learning-suggestion':
+                unawaited(recommendLearning());
+              case 'guided-learning':
+                unawaited(
+                  openLearning(
+                    learningSession['mode'] == 'teaching'
+                        ? learningSession['record_id']
+                        : null,
+                  ),
+                );
+            }
+          },
+          itemBuilder: (_) => [
+            const PopupMenuItem(value: 'settings', child: Text('设置')),
+            if (canStart && managesConversations)
+              const PopupMenuItem(
+                value: 'learning-suggestion',
+                child: Text('主题学习建议'),
+              ),
+            if (wholeConversation == null &&
+                demo.journal?.scope != null &&
+                demo.writable)
+              const PopupMenuItem(
+                value: 'guided-learning',
+                child: Text('旧版教学'),
+              ),
+            if (width < 900)
+              const PopupMenuItem(value: 'health', child: Text('运行体检')),
+            const PopupMenuItem(value: 'credits', child: Text('模型署名')),
+          ],
+        ),
+        if (showRail) const SizedBox(width: 12),
+      ],
+      bottom: conversationNotice(),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
     animation: demo,
     builder: (context, _) {
       final dark = preferences.theme == CompanionTheme.dark;
       final window = MediaQuery.sizeOf(context);
-      final desktop = window.width >= 1040 && window.height >= 540;
-      final canvas = background;
+      final height = window.height - MediaQuery.viewInsetsOf(context).bottom;
+      final showRail = window.width >= 1200 && height >= 620;
+      final showSidePane = hasDesktopWorkspace;
       final seeded = ColorScheme.fromSeed(
-        seedColor: const Color(0xff4553a5),
+        seedColor: const Color(0xff2958b8),
         brightness: dark ? Brightness.dark : Brightness.light,
       );
-      final colors = !dark && preferences.theme != CompanionTheme.blue
+      final colors = dark
+          ? seeded
+          : preferences.theme == CompanionTheme.blue
           ? seeded.copyWith(
-              primary: const Color(0xff4553a5),
+              primary: const Color(0xff2958b8),
+              primaryContainer: const Color(0xffdfeafc),
+              onPrimaryContainer: const Color(0xff173e89),
+              tertiaryContainer: const Color(0xffdcf2ec),
+              onTertiaryContainer: const Color(0xff166354),
+              surface: const Color(0xfffcfdff),
+              surfaceContainerLow: const Color(0xfff1f6fd),
+              surfaceContainer: const Color(0xffedf4fc),
+              outlineVariant: const Color(0xffd7e3f2),
+              onSurface: const Color(0xff172d4d),
+              onSurfaceVariant: const Color(0xff536984),
+            )
+          : seeded.copyWith(
+              primary: const Color(0xff4656a5),
               primaryContainer: const Color(0xffe7e9fb),
               onPrimaryContainer: const Color(0xff303b80),
               tertiaryContainer: const Color(0xffe3eee3),
               onTertiaryContainer: const Color(0xff315842),
-              surface: const Color(0xfffffcf7),
-              surfaceContainerLow: const Color(0xfff9f5ef),
-              outlineVariant: const Color(0xffe6ddd1),
-              onSurface: const Color(0xff252239),
-              onSurfaceVariant: const Color(0xff5f5b70),
-            )
-          : seeded;
-      final theme = ThemeData(
+              surface: preferences.theme == CompanionTheme.warm
+                  ? const Color(0xfffffcf2)
+                  : const Color(0xfffffdf8),
+              surfaceContainerLow: const Color(0xfff6f4ef),
+              outlineVariant: const Color(0xffded9ce),
+              onSurface: const Color(0xff22263a),
+              onSurfaceVariant: const Color(0xff59617a),
+            );
+      final base = ThemeData(
         colorScheme: colors,
-        scaffoldBackgroundColor: canvas,
+        scaffoldBackgroundColor: background,
+        fontFamilyFallback: readingFontFallback,
+        dialogTheme: DialogThemeData(
+          backgroundColor: colors.surface,
+          surfaceTintColor: Colors.transparent,
+        ),
       );
-      const title = Text(
-        '小七 · 学习伴侣',
-        overflow: TextOverflow.ellipsis,
-        style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+      final theme = base.copyWith(
+        textTheme: base.textTheme.copyWith(
+          titleLarge: base.textTheme.titleLarge?.copyWith(fontSize: 22),
+          titleMedium: base.textTheme.titleMedium?.copyWith(fontSize: 18),
+          bodyMedium: base.textTheme.bodyMedium?.copyWith(
+            fontSize: 16,
+            height: 1.55,
+          ),
+          bodySmall: base.textTheme.bodySmall?.copyWith(fontSize: 14),
+        ),
       );
       return Theme(
         data: theme,
         child: Scaffold(
-          backgroundColor: canvas,
+          key: scaffoldKey,
+          backgroundColor: background,
           appBar: libraryOpen
               ? null
-              : AppBar(
-                  toolbarHeight: desktop ? 56 : 40,
-                  title: desktop
-                      ? Row(
-                          children: [
-                            DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: colors.primaryContainer,
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Padding(
-                                padding: const EdgeInsets.all(8),
-                                child: Icon(
-                                  Icons.auto_stories_outlined,
-                                  size: 18,
-                                  color: colors.onPrimaryContainer,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            const Flexible(child: title),
-                            const SizedBox(width: 12),
-                            DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: colors.surfaceContainerLow,
-                                borderRadius: BorderRadius.circular(14),
-                              ),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 9,
-                                  vertical: 4,
-                                ),
-                                child: Text(
-                                  wholeConversation != null
-                                      ? '学习会话'
-                                      : demo.voiceOn
-                                      ? '连续语音'
-                                      : learningSession['mode'] == 'teaching'
-                                      ? '教学会话'
-                                      : demo.journal?.scope != null
-                                      ? '资料问答'
-                                      : '自由对话',
-                                  style: TextStyle(
-                                    color: colors.onSurfaceVariant,
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        )
-                      : title,
-                  backgroundColor: desktop ? colors.surface : canvas,
-                  elevation: 0,
-                  surfaceTintColor: Colors.transparent,
-                  shape: desktop
-                      ? Border(bottom: BorderSide(color: colors.outlineVariant))
-                      : null,
-                  actions: [
-                    if (managesConversations && desktop)
-                      TextButton(
-                        onPressed:
-                            initializing ||
-                                suggesting ||
-                                openingWholeLearning ||
-                                coordinator?.switching == true ||
-                                !demo.writable
-                            ? null
-                            : recommendLearning,
-                        child: const Text('开始学习'),
-                      ),
-                    if (managesConversations && !desktop)
-                      action(
-                        '开始学习',
-                        Icons.school_outlined,
-                        initializing ||
-                                suggesting ||
-                                openingWholeLearning ||
-                                coordinator?.switching == true ||
-                                !demo.writable
-                            ? null
-                            : recommendLearning,
-                      ),
-                    if (desktop && managesConversations)
-                      action(
-                        '新建会话',
-                        Icons.add_comment_outlined,
-                        initializing || coordinator?.switching == true
-                            ? null
-                            : coordinator?.create,
-                      ),
-                    if (managesConversations)
-                      IconButton(
-                        tooltip: '管理会话',
-                        onPressed: initializing || libraryOpen
-                            ? null
-                            : openConversations,
-                        icon: const Icon(Icons.history),
-                      ),
-                    if (desktop)
-                      Tooltip(
-                        message: '资料库',
-                        child: TextButton.icon(
-                          onPressed: initializing ? null : openLibrary,
-                          icon: const Icon(
-                            Icons.folder_open_outlined,
-                            size: 18,
-                          ),
-                          label: const Text('资料库'),
-                        ),
-                      )
-                    else
-                      IconButton(
-                        tooltip: '资料库',
-                        onPressed: initializing ? null : openLibrary,
-                        icon: const Icon(Icons.folder_open),
-                      ),
-                    if (desktop) const SizedBox(width: 4),
-                    Tooltip(
-                      message: '运行体检',
-                      child: TextButton.icon(
-                        onPressed: () => openRuntimeHealth(theme),
-                        style: desktop
-                            ? TextButton.styleFrom(
-                                side: BorderSide(color: colors.outlineVariant),
-                                backgroundColor: colors.surfaceContainerLow,
-                              )
-                            : null,
-                        icon: const Icon(
-                          Icons.monitor_heart_outlined,
-                          size: 18,
-                        ),
-                        label: const Text('运行体检'),
-                      ),
-                    ),
-                    SizedBox(width: desktop ? 16 : 6),
-                  ],
-                  bottom: conversationNotice(),
-                ),
+              : workspaceAppBar(theme, showRail: showRail),
           body: SafeArea(
             child: LayoutBuilder(
-              builder: (context, space) {
-                final width = space.maxWidth;
-                final height = space.maxHeight;
-                if (!libraryOpen && desktop) {
-                  return desktopWorkspace(theme, width, height);
-                }
-                final learning = wholeConversation;
-                if (!libraryOpen && learning != null)
-                  return wholeLearningPane(learning, inlineSubtitle: true);
-                final lowWide =
-                    height < 320 && width >= 600 && width > height * 1.4;
-                // Keep the same reading width with the desktop panel open or closed.
-                final readingWidth = math.min(
-                  760.0,
-                  lowWide
-                      ? width * .56
-                      : width >= 800
-                      ? width - 332
-                      : width,
-                );
-                final inputHeight = textHeight(
-                  input.text,
-                  readingWidth - 60,
-                  const TextStyle(fontSize: 16, height: 1.5),
-                ).clamp(24.0, height < 300 ? 24.0 : 72.0);
-                final footerHeight = math.min(
-                  height,
-                  inputOpen ? 74.0 + inputHeight : 48.0,
-                );
-                final statusHeight =
-                    demo.error.isNotEmpty || preferences.error.isNotEmpty
-                    ? 42.0
-                    : 22.0;
-                final hasFeedback =
-                    demo.subtitle.isNotEmpty ||
-                    (!exchangeCollapsed && currentExchange.isNotEmpty);
-                final exchange = currentExchange;
-                final exchangeHeight = exchange.isEmpty || exchangeCollapsed
-                    ? 0.0
-                    : math.max(
-                        50.0,
-                        26 +
-                            (exchange.length - 1) * 6 +
-                            exchange.fold<double>(
-                              0,
-                              (sum, message) =>
-                                  sum +
-                                  textHeight(
-                                    exchangeText(message),
-                                    readingWidth - 124,
-                                    exchangeStyle,
-                                  ),
-                            ),
-                      );
-                final feedbackHeight = hasFeedback
-                    ? math.min(
-                        math.min(150.0, height * .24),
-                        exchangeHeight + (demo.subtitle.isEmpty ? 0 : 52),
-                      )
-                    : 0.0;
-                final stageHeight = lowWide
-                    ? height
-                    : math.max(1.0, height - footerHeight - statusHeight);
-                final viewportWidth = math.min(
-                  lowWide ? width * .42 : width,
-                  stageHeight,
-                );
-                final maxPanelWidth = math.max(
-                  320.0,
-                  width - viewportWidth - 24,
-                );
-                final panelWidth = chatPanelWidth.clamp(320.0, maxPanelWidth);
-                final widePanel =
-                    !lowWide &&
-                    width >= viewportWidth + panelWidth + 24 &&
-                    width >= 800;
-                final separateChat = chatOpen && !widePanel;
-                final contentWidth = chatOpen && widePanel
-                    ? width - panelWidth - 12
-                    : width;
-                final controlsLeft = lowWide && !chatOpen ? width * .44 : 0.0;
-                final controlsWidth = lowWide && !chatOpen
-                    ? width * .56
-                    : contentWidth;
-                final left = lowWide
-                    ? (width * .42 - viewportWidth) / 2
-                    : (contentWidth - viewportWidth) / 2;
-                return Stack(
-                  children: [
-                    Positioned(
-                      left: left,
-                      top: 0,
-                      width: viewportWidth,
-                      height: stageHeight,
-                      child: Offstage(
-                        offstage: separateChat,
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(14),
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              stageBackdrop(),
-                              avatarStage(onScene: true),
-                            ],
-                          ),
-                        ),
-                      ),
+              builder: (context, space) => Stack(
+                fit: StackFit.expand,
+                children: [
+                  Offstage(
+                    offstage: libraryOpen,
+                    child: ExcludeFocus(
+                      excluding: libraryOpen,
+                      child: showSidePane
+                          ? desktopWorkspace(
+                              theme,
+                              space.maxWidth,
+                              space.maxHeight,
+                              showRail: showRail,
+                            )
+                          : compactWorkspace(theme, space.maxHeight),
                     ),
-                    if (chatOpen)
-                      Positioned(
-                        key: ValueKey(widePanel ? 'chat-panel' : 'chat-view'),
-                        top: 0,
-                        right: 0,
-                        width: widePanel ? panelWidth : width,
-                        bottom: widePanel ? 0 : footerHeight + statusHeight,
-                        child: Material(
-                          color: theme.colorScheme.surface,
-                          borderRadius: BorderRadius.circular(12),
-                          child: messages(),
-                        ),
-                      ),
-                    if (chatOpen && widePanel)
-                      Positioned(
-                        top: 0,
-                        bottom: 0,
-                        right: panelWidth - 6,
-                        width: 12,
-                        child: MouseRegion(
-                          cursor: SystemMouseCursors.resizeLeftRight,
-                          child: GestureDetector(
-                            key: const ValueKey('chat-resize-handle'),
-                            behavior: HitTestBehavior.translucent,
-                            onHorizontalDragUpdate: (details) => setState(() {
-                              chatPanelWidth = (panelWidth - details.delta.dx)
-                                  .clamp(320.0, maxPanelWidth);
-                            }),
-                            child: const Center(
-                              child: VerticalDivider(width: 1),
-                            ),
-                          ),
-                        ),
-                      ),
-                    if (!separateChat &&
-                        (demo.subtitle.isNotEmpty ||
-                            (!chatOpen && hasFeedback)))
-                      Positioned(
-                        left: controlsLeft,
-                        width: controlsWidth,
-                        bottom: footerHeight + statusHeight,
-                        height: lowWide
-                            ? math.max(0, height - footerHeight - statusHeight)
-                            : feedbackHeight,
-                        child: Align(
-                          alignment: Alignment.bottomCenter,
-                          child: SizedBox(
-                            width: readingWidth,
-                            child: feedback(
-                              feedbackHeight,
-                              theme.colorScheme,
-                              showExchange: !chatOpen,
-                              onScene: !lowWide,
-                            ),
-                          ),
-                        ),
-                      ),
-                    Positioned(
-                      left: controlsLeft,
-                      width: controlsWidth,
-                      bottom: footerHeight,
-                      height: statusHeight,
-                      child: turnStatus(theme),
+                  ),
+                  if (libraryOpen)
+                    LibraryPane(
+                      feedbackAudio: demo,
+                      controller: library,
+                      onClose: closeLibrary,
+                      onResumeWholeDocument: resumeWholeLearning,
+                      onAskAboutScope: askAboutScope,
+                      onStartWholeDocument: startLibraryLearning,
+                      showProgress: libraryProgressOpen,
+                      audioCleanupPending: demo.libraryCleanupPending,
+                      onRetryAudio: () => unawaited(demo.enterLibrary()),
                     ),
-                    Positioned(
-                      left: controlsLeft,
-                      width: controlsWidth,
-                      bottom: 0,
-                      height: footerHeight,
-                      child: Align(
-                        alignment: Alignment.bottomCenter,
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 760),
-                          child: controls(height),
-                        ),
-                      ),
-                    ),
-                    if (libraryOpen) ...[
-                      Positioned.fill(
-                        child: LibraryPane(
-                          feedbackAudio: demo,
-                          controller: library,
-                          onClose: closeLibrary,
-                          onResumeWholeDocument: resumeWholeLearning,
-                          audioCleanupPending: demo.libraryCleanupPending,
-                          onRetryAudio: () => unawaited(demo.enterLibrary()),
-                        ),
-                      ),
-                    ],
-                  ],
-                );
-              },
+                ],
+              ),
             ),
           ),
         ),

@@ -18,12 +18,13 @@ _CANDIDATES = f"""
     FROM learning_topics t JOIN documents d ON t.document_id=d.id
     WHERE t.enabled AND {_AVAILABLE}
 """
-_CURRENT_ROUND = """
+_DOCUMENT_ROUNDS = """
     SELECT r.id,r.status,r.state,r.updated_at FROM learning_records r
     WHERE r.document_id=d.id AND r.parse_version=d.active_parse_version
     AND r.workflow='whole_document' AND r.rules_version='2.8' AND r.status IN ('active','finished')
-    ORDER BY r.created_at DESC,r.id DESC LIMIT 1
 """
+_LATEST_ROUND = " ORDER BY r.created_at DESC,r.id DESC LIMIT 1"
+_CURRENT_ROUND = _DOCUMENT_ROUNDS + _LATEST_ROUND
 
 
 def _name(value):
@@ -257,7 +258,8 @@ class LearningCatalog:
             source["display_name"] = info["display_name"] or source.get("display_name")
         resume = connection.execute(
             """SELECT id FROM learning_records WHERE document_id=%s AND parse_version=%s
-            AND workflow='whole_document' AND rules_version='2.8' AND status='active'""",
+            AND workflow='whole_document' AND rules_version='2.8' AND status='active'
+            ORDER BY updated_at DESC,created_at DESC,id DESC LIMIT 1""",
             [suggestion["document_id"], suggestion["parse_version"]],
         ).fetchone()
         return {
@@ -307,15 +309,16 @@ class LearningCatalog:
             )
         return {"items": rows, "total": total}
 
-    def mark_mastery(self, document_id, mark):
+    def mark_mastery(self, document_id, mark, record_id=None):
         with self.repository.transaction() as connection:
             document = self.repository._document(connection, document_id, lock=True)
             if document["status"] != "ready" or document["active_parse_version"] is None:
                 raise KnowledgeError("SCOPE_INVALID", "资料尚不可学习", 409)
             round_ = connection.execute(
-                f"""SELECT r.status,r.state FROM documents d JOIN LATERAL ({_CURRENT_ROUND}) r
+                f"""SELECT r.status,r.state FROM documents d
+                JOIN LATERAL ({_DOCUMENT_ROUNDS} AND r.id=COALESCE(%s,r.id) {_LATEST_ROUND}) r
                 ON TRUE WHERE d.id=%s""",
-                [document_id],
+                [record_id, document_id],
             ).fetchone()
             if (
                 not round_

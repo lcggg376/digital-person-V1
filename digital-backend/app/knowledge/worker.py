@@ -10,7 +10,7 @@ import time
 from uuid import uuid4
 
 from app.core.config import Settings
-from app.demo import MiMo
+from app.demo import DeepSeekText
 from app.knowledge.files import KnowledgeFiles
 from app.knowledge.limits import LIMITS
 from app.knowledge.organization_store import OrganizationStore
@@ -166,7 +166,7 @@ def main():
     repository.migrate()
     worker = DocumentWorker(repository, KnowledgeFiles())
     stop = threading.Event()
-    organization = OrganizationWorker(OrganizationStore(repository), MiMo(Settings()))
+    organization = OrganizationWorker(OrganizationStore(repository), DeepSeekText(Settings()))
     organizer = threading.Thread(
         target=lambda: asyncio.run(organization.run(stop)),
         name="knowledge-organization",

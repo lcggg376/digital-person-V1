@@ -30,10 +30,6 @@ AGENT_EVENT = (
     "agent_turn turn_id=%s operation_id=%s path=agent step=%s index=%s name=%s "
     "elapsed_ms=%d status=%s remaining=%d"
 )
-LEGACY_EVENT = (
-    "knowledge_generation turn_id=%s mode=%s candidates=%d verified_citations=%d "
-    "elapsed_ms=%d outcome=%s"
-)
 DELIVERY_EVENT = "knowledge_delivery turn_id=%s state=%s"
 SERVICE_FAILURES = {
     "AGENT_EMPTY_ANSWER",
@@ -83,8 +79,6 @@ class Diagnostics(logging.Handler):
     def __init__(self):
         super().__init__()
         self.events = []
-        self.legacy_turn = None
-        self.legacy_first = {}
 
     def emit(self, record):
         args = record.args
@@ -104,16 +98,6 @@ class Diagnostics(logging.Handler):
                 for key, value in (("index", index), ("remaining", remaining))
                 if type(value) is int and value >= 0
             )
-        elif record.name == KNOWLEDGE_LOG and record.msg == LEGACY_EVENT and len(args) == 6:
-            turn, mode, candidates, verified, elapsed, status = args
-            event = {"path": "legacy", "step": "terminal"}
-            if mode in ("keyword", "vector", "hybrid"):
-                event["mode"] = mode
-            event.update(
-                (key, value)
-                for key, value in (("candidates", candidates), ("verified_citations", verified))
-                if type(value) is int and value >= 0
-            )
         elif record.name == KNOWLEDGE_LOG and record.msg == DELIVERY_EVENT and len(args) == 2:
             turn, status = args
             elapsed = None
@@ -131,30 +115,18 @@ class Diagnostics(logging.Handler):
 
 
 @contextmanager
-def capture_diagnostics(mimo):
+def capture_diagnostics():
     diagnostics = Diagnostics()
     tracked = [
         (logging.getLogger(name), logging.getLogger(name).level)
         for name in (AGENT_LOG, KNOWLEDGE_LOG)
     ]
-    original = mimo.call
-
-    async def timed(*args, **kwargs):
-        turn, started = diagnostics.legacy_turn, monotonic()
-        try:
-            return await original(*args, **kwargs)
-        finally:
-            if turn:
-                diagnostics.legacy_first.setdefault(turn, round((monotonic() - started) * 1000))
-
     for logger, _ in tracked:
         logger.addHandler(diagnostics)
         logger.setLevel(logging.INFO)
-    mimo.call = timed
     try:
         yield diagnostics
     finally:
-        mimo.call = original
         for logger, level in tracked:
             logger.removeHandler(diagnostics)
             logger.setLevel(level)
@@ -188,11 +160,6 @@ def diagnostic_report(diagnostics, results):
             for event in events
             if event["step"] == "model" and event.get("index") == 1 and "elapsed_ms" in event
         }
-        first_model.update(
-            (turn, elapsed)
-            for turn, elapsed in diagnostics.legacy_first.items()
-            if turn in identifiers
-        )
         terminals = [event for event in events if event["step"] == "terminal"]
         agent_turns = [event for event in terminals if event["path"] == "agent"]
         tool_attempts = [
@@ -305,31 +272,25 @@ def condition_answer(answer, citations):
     )
 
 
-def ask(client, name, scope, agent, diagnostics):
+def ask(client, name, scope):
     turn_id = str(uuid4())
-    diagnostics.legacy_turn = turn_id if not agent else None
     started = monotonic()
-    try:
-        response = client.post(
-            "/api/v1/chat/respond",
-            json={
-                "conversation_id": str(uuid4()),
-                "turn_id": turn_id,
-                "user_text": QUESTION,
-                "scope": {"documents": [scope]},
-                "history": [],
-            },
-        )
-    finally:
-        diagnostics.legacy_turn = None
+    response = client.post(
+        "/api/v1/chat/respond",
+        json={
+            "conversation_id": str(uuid4()),
+            "turn_id": turn_id,
+            "user_text": QUESTION,
+            "scope": {"documents": [scope]},
+            "history": [],
+        },
+    )
     elapsed = round((monotonic() - started) * 1000)
     data = payload(response)
     citations = [check_citation(client, source, scope) for source in data.get("citations", [])]
     answer = data.get("assistant_text", "")
     statuses = {"answered", "partial"} if name == EXCEL else {"insufficient_evidence"}
-    status_matches = (
-        (data.get("answer_status") in statuses) if agent else ("answer_status" not in data)
-    )
+    status_matches = data.get("answer_status") in statuses
     if name == EXCEL:
         expected = condition_answer(answer, citations)
     else:
@@ -348,7 +309,7 @@ def ask(client, name, scope, agent, diagnostics):
         and expected
         and status_matches
         and all(source["valid"] for source in citations)
-        and (not agent or elapsed <= 90_000),
+        and elapsed <= 90_000,
     }
 
 
@@ -497,7 +458,7 @@ def ask_study(client, app, repository, scope):
     state = app.state
     state.learning_service = LearningService(
         LearningStore(repository),
-        state.mimo,
+        state.text_model,
         state.qa_registry,
         grader=LocalPreparation(state.settings),
         harness_state=state,
@@ -578,12 +539,10 @@ def run(settings, fixtures, output, mode):
         app = create_app(settings)
         app.state.knowledge_service = service
         with (
-            capture_diagnostics(app.state.mimo) as diagnostics,
+            capture_diagnostics() as diagnostics,
             TestClient(app, raise_server_exceptions=False) as client,
         ):
             if mode in {"real-ws", "real-study"}:
-                settings.agent_scoped_qa_enabled = mode == "real-ws"
-                settings.agent_study_qa_enabled = mode == "real-study"
                 scope = import_material(client, worker, EXCEL, fixtures[EXCEL])
                 result = (
                     ask_voice(client, app, scope)
@@ -596,16 +555,7 @@ def run(settings, fixtures, output, mode):
                     name: import_material(client, worker, name, raw)
                     for name, raw in fixtures.items()
                 }
-                results = {}
-                for phase, agent, names in (
-                    ("legacy_baseline", False, (EXCEL, ARCHIVE)),
-                    ("new_dispatch", True, (EXCEL, ARCHIVE)),
-                    ("rolled_back", False, (EXCEL,)),
-                ):
-                    settings.agent_scoped_qa_enabled = agent
-                    results[phase] = [
-                        ask(client, name, scopes[name], agent, diagnostics) for name in names
-                    ]
+                results = {"agent": [ask(client, name, scope) for name, scope in scopes.items()]}
         return {
             "scopes": scopes,
             "results": results,
@@ -632,15 +582,15 @@ def main():
     sys.path.insert(0, str(PROJECT / "digital-backend"))
     from app.core.config import Settings
 
-    settings = Settings(agent_scoped_qa_enabled=False, agent_study_qa_enabled=False)
-    if not settings.mimo_api_key.get_secret_value().strip():
-        parser.error("DIGITAL_MIMO_API_KEY 尚未配置")
-    host = urlsplit(settings.mimo_base_url).hostname
+    settings = Settings()
+    if not settings.deepseek_api_key.get_secret_value().strip():
+        parser.error("DIGITAL_DEEPSEEK_API_KEY 尚未配置")
+    host = urlsplit(settings.deepseek_base_url).hostname
     output = PROJECT / ".cache/agent-harness-v3-1"
     output.mkdir(parents=True, exist_ok=True)
     result = run(settings, fixtures, output, args.mode)
     result.update(
-        model=settings.mimo_chat_model,
+        model=settings.deepseek_model,
         endpoint_host=host,
         sdk_version=version("openai"),
         baseline_commit=subprocess.check_output(

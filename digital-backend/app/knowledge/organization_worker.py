@@ -1,4 +1,4 @@
-"""Background MiMo work for explicitly queued knowledge organization."""
+"""Generate knowledge organization suggestions for explicitly queued documents."""
 
 import asyncio
 import logging

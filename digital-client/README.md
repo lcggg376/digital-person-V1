@@ -1,6 +1,7 @@
 # 数字人 Demo 客户端
 
 Flutter 桌面 Web / 移动 Web 共用客户端，交互名称为“小七”，使用 DeepSeek-chan（大肥鱼）模型，后端为 `digital-backend`。
+客户端与前端设计稿中的人物出自神宫凉子免费配布的模型。原画及拆分由神宫凉子完成，Live2D 建模由霓虹猫_NeonNeko 完成。
 本地运行资源不进入 Git；公开发布前另行处理模型及 Cubism 许可。
 
 ## 本地运行

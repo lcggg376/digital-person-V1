@@ -87,19 +87,24 @@ class LearningStore:
                 connection, identity["document_id"], lock=True, include_deleted=True
             )
             source = self._resolve_scope(connection, identity, workflow="whole_document")
-            active = connection.execute(
+            existing = connection.execute(
                 """SELECT id,parse_version FROM learning_records
-                   WHERE status='active' AND document_id=%s AND workflow='whole_document'
-                   AND rules_version=%s AND chapter_id IS NULL FOR UPDATE""",
-                [identity["document_id"], rules_version],
+                   WHERE document_id=%s AND workflow='whole_document' AND rules_version=%s
+                   AND chapter_id IS NULL AND (
+                       (rules_version='2.8' AND parse_version=%s
+                        AND status IN ('active','finished'))
+                       OR (rules_version='1' AND status='active')
+                   )
+                   ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE""",
+                [identity["document_id"], rules_version, identity["parse_version"]],
             ).fetchone()
-            if active and active["parse_version"] == identity["parse_version"]:
-                return self._public_record(connection, active["id"])
-            if active:
+            if existing and existing["parse_version"] == identity["parse_version"]:
+                return self._public_record(connection, existing["id"])
+            if existing:
                 connection.execute(
                     """UPDATE learning_records SET status='superseded',revision=revision+1,
                        updated_at=clock_timestamp() WHERE id=%s""",
-                    [active["id"]],
+                    [existing["id"]],
                 )
             record_id = uuid4()
             state = (
@@ -191,10 +196,21 @@ class LearningStore:
             return self._public_record(connection, record_id)
 
     def list_records(
-        self, document_id=None, chapter_id=UNSET, *, limit=20, offset=0, workflow="guided"
+        self,
+        document_id=None,
+        chapter_id=UNSET,
+        *,
+        limit=20,
+        offset=0,
+        workflow="guided",
+        rules_version=None,
+        recent=False,
     ):
         conditions = ["r.status<>'deleted'", "r.workflow=%s"]
         args = [workflow]
+        if rules_version is not None:
+            conditions.append("r.rules_version=%s")
+            args.append(rules_version)
         if document_id is not None:
             conditions.append("r.document_id=%s")
             args.append(document_id)
@@ -202,13 +218,14 @@ class LearningStore:
             conditions.append("r.chapter_id IS NOT DISTINCT FROM %s")
             args.append(chapter_id)
         where = " WHERE " + " AND ".join(conditions)
+        order = "r.updated_at DESC,r.created_at DESC" if recent else "r.created_at DESC"
         with self.repository.transaction() as connection:
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             total = connection.execute(
                 "SELECT count(*) FROM learning_records r" + where, args
             ).fetchone()["count"]
             items = connection.execute(
-                _PUBLIC_RECORD + where + " ORDER BY r.created_at DESC,r.id DESC LIMIT %s OFFSET %s",
+                _PUBLIC_RECORD + where + f" ORDER BY {order},r.id DESC LIMIT %s OFFSET %s",
                 [*args, limit, offset],
             ).fetchall()
             self._annotate_whole_document_sources(connection, items)

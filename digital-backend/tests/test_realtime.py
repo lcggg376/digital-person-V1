@@ -58,8 +58,9 @@ def test_realtime_three_turns_waits_for_real_playback_completion():
         def push(self, data):
             return "end", audio
 
-    app = create_app(Settings(_env_file=None, mimo_api_key="test"))
+    app = create_app(Settings(_env_file=None, mimo_api_key="test", deepseek_api_key="test"))
     app.state.mimo.transport = httpx.MockTransport(upstream)
+    app.state.text_model.transport = httpx.MockTransport(upstream)
     app.state.voice_factory = Endpoint
     conversation, seq = str(uuid4()), 1
     with TestClient(app) as client, client.websocket_connect("/api/v1/realtime") as socket:
@@ -130,8 +131,9 @@ def test_sentence_capability_returns_cues_but_waits_for_whole_playback():
         def push(self, data):
             return "end", audio
 
-    app = create_app(Settings(_env_file=None, mimo_api_key="test"))
+    app = create_app(Settings(_env_file=None, mimo_api_key="test", deepseek_api_key="test"))
     app.state.mimo.transport = httpx.MockTransport(upstream)
+    app.state.text_model.transport = httpx.MockTransport(upstream)
     app.state.voice_factory = Endpoint
     conversation, turn = str(uuid4()), str(uuid4())
     with TestClient(app) as client, client.websocket_connect("/api/v1/realtime") as socket:

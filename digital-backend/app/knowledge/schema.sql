@@ -2,6 +2,16 @@ CREATE TABLE IF NOT EXISTS knowledge_schema (
     singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), version INTEGER NOT NULL
 );
 INSERT INTO knowledge_schema(singleton,version) VALUES(TRUE,1) ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS runtime_turn_diagnostics (
+    turn_id UUID PRIMARY KEY, operation_id UUID, conversation_id UUID,
+    mode TEXT NOT NULL CHECK (mode IN ('material', 'study')),
+    started_at TIMESTAMPTZ NOT NULL, status TEXT NOT NULL, elapsed_ms INTEGER NOT NULL,
+    steps JSONB NOT NULL, tool_calls INTEGER NOT NULL, tool_finished INTEGER NOT NULL,
+    tool_failures INTEGER NOT NULL, model_calls INTEGER NOT NULL, usage_calls INTEGER NOT NULL,
+    input_tokens BIGINT NOT NULL, output_tokens BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS runtime_turn_diagnostics_recent
+    ON runtime_turn_diagnostics(started_at DESC, turn_id);
 CREATE TABLE IF NOT EXISTS documents (
     id UUID PRIMARY KEY, original_name TEXT NOT NULL, display_name TEXT NOT NULL,
     format TEXT NOT NULL CHECK (format IN ('pdf','docx','markdown','html')),
@@ -158,9 +168,10 @@ ALTER TABLE learning_records ADD COLUMN IF NOT EXISTS workflow TEXT NOT NULL DEF
     CHECK (workflow IN ('guided','whole_document'));
 ALTER TABLE learning_records ADD COLUMN IF NOT EXISTS rules_version TEXT NOT NULL DEFAULT '1'
     CHECK (rules_version IN ('1','2.8'));
-CREATE UNIQUE INDEX IF NOT EXISTS learning_active_document_rules
+CREATE UNIQUE INDEX IF NOT EXISTS learning_active_legacy_document_rules
     ON learning_records(document_id,workflow,rules_version)
-    WHERE status='active' AND chapter_id IS NULL;
+    WHERE status='active' AND chapter_id IS NULL AND rules_version='1';
+DROP INDEX IF EXISTS learning_active_document_rules;
 DROP INDEX IF EXISTS learning_active_document_workflow;
 DROP INDEX IF EXISTS learning_active_document;
 CREATE UNIQUE INDEX IF NOT EXISTS learning_active_chapter

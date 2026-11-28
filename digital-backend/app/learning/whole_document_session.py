@@ -11,9 +11,11 @@ from uuid import UUID, uuid4, uuid5
 
 from starlette.concurrency import run_in_threadpool as background
 
+from app.agent_harness import diagnostics
+from app.agent_harness.runtime import Turn
 from app.demo import DemoError
 from app.learning import generation, whole_document
-from app.learning.deepseek import RATINGS
+from app.learning.deepseek import RATINGS, teaching_steps
 
 _CARD_FIELDS = ("id", "type", "topic", "topic_id", "text", "number", "type_order")
 ASSESSMENT_ACTIONS = frozenset(("document-answer", "document-retry"))
@@ -158,25 +160,40 @@ def _conflict(message="学习进度已更新，请刷新后重试"):
 
 
 class Session:
-    def __init__(self, store, mimo, grader):
+    def __init__(self, store, grader):
         self.store = store
-        self.mimo = mimo
         self.grader = grader
-
-    async def ask(self, record, scope, inputs):
-        from app.knowledge.answer import answer
-
-        if record["state"]["phase"] != "study":
-            raise _invalid("请先进入自学环节再追问资料")
-        question = (inputs.get("text") or "").strip()
-        if not question:
-            raise DemoError("LEARNING_INVALID_ACTION", "请输入问题", 422)
-        return await answer(self.mimo, self.store.repository, question, [], scope)
 
     async def act(self, record, scope, operation_id, action, inputs, save):
         state = record["state"]
         if action in {"document-summary", "document-plan", "document-assessment"}:
-            return await self.material(record, scope, action, inputs, save)
+            turn = Turn.start(
+                operation_id, inputs.get("conversation_id"), (), learning_id=record["id"]
+            )
+            started_at, started, steps = diagnostics.now(), monotonic(), []
+            trace = teaching_steps.set(steps)
+            status = "error"
+            try:
+                result = await self.material(record, scope, action, inputs, save)
+                status = "answered"
+                return result
+            except DemoError as error:
+                status = error.code
+                raise
+            except asyncio.CancelledError:
+                status = "cancelled"
+                raise
+            finally:
+                teaching_steps.reset(trace)
+                if steps:
+                    diagnostics.submit(
+                        self.store.repository,
+                        turn,
+                        started_at,
+                        status,
+                        monotonic() - started,
+                        steps,
+                    )
         if action in {"document-select", "document-continue"}:
             return await self.card(state, action, inputs, save)
         if action == "document-results":
@@ -194,28 +211,29 @@ class Session:
             return record
         if phase != state["phase"]:
             raise _invalid("请先完成当前学习环节")
-        topics = None
-        if field == "assessment":
-            topics = await background(self.store.enabled_topics, record["document_id"])
-            if not topics:
-                raise _invalid(
-                    "请先在资料详情登记一个可学习主题，再开始考核", "LEARNING_TOPIC_REQUIRED"
-                )
         batches, coverage = await background(
             whole_document.read_material, self.store.repository, scope
         )
         anchors, topic_ids = [], []
         if field == "summary":
-            outcome = await whole_document.summarize(self.grader, batches, coverage)
+            outcome = await whole_document.summarize(self.grader, batches, coverage, overview=True)
         elif field == "plan":
             goal = inputs.get("text") or ""
-            outcome, anchors = await whole_document.plan(self.grader, batches, coverage, goal)
+            outcome, anchors = await whole_document.plan(
+                self.grader,
+                batches,
+                coverage,
+                goal,
+                flexible=True,
+                summary=state.get("summary", {}).get("text", ""),
+            )
             outcome["goal"] = goal
         else:
+            topics = await background(self.store.enabled_topics, record["document_id"])
             questions = await whole_document.assess(
                 self.grader, batches, state["plan"], registered_topics=topics
             )
-            topic_ids = [question["topic_id"] for question in questions]
+            topic_ids = [question["topic_id"] for question in questions if question["topic_id"]]
             anchors = [source for question in questions for source in question["sources"]]
             outcome = {"questions": questions, "results": {}}
 
@@ -335,6 +353,8 @@ class Session:
     ):
         attempt_id = uuid4()
         anchors = question["sources"]
+        feedback_anchors = anchors
+        material_explanation = question.get("material_explanation")
 
         def save_pending(saved):
             saved["phase"] = "pending_review"
@@ -354,7 +374,7 @@ class Session:
                 raise _conflict()
             saved["phase"] = "feedback"
             saved_assessment.pop("pending_answer")
-            saved_assessment["results"][question["id"]] = {
+            feedback = {
                 **grade,
                 "question_id": question["id"],
                 "question": question["text"],
@@ -362,9 +382,12 @@ class Session:
                 "feedback_id": str(uuid5(UUID(question["id"]), "learning-feedback")),
                 "topic_id": question["topic_id"],
                 "answer": answer,
-                "sources": [whole_document.public_anchor(source) for source in anchors],
+                "sources": [whole_document.public_anchor(source) for source in feedback_anchors],
                 "graded_at": datetime.now(UTC).isoformat(),
             }
+            if material_explanation:
+                feedback["material_explanation"] = material_explanation
+            saved_assessment["results"][question["id"]] = feedback
 
         started, outcome = monotonic(), "error"
         try:
@@ -378,10 +401,16 @@ class Session:
             if not pending or pending.get("attempt_id") != str(attempt_id):
                 raise _conflict()
             grade = await self.grader.grade(question, answer)
-            await generation.verify(
-                self.grader,
-                [(grade["reference_answer"], "\n".join(source["quote"] for source in anchors))],
-            )
+            if anchors:
+                try:
+                    await generation.verify(
+                        self.grader,
+                        [(grade["reference_answer"], "\n".join(s["quote"] for s in anchors))],
+                    )
+                except DemoError:
+                    # Use the vetted key points when the generated reference cannot be confirmed.
+                    grade["reference_answer"] = question["criterion"]
+                    feedback_anchors = []
             result = await save(
                 publish,
                 current=pending_record,

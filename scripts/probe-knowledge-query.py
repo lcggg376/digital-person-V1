@@ -33,8 +33,20 @@ def backend_root(baseline):
     if not baseline:
         yield ROOT / "digital-backend", revision
         return
+    paths = subprocess.check_output(
+        [
+            "git",
+            "ls-tree",
+            "--name-only",
+            revision,
+            "digital-backend/app",
+            "digital-backend/evaluation",
+        ],
+        cwd=ROOT,
+        text=True,
+    ).splitlines()
     archive = subprocess.check_output(
-        ["git", "archive", "--format=zip", revision, "digital-backend/app"], cwd=ROOT
+        ["git", "archive", "--format=zip", revision, *paths], cwd=ROOT
     )
     folder = CACHE / f"baseline-{uuid4().hex}"
     folder.mkdir()
@@ -53,7 +65,28 @@ def app_fingerprint(app):
         if path.suffix in {".py", ".sql"}:
             digest.update(path.relative_to(app).as_posix().encode())
             digest.update(hashlib.sha256(path.read_bytes()).digest())
+    evaluator = app.parent / "evaluation/fixed_answer.py"
+    if evaluator.exists():
+        digest.update(evaluator.read_bytes())
     return digest.hexdigest()
+
+
+def fixed_answer():
+    from app.knowledge import answer as shared
+
+    if hasattr(shared, "answer"):
+        return shared.answer  # Older archived revisions.
+    from evaluation.fixed_answer import answer
+
+    return answer
+
+
+def text_provider(settings):
+    from app import demo
+
+    if hasattr(demo, "DeepSeekText"):
+        return demo.DeepSeekText(settings), settings.deepseek_model
+    return demo.MiMo(settings), settings.mimo_chat_model
 
 
 def import_samples(repository, model, samples):
@@ -211,10 +244,8 @@ class FixtureModel:
 
 class ObservedModel:
     def __init__(self, settings, model, started):
-        from app.demo import MiMo
-
         self.settings, self.model, self.started = settings, model, started
-        self.message = MiMo.message
+        self.message = lambda result: result["choices"][0]["message"]
         self.evidence, self.checks = [], []
         self.retrieval_ms = None
 
@@ -366,7 +397,8 @@ async def evaluate(
     behavior=None,
 ):
     from app.demo import DemoError
-    from app.knowledge.answer import answer
+
+    answer = fixed_answer()
 
     scope, allowed = resolve_scope(case, published)
     groups = case["required"]
@@ -514,7 +546,6 @@ def verify_history_anchors(repository, anchor, *, deleted=False):
 
 
 async def run(repository, model, settings, manifest, real_model, *, history_available):
-    from app.demo import MiMo
     from app.knowledge.reindex import rebuild
 
     k = manifest["k"]
@@ -529,12 +560,12 @@ async def run(repository, model, settings, manifest, real_model, *, history_avai
     real = []
     if real_model:
         limiter = asyncio.Semaphore(2)
-        mimo = MiMo(settings)
+        provider, _ = text_provider(settings)
 
         async def call(case, mode):
             async with limiter:
                 return await evaluate(
-                    repository, settings, case, mode, anchors, published, k, model=mimo
+                    repository, settings, case, mode, anchors, published, k, model=provider
                 )
 
         real = await asyncio.gather(*(call(case, mode) for mode in MODES for case in cases))
@@ -633,7 +664,7 @@ def main():
     parser.add_argument(
         "--real-model",
         action="store_true",
-        help="send only the self-authored corpus to configured MiMo",
+        help="send the self-authored corpus to the revision's text provider (currently DeepSeek)",
     )
     parser.add_argument(
         "--name",
@@ -688,7 +719,7 @@ def main():
             "revision": model.revision,
             "dimensions": model.dimensions,
         },
-        "chat_model": settings.mimo_chat_model if args.real_model else None,
+        "chat_model": text_provider(settings)[1] if args.real_model else None,
         **results,
     }
     path = CACHE / f"{args.name}.json"

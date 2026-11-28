@@ -344,7 +344,7 @@ class DriftConversationRepository
   }) async {
     final rows = await _rows(
       '''
-      SELECT conversation_id,
+      SELECT id, conversation_id,
              json_extract(payload, '\$.createdAt') AS started_at,
              json_extract(payload, '\$.updatedAt') AS ended_at,
              json_extract(payload, '\$.source') AS source,
@@ -360,6 +360,7 @@ class DriftConversationRepository
     return rows
         .map(
           (row) => ConversationTurnMetric(
+            turnId: row.read<String>('id'),
             conversationId: row.read<String>('conversation_id'),
             startedAt: row.read<int>('started_at'),
             endedAt: row.read<int>('ended_at'),

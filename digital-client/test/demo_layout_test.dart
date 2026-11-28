@@ -1,14 +1,20 @@
+import 'dart:convert';
+
 import 'package:digital_companion_demo/main.dart';
 import 'package:digital_companion_demo/demo_controller.dart';
 import 'package:digital_companion_demo/companion_preferences.dart';
+import 'package:digital_companion_demo/conversations/coordinator.dart';
 import 'package:digital_companion_demo/conversations/journal.dart';
 import 'package:digital_companion_demo/conversations/models.dart';
 import 'package:digital_companion_demo/conversations/repository.dart';
+import 'package:digital_companion_demo/library/controller.dart';
 import 'package:digital_companion_demo/library/page.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 
 void main() {
@@ -118,7 +124,8 @@ void main() {
       addTearDown(tester.view.reset);
       await tester.pumpWidget(const MaterialApp(home: DemoPage()));
       await tester.pump();
-      expect(find.byTooltip('运行体检').hitTestable(), findsOneWidget);
+      expect(find.byTooltip('更多').hitTestable(), findsOneWidget);
+      expect(find.byTooltip('知识库').hitTestable(), findsOneWidget);
       expect(
         find.byKey(const ValueKey('workspace-reading-room')),
         findsOneWidget,
@@ -132,7 +139,7 @@ void main() {
         scenario.size.width - scenario.insets.right,
         scenario.size.height - scenario.insets.bottom,
       );
-      void expectUsableControls() {
+      void expectUsableControls({bool hasText = true}) {
         expect(tester.takeException(), isNull);
         final input = find.byType(TextField);
         final send = find.widgetWithIcon(IconButton, Icons.send);
@@ -147,10 +154,10 @@ void main() {
           expect(bounds.right, lessThanOrEqualTo(safeBounds.right));
           expect(bounds.bottom, lessThanOrEqualTo(safeBounds.bottom));
         }
-        expect(tester.widget<IconButton>(send).onPressed, isNotNull);
+        expect(tester.widget<IconButton>(send).onPressed != null, hasText);
       }
 
-      expectUsableControls();
+      expectUsableControls(hasText: false);
       await tester.enterText(find.byType(TextField), '安全区内的草稿');
       await tester.tap(find.byTooltip('查看对话'));
       await tester.pump();
@@ -161,12 +168,9 @@ void main() {
       expectUsableControls();
       expect(find.text('安全区内的草稿'), findsOneWidget);
 
-      // A blank submission exercises the actual send hit target without an API
-      // request; valid text entry and draft retention are checked above.
       await tester.enterText(find.byType(TextField), '');
-      await tester.tap(find.widgetWithIcon(IconButton, Icons.send));
       await tester.pump();
-      expectUsableControls();
+      expectUsableControls(hasText: false);
 
       // Dispose the real page to cancel its pending renderer attachment timer.
       await tester.pumpWidget(const SizedBox.shrink());
@@ -181,7 +185,7 @@ void main() {
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
     tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(1268, 713);
+    tester.view.physicalSize = const Size(1440, 900);
     addTearDown(tester.view.reset);
     final repository = DriftConversationRepository(NativeDatabase.memory());
     final journal = ConversationJournal(
@@ -214,6 +218,9 @@ void main() {
     final demo = DemoController(journal: journal);
     await tester.pumpWidget(MaterialApp(home: DemoPage(controller: demo)));
     await tester.pump();
+    expect(find.byKey(const ValueKey('workspace-context')), findsNothing);
+    await tester.tap(find.byTooltip('查看对话'));
+    await tester.pump();
     final left = tester.getRect(
       find.byKey(const ValueKey('workspace-learning')),
     );
@@ -225,23 +232,25 @@ void main() {
     );
     expect(left.right, lessThan(center.left));
     expect(center.right, lessThan(right.left));
-    expect(center.width, greaterThan(left.width + right.width));
+    expect(center.width, greaterThan(right.width));
     final learningCard = tester.getRect(
       find.byKey(const ValueKey('workspace-learning-card')),
     );
-    final statusCard = tester.getRect(
-      find.byKey(const ValueKey('workspace-turn-card')),
-    );
     expect(learningCard.height, lessThan(left.height));
-    expect(statusCard.height, lessThan(right.height));
     final backdrop = find.byKey(const ValueKey('workspace-reading-room'));
     expect(tester.widget<Image>(backdrop).fit, BoxFit.cover);
     expect(find.text('主题：函数练习'), findsOneWidget);
+    expect(find.text('回答完成'), findsNothing);
+    await tester.tap(find.widgetWithText(TextButton, '本轮状态'));
+    await tester.pump();
     expect(find.text('回答完成'), findsOneWidget);
     expect(find.text('话轮耗时 1.5 秒'), findsOneWidget);
+    expect(find.byKey(const ValueKey('full-conversation')), findsNothing);
+    await tester.tap(find.text('出处'));
+    await tester.pump();
     expect(find.text('函数讲义.pdf'), findsOneWidget);
-    expect(find.text('PDF 第 12 页 · 第 3 块'), findsOneWidget);
-    expect(find.byTooltip('运行体检').hitTestable(), findsOneWidget);
+    expect(find.text('第 12 页'), findsOneWidget);
+    expect(find.byTooltip('更多').hitTestable(), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
@@ -260,6 +269,13 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: DemoPage()));
     await tester.pump();
     final before = tester.getRect(find.byKey(const ValueKey('avatar-stage')));
+    final stageTop = tester
+        .getTopLeft(find.byKey(const ValueKey('workspace-stage')))
+        .dy;
+    expect(
+      tester.getBottomLeft(find.text('隐藏对话框')).dy,
+      lessThan(stageTop + 72),
+    );
     await tester.tap(find.byTooltip('查看对话'));
     await tester.pump();
     final after = tester.getRect(find.byKey(const ValueKey('avatar-stage')));
@@ -272,6 +288,14 @@ void main() {
         tester.getRect(find.byKey(const ValueKey('chat-panel'))).left,
       ),
     );
+    for (final width in [1024.0, 900.0]) {
+      tester.view.physicalSize = Size(width, width == 900 ? 540 : 768);
+      await tester.pump();
+      expect(find.byKey(const ValueKey('chat-panel')), findsOneWidget);
+      expect(find.byKey(const ValueKey('avatar-stage')), findsOneWidget);
+      expect(find.byKey(const ValueKey('workspace-learning')), findsNothing);
+      expect(find.byTooltip('学习与会话'), findsOneWidget);
+    }
     tester.view.physicalSize = const Size(390, 844);
     await tester.pump();
     expect(find.byKey(const ValueKey('chat-view')), findsOneWidget);
@@ -297,15 +321,28 @@ void main() {
     await tester.pump();
     final avatar = find.byKey(const ValueKey('avatar-stage'));
     final originalSize = tester.getSize(avatar);
+    final frame = find.byKey(const ValueKey('desktop-portrait-frame'));
+    final cameraSize = tester.getSize(frame);
     await tester.tap(find.byTooltip('查看对话'));
     await tester.pump();
     final panel = find.byKey(const ValueKey('chat-panel'));
     final handle = find.byKey(const ValueKey('chat-resize-handle'));
     final originalWidth = tester.getSize(panel).width;
+    final leftHandle = find.byKey(const ValueKey('learning-resize-handle'));
+    final rail = find.byKey(const ValueKey('workspace-learning'));
+    final initialRail = tester.getSize(rail).width;
+    await tester.drag(leftHandle, const Offset(100, 0));
+    await tester.pump();
+    expect(tester.getSize(rail).width, greaterThan(initialRail));
+    expect(tester.getSize(frame), cameraSize);
+    await tester.drag(leftHandle, const Offset(-2000, 0));
+    await tester.pump();
+    expect(tester.getSize(rail).width, 216);
     await tester.drag(handle, const Offset(-100, 0));
     await tester.pump();
     expect(tester.getSize(panel).width, greaterThan(originalWidth));
     expect(tester.getSize(avatar).height, originalSize.height);
+    expect(tester.getSize(frame), cameraSize);
     await tester.drag(handle, const Offset(-2000, 0));
     await tester.pump();
     expect(
@@ -314,8 +351,21 @@ void main() {
     );
     expect(tester.getSize(avatar).height, originalSize.height);
     expect(tester.getSize(avatar).width, greaterThan(330));
+    final narrowMax = tester.getSize(panel).width;
+    expect(narrowMax, greaterThan(520));
+    tester.view.physicalSize = const Size(1920, 900);
+    await tester.pump();
+    await tester.drag(handle, const Offset(-2000, 0));
+    await tester.pump();
+    expect(tester.getSize(panel).width, greaterThan(narrowMax + 300));
+    expect(tester.getSize(avatar).width, greaterThan(330));
     await tester.drag(handle, const Offset(2000, 0));
     await tester.pump();
+    expect(tester.getSize(panel).width, 288);
+    await tester.tap(handle);
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.tap(handle);
+    await tester.pump(const Duration(milliseconds: 60));
     expect(tester.getSize(panel).width, originalWidth);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -323,40 +373,371 @@ void main() {
     demo.dispose();
   });
 
-  testWidgets(
-    'recent exchange overlays the avatar without resizing the stage',
-    (tester) async {
-      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
-      addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(390, 844);
-      addTearDown(tester.view.reset);
-      final demo = DemoController();
-      await tester.pumpWidget(MaterialApp(home: DemoPage(controller: demo)));
-      await tester.pump();
-      final stage = find.byKey(const ValueKey('avatar-stage'));
-      final before = tester.getRect(stage);
-      demo.messages.addAll([
-        {'role': 'user', 'content': '你好'},
-        {'role': 'assistant', 'content': '你好，我是小七。'},
-      ]);
-      demo.changed();
-      await tester.pump();
-      expect(tester.getRect(stage), before);
-      final question = tester.getRect(
-        find.byKey(const ValueKey('current-question')),
+  for (final size in [const Size(1440, 900), const Size(390, 844)]) {
+    testWidgets(
+      'one material shares the stage and resumes after exit at $size',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = size;
+        addTearDown(tester.view.reset);
+        final repository = DriftConversationRepository(NativeDatabase.memory());
+        addTearDown(repository.close);
+        const material = {
+          'id': 'example',
+          'display_name': '表格练习.md',
+          'status': 'ready',
+          'active_parse_version': 'version',
+        };
+        const record = {
+          'id': 'round',
+          'document_id': 'example',
+          'document_name': '表格练习.md',
+          'parse_version': 'version',
+          'rules_version': '2.8',
+          'status': 'active',
+          'revision': 1,
+          'source_available': true,
+          'state': {
+            'phase': 'study',
+            'summary': {'text': '这份资料讲解表格分类。'},
+            'plan': {
+              'readings': [
+                {'title': '核对类别', 'goal': '理解筛选范围'},
+              ],
+            },
+          },
+        };
+        var opens = 0;
+        var asked = 0;
+        final client = MockClient((request) async {
+          final Object body;
+          switch (request.url.path) {
+            case '/api/v1/knowledge/documents':
+              body = {
+                'items': [material],
+                'total': 1,
+              };
+            case '/api/v1/knowledge/scopes/validate':
+              body = {
+                'documents': [material],
+              };
+            case '/api/v1/learning/whole-documents':
+              final payload = jsonDecode(request.body);
+              expect(payload['scope']['documents'], [
+                {'document_id': 'example', 'parse_version': 'version'},
+              ]);
+              expect(payload, isNot(contains('round_id')));
+              opens++;
+              body = {'record': record};
+            case '/api/v1/learning/records':
+              body = {
+                'items': [if (opens > 0) record],
+              };
+            case '/api/v1/learning/records/round':
+              body = record;
+            case '/api/v1/learning/records/round/actions':
+              final payload = jsonDecode(request.body);
+              expect(payload['action'], 'document-ask');
+              expect(payload['text'], '筛选前要看什么？');
+              asked++;
+              body = {
+                'record': record,
+                'message': {'assistant_text': '先核对要筛选的类别。'},
+              };
+            default:
+              throw StateError('Unexpected request ${request.url.path}');
+          }
+          return http.Response(
+            jsonEncode(body),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        });
+        addTearDown(client.close);
+        final library = LibraryController(api: 'http://local', client: client);
+        addTearDown(library.dispose);
+        final manager = ConversationCoordinator(
+          repository,
+          createRuntime: (id, journal) => DemoController(
+            conversationId: id,
+            journal: journal,
+            client: client,
+          ),
+        );
+        await tester.runAsync(manager.initialize);
+        final original = manager.current!.conversation;
+        Future<void> settle() async {
+          for (var attempt = 0; attempt < 4; attempt++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 300));
+          }
+        }
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: DemoPage(coordinator: manager, library: library),
+          ),
+        );
+        await settle();
+        final compact = size.width < 900;
+        await tester.tap(compact ? find.byTooltip('开始学习') : find.text('开始学习'));
+        await settle();
+        expect(find.text('选择一份学习资料'), findsOneWidget);
+        await tester.tap(find.widgetWithText(CheckboxListTile, '表格练习.md'));
+        await settle();
+        await tester.tap(find.text('确认学习'));
+        await settle();
+        expect(opens, 1);
+        final lesson = find.byKey(const ValueKey('learning-stage-pane'));
+        final composer = find.byKey(const ValueKey('stage-composer'));
+        final stage = find.byKey(const ValueKey('workspace-stage'));
+        void expectDesktopOverlayRatio() {
+          final stageBounds = tester.getRect(stage);
+          final composerBounds = tester.getRect(composer);
+          expect(composerBounds.width / stageBounds.width, closeTo(.94, .001));
+          expect(
+            tester.getRect(lesson).width,
+            closeTo(composerBounds.width, .5),
+          );
+          expect(composerBounds.center.dx, closeTo(stageBounds.center.dx, .5));
+        }
+
+        expect(lesson, findsOneWidget);
+        expect(tester.widget<Material>(composer).color!.a, compact ? 1 : .88);
+        final closedComposerWidth = tester.getSize(composer).width;
+        if (!compact) expectDesktopOverlayRatio();
+        expect(find.byTooltip('开启连续语音'), findsOneWidget);
+        expect(find.byKey(const ValueKey('full-conversation')), findsNothing);
+        if (!compact) {
+          await tester.tap(find.text('隐藏对话框'));
+          await tester.pump();
+          expect(lesson, findsNothing);
+          expect(find.byTooltip('开启连续语音').hitTestable(), findsOneWidget);
+        }
+        await tester.enterText(find.byType(TextField), '筛选前要看什么？');
+        await tester.pump();
+        await tester.tap(find.text('发送'));
+        await settle();
+        expect(asked, 1);
+        final frame = find.byKey(const ValueKey('desktop-portrait-frame'));
+        final cameraSize = compact ? null : tester.getSize(frame);
+        if (!compact) {
+          expect(lesson, findsNothing);
+          await tester.enterText(find.byType(TextField), '下一条追问');
+          await tester.tap(find.byTooltip('查看对话'));
+          await settle();
+          expect(
+            find.byKey(const ValueKey('full-conversation')),
+            findsOneWidget,
+          );
+          expect(lesson, findsNothing);
+          expect(find.text('下一条追问').hitTestable(), findsOneWidget);
+          expect(tester.getSize(frame), cameraSize);
+          await tester.tap(find.byTooltip('关闭对话记录'));
+          await tester.pump();
+          await tester.tap(find.text('显示对话框'));
+          await tester.pump();
+          expect(find.text('下一条追问'), findsOneWidget);
+          expect(lesson, findsOneWidget);
+        }
+        expect(find.text('先核对要筛选的类别。', findRichText: true), findsOneWidget);
+        await tester.tap(find.byTooltip('查看对话'));
+        await settle();
+        expect(find.byKey(const ValueKey('full-conversation')), findsOneWidget);
+        if (!compact) {
+          expectDesktopOverlayRatio();
+          expect(tester.getSize(frame), cameraSize);
+          expect(tester.getSize(composer).width, lessThan(closedComposerWidth));
+        }
+        await tester.tap(find.byTooltip('关闭对话记录'));
+        await settle();
+        expect(lesson, findsOneWidget);
+        if (!compact) {
+          expectDesktopOverlayRatio();
+          expect(
+            tester.getSize(composer).width,
+            closeTo(closedComposerWidth, .5),
+          );
+        }
+        await tester.tap(compact ? find.byTooltip('退出学习') : find.text('退出学习'));
+        await settle();
+        expect(manager.current?.conversation, original);
+        expect(lesson, findsNothing);
+        if (compact) {
+          await tester.tap(find.byTooltip('学习与会话'));
+          await settle();
+        }
+        expect(find.text('暂无当前学习计划。'), findsOneWidget);
+        expect(find.text('核对类别'), findsNothing);
+        await tester.tap(find.text('继续学习'));
+        await settle();
+        expect(lesson, findsOneWidget);
+        expect(opens, 1);
+        final previousConversation = manager.current!.conversation;
+        await tester.tap(compact ? find.byTooltip('新建会话') : find.text('新建会话'));
+        await settle();
+        await tester.tap(compact ? find.byTooltip('开始学习') : find.text('开始学习'));
+        await settle();
+        await tester.tap(find.widgetWithText(CheckboxListTile, '表格练习.md'));
+        await settle();
+        await tester.tap(find.text('确认学习'));
+        await settle();
+        expect(opens, 2);
+        expect(manager.current!.conversation, previousConversation);
+        expect(
+          manager.conversations
+              .where((c) => c.isWholeDocumentLearning)
+              .map((c) => c.learningRecordId)
+              .toList(),
+          ['round'],
+        );
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        manager.dispose();
+      },
+    );
+  }
+
+  testWidgets('desktop can hide and restore the graded question', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1440, 900);
+    addTearDown(tester.view.reset);
+    final repository = DriftConversationRepository(NativeDatabase.memory());
+    addTearDown(repository.close);
+    await tester.runAsync(
+      () => repository.openLearningConversation(
+        documentId: 'example',
+        recordId: 'round',
+        title: '表格练习.md',
+      ),
+    );
+    const record = {
+      'id': 'round',
+      'document_id': 'example',
+      'document_name': '表格练习.md',
+      'revision': 3,
+      'rules_version': '2.8',
+      'source_available': true,
+      'state': {
+        'phase': 'feedback',
+        'assessment': {
+          'completed': 1,
+          'current_question': {
+            'id': 'q1',
+            'type': '概念',
+            'number': 1,
+            'text': '什么是条件区域？',
+          },
+          'feedback': {'question_id': 'q1', 'rating': '答错', 'answer': '不知道'},
+        },
+      },
+    };
+    var loads = 0;
+    final client = MockClient((request) async {
+      expect(request.method, 'GET');
+      final Object body;
+      if (request.url.path.endsWith('/records/round')) {
+        loads++;
+        body = record;
+      } else {
+        expect(request.url.path, '/api/v1/learning/records');
+        body = {
+          'items': [record],
+        };
+      }
+      return http.Response(
+        jsonEncode(body),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
       );
-      final answer = tester.getRect(
-        find.byKey(const ValueKey('current-answer')),
-      );
-      expect(question.center.dx, greaterThan(answer.center.dx));
-      expect(tester.getRect(stage).overlaps(answer), isTrue);
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump();
-      demo.dispose();
-    },
-  );
+    });
+    addTearDown(client.close);
+    final library = LibraryController(api: 'http://local', client: client);
+    addTearDown(library.dispose);
+    final manager = ConversationCoordinator(repository);
+    await tester.runAsync(manager.initialize);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DemoPage(coordinator: manager, library: library),
+      ),
+    );
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pumpAndSettle();
+    final pane = find.byKey(const ValueKey('learning-stage-pane'));
+    final progress = find.descendant(
+      of: pane,
+      matching: find.text('已评阅 1 / 5'),
+    );
+    final rating = find.descendant(of: pane, matching: find.text('答错'));
+    final next = find.text('选择下一题');
+    final initialLoads = loads;
+    expect(progress, findsOneWidget);
+    expect(rating, findsOneWidget);
+    expect(next.hitTestable(), findsOneWidget);
+    await tester.tap(find.text('隐藏对话框'));
+    await tester.pump();
+    expect(pane, findsNothing);
+    expect(next, findsNothing);
+    expect(find.byType(TextField).hitTestable(), findsOneWidget);
+    expect(find.byTooltip('开启连续语音').hitTestable(), findsOneWidget);
+    manager.current!.subtitle = '本题讲解';
+    manager.current!.changed();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('stage-caption')), findsOneWidget);
+    await tester.tap(find.text('显示对话框'));
+    await tester.pump();
+    expect(progress, findsOneWidget);
+    expect(rating, findsOneWidget);
+    expect(next.hitTestable(), findsOneWidget);
+    expect(loads, initialLoads);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    manager.dispose();
+  });
+
+  testWidgets('recent exchange reserves separate space below the avatar', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.reset);
+    final demo = DemoController();
+    await tester.pumpWidget(MaterialApp(home: DemoPage(controller: demo)));
+    await tester.pump();
+    final stage = find.byKey(const ValueKey('avatar-stage'));
+    final before = tester.getRect(stage);
+    demo.messages.addAll([
+      {'role': 'user', 'content': '你好'},
+      {'role': 'assistant', 'content': '你好，我是小七。'},
+    ]);
+    demo.changed();
+    await tester.pump();
+    expect(tester.getRect(stage).top, before.top);
+    expect(tester.getRect(stage).bottom, lessThan(before.bottom));
+    final question = tester.getRect(
+      find.byKey(const ValueKey('current-question')),
+    );
+    final answer = tester.getRect(find.byKey(const ValueKey('current-answer')));
+    expect(question.center.dx, greaterThan(answer.center.dx));
+    expect(tester.getRect(stage).bottom, lessThanOrEqualTo(answer.top));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    demo.dispose();
+  });
 
   testWidgets('restored messages stay in history until a new exchange', (
     tester,
@@ -418,7 +799,7 @@ void main() {
     await tester.tap(find.byTooltip('文字输入'));
     await tester.pump();
     await tester.enterText(find.byType(TextField), '保留这段草稿');
-    await tester.tap(find.byTooltip('资料库'));
+    await tester.tap(find.byTooltip('知识库'));
     await tester.pump();
     final returnAction = find.byTooltip('返回聊天');
     expect(returnAction.hitTestable(), findsOneWidget);
@@ -436,6 +817,51 @@ void main() {
     await tester.pump();
     demo.dispose();
   });
+
+  for (final size in [const Size(1440, 900), const Size(390, 844)]) {
+    testWidgets('caption follows the portrait layout at $size', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = size;
+      addTearDown(tester.view.reset);
+      final demo = DemoController();
+      await tester.pumpWidget(MaterialApp(home: DemoPage(controller: demo)));
+      demo.subtitle = '请看这一行。';
+      demo.changed();
+      await tester.pump();
+      final portrait = find.byKey(const ValueKey('avatar-stage'));
+      final caption = find.byKey(const ValueKey('stage-caption'));
+      final initialPortrait = tester.getRect(portrait);
+      final desktop = size.width >= 900;
+      if (!desktop) expect(initialPortrait.bottom, tester.getRect(caption).top);
+
+      demo.subtitle = List.filled(18, '这里是实际播报的文字。').join();
+      demo.changed();
+      await tester.pump();
+      if (desktop) {
+        expect(tester.getRect(portrait), initialPortrait);
+        await tester.tap(find.text('隐藏对话框'));
+        await tester.pump();
+        expect(caption, findsNothing);
+        await tester.tap(find.text('显示对话框'));
+        await tester.pump();
+        expect(caption, findsOneWidget);
+        expect(tester.getRect(portrait), initialPortrait);
+      } else {
+        expect(tester.getRect(portrait).bottom, tester.getRect(caption).top);
+        expect(
+          tester.getSize(portrait).height,
+          lessThan(initialPortrait.height),
+        );
+      }
+      expect(find.byTooltip('文字输入').hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      demo.dispose();
+    });
+  }
 
   testWidgets('settings restore without audio and remain usable on mobile', (
     tester,
@@ -460,8 +886,13 @@ void main() {
     );
     expect(microphone.onPressed, isNull);
     expect(find.text('暖白'), findsNothing);
-    await tester.tap(find.byTooltip('设置'));
+    expect(find.text('混合检索'), findsNothing);
+    await tester.tap(find.byTooltip('更多'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.tap(find.text('设置'));
     await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('资料检索方式'), findsOneWidget);
     await tester.tap(find.text('暖白'));
     await tester.pump();
     await tester.tap(find.byType(SwitchListTile));
@@ -543,7 +974,7 @@ void main() {
       debugDefaultTargetPlatformOverride = TargetPlatform.linux;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
       tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.physicalSize = const Size(390, 844);
       addTearDown(tester.view.reset);
       final demo = DemoController();
       await tester.pumpWidget(MaterialApp(home: DemoPage(controller: demo)));
@@ -567,10 +998,10 @@ void main() {
       final controls = tester.getRect(find.byTooltip('收起输入'));
       expect(status.top - answer.bottom, lessThan(32));
       expect(controls.top - status.bottom, lessThan(18));
+      await tester.tap(find.byTooltip('收起最近对话'));
+      await tester.pump();
       demo.subtitle = '正在播放的字幕';
       demo.changed();
-      await tester.pump();
-      await tester.tap(find.byTooltip('收起最近对话'));
       await tester.pump();
       expect(find.byKey(const ValueKey('current-question')), findsNothing);
       expect(find.byKey(const ValueKey('current-answer')), findsNothing);
@@ -583,13 +1014,11 @@ void main() {
       expect(find.text('正在播放的字幕'), findsOneWidget);
       expect(demo.messages.length, 2);
       await tester.tap(find.byTooltip('显示最近对话'));
-      tester.view.physicalSize = const Size(1280, 900);
-      await tester.pump();
-      expect(find.text('你：你是谁'), findsOneWidget);
-      expect(find.text('小七：我是小七。'), findsOneWidget);
       demo.subtitle = '';
       demo.changed();
       await tester.pump();
+      expect(find.text('你：你是谁'), findsOneWidget);
+      expect(find.text('小七：我是小七。'), findsOneWidget);
 
       await tester.enterText(find.byType(TextField), '第一行\n第二行\n第三行');
       await tester.pump();

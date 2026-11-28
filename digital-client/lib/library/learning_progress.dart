@@ -7,6 +7,7 @@ import '../learning/feedback_speech.dart';
 import '../learning/page.dart';
 import 'controller.dart';
 import 'source_answer.dart';
+import 'status_badge.dart';
 
 typedef ResumeWholeDocument = Future<void> Function(
   String documentId,
@@ -19,11 +20,17 @@ const _phases = {
   'assessment': '考核中',
   'completed': '已学完',
 };
-const _marks = {
-  '已掌握': Color(0xff227449),
-  '部分掌握': Color(0xff896100),
-  '未掌握': Color(0xffa3283c),
+const _mastery = {
+  '已掌握': (LibraryStatusTone.success, Icons.check_circle_outline),
+  '部分掌握': (LibraryStatusTone.warning, Icons.info_outline),
+  '未掌握': (LibraryStatusTone.error, Icons.error_outline),
 };
+
+Widget _masteryBadge(String? mark) {
+  final (tone, icon) =
+      _mastery[mark] ?? (LibraryStatusTone.neutral, Icons.edit_outlined);
+  return LibraryStatusBadge(label: mark ?? '待标记', tone: tone, icon: icon);
+}
 
 List<Map<String, dynamic>> _items(Object? value) =>
     (value as List? ?? const []).whereType<Map<String, dynamic>>().toList();
@@ -76,14 +83,14 @@ class _LearningProgressPageState extends State<LearningProgressPage> {
     _list = _load();
   });
 
-  Future<void> _mark(String document, String mark) async {
+  Future<void> _mark(String document, String record, String mark) async {
     if (_savingDocument != null) return;
     setState(() => _savingDocument = document);
     try {
       await widget.library.learningRequest(
         'PATCH',
         'progress/$document/mastery',
-        body: {'mark': mark},
+        body: {'mark': mark, 'record_id': record},
       );
       if (mounted) _reload();
     } catch (e) {
@@ -146,7 +153,10 @@ class _LearningProgressPageState extends State<LearningProgressPage> {
                 '答对 ${distribution['答对'] ?? 0} · 部分答对 ${distribution['部分答对'] ?? 0} · 答错 ${distribution['答错'] ?? 0}',
               ),
             if (mark != null || completed)
-              Text(mark ?? '待标记', style: TextStyle(color: _marks[mark])),
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: _masteryBadge(mark),
+              ),
             Wrap(
               spacing: 8,
               children: [
@@ -162,19 +172,13 @@ class _LearningProgressPageState extends State<LearningProgressPage> {
                     onPressed: () => _record(record),
                     child: const Text('查看本轮'),
                   ),
-                if (completed)
+                if (completed && record != null)
                   PopupMenuButton<String>(
                     enabled: _savingDocument == null,
-                    onSelected: (value) => _mark(document, value),
+                    onSelected: (value) => _mark(document, record, value),
                     itemBuilder: (_) => [
-                      for (final item in _marks.entries)
-                        PopupMenuItem(
-                          value: item.key,
-                          child: Text(
-                            item.key,
-                            style: TextStyle(color: item.value),
-                          ),
-                        ),
+                      for (final mark in _mastery.keys)
+                        PopupMenuItem(value: mark, child: _masteryBadge(mark)),
                     ],
                     child: const Padding(
                       padding: EdgeInsets.all(12),
@@ -193,19 +197,28 @@ class _LearningProgressPageState extends State<LearningProgressPage> {
     final record = item['id'] as String;
     final state = item['state'] as Map? ?? const {};
     final resume = widget.onResume;
+    final available =
+        item['rules_version'] == '2.8' && item['source_available'] == true;
     final pendingReview =
-        item['rules_version'] == '2.8' &&
         item['status'] == 'finished' &&
-        item['source_available'] == true &&
         {'feedback', 'results'}.contains(state['phase']) &&
         !state.containsKey('review');
+    final startedAt = DateTime.tryParse('${item['created_at']}')?.toLocal();
     return ListTile(
       title: Text('${item['document_name'] ?? '资料'}'),
-      subtitle: Text(item['source_available'] == false ? '来源已失效' : '整份资料学习'),
-      trailing: pendingReview && resume != null
+      subtitle: Text(
+        [
+          item['source_available'] == false ? '来源已失效' : '整份资料学习',
+          if (startedAt != null) startedAt.toString().split('.').first,
+        ].join(' · '),
+      ),
+      trailing:
+          available &&
+              (item['status'] == 'active' || pendingReview) &&
+              resume != null
           ? TextButton(
               onPressed: () => resume(item['document_id'] as String, record),
-              child: const Text('继续复习'),
+              child: Text(pendingReview ? '继续复习' : '继续学习'),
             )
           : const Icon(Icons.chevron_right),
       onTap: () => _record(record),

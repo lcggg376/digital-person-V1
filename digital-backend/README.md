@@ -1,6 +1,6 @@
 # Digital Backend
 
-学习伴侣数字人的 Python 3.12+ / FastAPI 后端，提供 MiMo 文字、语音接口与半双工 WebSocket 管线。
+学习伴侣数字人的 Python 3.12+ / FastAPI 后端，提供 DeepSeek 文字问答和教学、MiMo 语音及半双工 WebSocket 接口。
 
 ## 本地开发（PowerShell）
 
@@ -29,7 +29,7 @@ Set-Location digital-backend
 配置优先级为环境变量、`.env`、代码默认值。无 `.env` 时也能启动。
 Flutter Web 需要跨域访问时，将 `.env` 的 `DIGITAL_CORS_ORIGINS` 设为实际页面地址的 JSON 数组，例如 `DIGITAL_CORS_ORIGINS=["http://localhost:3000"]`。修改后重启服务。
 
-Agent Harness V3.1 默认使用旧派发。可先在验证环境中将 `DIGITAL_AGENT_SCOPED_QA_ENABLED` 设为 `true`，测试限定资料的文字和桌面语音问答，再用 `DIGITAL_AGENT_STUDY_QA_ENABLED` 独立开启自学追问。将对应开关恢复为 `false` 并重启即可回退新回合。 [验收记录](../docs/poc/agent-harness-v3-1.md)
+选定资料的文字问答、语音问答和学习追问统一由 DeepSeek Agent 调用本地资料检索与原文工具。整份学习的摘要、规划和组卷通过只读教学工具取得本轮资料。服务端保管资料范围、题组、逐题评分记录和学习进度。
 
 ## 检查
 
@@ -64,7 +64,7 @@ app/api/routes/       HTTP 路由
 tests/                HTTP 集成测试
 ```
 
-普通问答与语音使用 `.env` 中的 `DIGITAL_MIMO_API_KEY`。学习 V2.8 的摘要、规划、出题、评阅和复习建议使用 `DIGITAL_DEEPSEEK_API_KEY`。将相应密钥填在等号右边，修改后重启服务。可选的 `DIGITAL_DEEPSEEK_BASE_URL` 与 `DIGITAL_DEEPSEEK_MODEL` 已给出默认值。密钥由后端读取。 [配置模板](.env.example)
+语音识别与合成使用 `.env` 中的 `DIGITAL_MIMO_API_KEY`。问答、学习及知识整理使用 `DIGITAL_DEEPSEEK_API_KEY`。将相应密钥填在等号右边，修改后重启服务。可选的 `DIGITAL_DEEPSEEK_BASE_URL` 与 `DIGITAL_DEEPSEEK_MODEL` 已给出默认值。密钥由后端读取。 [配置模板](.env.example)
 
 | 接口 | 用途 |
 |---|---|
@@ -75,7 +75,7 @@ tests/                HTTP 集成测试
 | `POST /api/v1/speech/synthesize` | `{text}` → 完整 PCM16 WAV |
 | `WS /api/v1/realtime` | 协议 v1、服务端 Silero VAD、ASR → LLM → TTS、播放完成确认 |
 
-保留 `/health`；完整 HTTP 请求结构见 Swagger。默认对话 `mimo-v2.6-flash`、识别 `mimo-v2.5-asr`、合成 `mimo-v2.5-tts`，音色“冰糖”。调用各阶段最长60秒，不自动重试；错误响应仅含脱敏类别和提示。WS 使用有界队列和单 Sender；处理/播放期间关闭收音门控，客户端确认实际播完后才能进入下一轮。
+保留 `/health`；完整 HTTP 请求结构见 Swagger。默认对话 `deepseek-flash`、识别 `mimo-v2.5-asr`、合成 `mimo-v2.5-tts`，音色“冰糖”。调用各阶段最长60秒，不自动重试；错误响应仅含脱敏类别和提示。WS 使用有界队列和单 Sender；处理/播放期间关闭收音门控，客户端确认实际播完后才能进入下一轮。
 
 文字取消必须使用原请求的`conversation_id`和`turn_id`，等待取消确认后再发下一问。重复取消安全，旧话轮取消不会影响新话轮；服务端保留有界的运行期取消标记，避免取消先到而旧请求随后仍启动。取消仅结束尚未完成的任务，不保证云服务撤销已产生的用量。
 

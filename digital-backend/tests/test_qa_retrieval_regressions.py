@@ -3,7 +3,8 @@ import json
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from app.knowledge import answer
+from app.knowledge import answer as knowledge
+from evaluation import fixed_answer as answer
 
 
 class Repository:
@@ -20,7 +21,7 @@ class Repository:
 
 
 class Mimo:
-    settings = SimpleNamespace(mimo_chat_model="test")
+    settings = SimpleNamespace(deepseek_model="test")
 
     def __init__(self):
         self.payload = None
@@ -119,7 +120,7 @@ def test_long_chinese_question_keeps_each_window_and_prior_in_token_budget(monke
             inputs.extend(texts)
             return [[1]]
 
-    monkeypatch.setattr(answer, "_model", Model())
+    monkeypatch.setattr(knowledge, "_model", Model())
     question = "".join(str(index) * 400 for index in range(10))
     prior = "背景" * 37
     mimo = Mimo()
@@ -127,7 +128,7 @@ def test_long_chinese_question_keeps_each_window_and_prior_in_token_budget(monke
         answer.answer(mimo, Repository([]), question, [{"role": "user", "content": prior}], {})
     )
     assert len(inputs) == 10
-    assert all(len(answer.QUERY_PREFIX + text) <= answer.MAX_TOKENS for text in inputs)
+    assert all(len(knowledge.QUERY_PREFIX + text) <= knowledge.MAX_TOKENS for text in inputs)
     assert "".join(text[-400:] for text in reversed(inputs)) == question
     assert all(prior[-50:] in text for text in inputs)
 

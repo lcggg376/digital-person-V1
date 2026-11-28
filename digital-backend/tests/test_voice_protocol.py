@@ -26,7 +26,7 @@ def test_cancel_pending_asr_allows_a_new_turn_without_old_results():
         def push(self, data):
             return "end", wav_bytes()
 
-    app = create_app(Settings(_env_file=None, mimo_api_key="test"))
+    app = create_app(Settings(_env_file=None, mimo_api_key="test", deepseek_api_key="test"))
     app.state.mimo.transport = httpx.MockTransport(slow)
     app.state.voice_factory = Endpoint
     conversation, turn = str(uuid4()), str(uuid4())
@@ -82,8 +82,9 @@ def test_tts_failure_keeps_answer_and_speech_retry_does_not_call_llm():
         def push(self, data):
             return "end", audio
 
-    app = create_app(Settings(_env_file=None, mimo_api_key="test"))
+    app = create_app(Settings(_env_file=None, mimo_api_key="test", deepseek_api_key="test"))
     app.state.mimo.transport = httpx.MockTransport(upstream)
+    app.state.text_model.transport = httpx.MockTransport(upstream)
     app.state.voice_factory = Endpoint
     conversation, turn = str(uuid4()), str(uuid4())
     with TestClient(app) as client, client.websocket_connect("/api/v1/realtime") as socket:
@@ -105,7 +106,7 @@ def test_tts_failure_keeps_answer_and_speech_retry_does_not_call_llm():
 @pytest.mark.parametrize("disconnect", [True, False])
 def test_slow_transport_is_bounded_and_disconnect_cleans_up(disconnect):
     async def scenario():
-        app = create_app(Settings(_env_file=None, mimo_api_key="test"))
+        app = create_app(Settings(_env_file=None, mimo_api_key="test", deepseek_api_key="test"))
         calls = []
         audio = wav_bytes()
         # Large valid WAV forces the single sender and output queue to back up.
@@ -132,6 +133,7 @@ def test_slow_transport_is_bounded_and_disconnect_cleans_up(disconnect):
                 return "end", audio
 
         app.state.mimo.transport = httpx.MockTransport(upstream)
+        app.state.text_model.transport = httpx.MockTransport(upstream)
         app.state.voice_factory = Endpoint
         incoming, outgoing = asyncio.Queue(), asyncio.Queue(maxsize=1)
         scope = {

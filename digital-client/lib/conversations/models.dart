@@ -19,6 +19,7 @@ enum AnswerStatus {
 
 class ConversationTurnMetric {
   const ConversationTurnMetric({
+    this.turnId,
     required this.conversationId,
     required this.startedAt,
     required this.endedAt,
@@ -28,6 +29,7 @@ class ConversationTurnMetric {
     required this.citations,
   });
 
+  final String? turnId;
   final String conversationId;
   final int startedAt, endedAt, outputCharacters, citations;
   final TurnSource source;

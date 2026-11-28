@@ -120,8 +120,18 @@ class _ScopeSummaryState extends State<ScopeSummary> {
 
 /// The selection is resolved against all pages before the user confirms it.
 class ScopeDialog extends StatefulWidget {
-  const ScopeDialog({super.key, required this.library});
+  const ScopeDialog({
+    super.key,
+    required this.library,
+    this.document,
+    this.documentsOnly = false,
+    this.singleDocument = false,
+    this.onConfirmed,
+  });
   final LibraryController library;
+  final Map<String, dynamic>? document;
+  final bool documentsOnly, singleDocument;
+  final VoidCallback? onConfirmed;
 
   @override
   State<ScopeDialog> createState() => _ScopeDialogState();
@@ -134,12 +144,18 @@ class _ScopeDialogState extends State<ScopeDialog> {
   String mode = '资料';
   String? course, chapterDocument, chapter;
   String error = '';
-  bool loading = true, validating = false;
+  bool loading = true, loadingChapters = false, validating = false;
 
   @override
   void initState() {
     super.initState();
-    load();
+    if (widget.document case final document?) {
+      documents = [document];
+      selected.add(document['id'] as String);
+      loading = false;
+    } else {
+      load();
+    }
   }
 
   Future<void> load() async {
@@ -189,6 +205,7 @@ class _ScopeDialogState extends State<ScopeDialog> {
       chapter = null;
       chapters = [];
       error = '';
+      loadingChapters = true;
     });
     try {
       final result = await widget.library.request(
@@ -196,12 +213,18 @@ class _ScopeDialogState extends State<ScopeDialog> {
         'documents/$id/chapters',
       );
       if (mounted && chapterDocument == id) {
-        setState(
-          () => chapters = List<Map<String, dynamic>>.from(result['items']),
-        );
+        setState(() {
+          chapters = List<Map<String, dynamic>>.from(result['items']);
+          loadingChapters = false;
+        });
       }
     } catch (e) {
-      if (mounted && chapterDocument == id) setState(() => error = '章节加载失败：$e');
+      if (mounted && chapterDocument == id) {
+        setState(() {
+          error = '章节加载失败：$e';
+          loadingChapters = false;
+        });
+      }
     }
   }
 
@@ -221,6 +244,7 @@ class _ScopeDialogState extends State<ScopeDialog> {
       setState(() => error = '请选择可使用的资料或章节');
       return;
     }
+    widget.onConfirmed?.call();
     final scope = <String, dynamic>{
       'documents': [
         for (final document in chosen)
@@ -237,7 +261,9 @@ class _ScopeDialogState extends State<ScopeDialog> {
     });
     try {
       await widget.library.request('POST', 'scopes/validate', body: scope);
-      if (mounted) Navigator.pop(context, scope);
+      if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.pop(context, scope);
+      }
     } catch (e) {
       if (mounted) setState(() => error = '资料范围不可用，请重新选择：$e');
     } finally {
@@ -258,11 +284,18 @@ class _ScopeDialogState extends State<ScopeDialog> {
         .where((d) => course != null && courseKey(d) == course)
         .toList();
     return AlertDialog(
-      title: const Text('选择资料范围'),
+      scrollable: true,
+      title: Text(
+        widget.singleDocument
+            ? '选择一份学习资料'
+            : widget.document == null
+            ? '选择资料范围'
+            : '确认提问范围',
+      ),
       content: SizedBox(
         width: 500,
-        height: (MediaQuery.sizeOf(context).height * .55)
-            .clamp(100, 440)
+        height: (MediaQuery.sizeOf(context).height * .48)
+            .clamp(60, 440)
             .toDouble(),
         child: loading
             ? const Center(child: CircularProgressIndicator())
@@ -270,21 +303,28 @@ class _ScopeDialogState extends State<ScopeDialog> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    DropdownButton<String>(
-                      value: mode,
-                      isExpanded: true,
-                      items: ['资料', '课程', '章节']
-                          .map(
-                            (v) => DropdownMenuItem(value: v, child: Text(v)),
-                          )
-                          .toList(),
-                      onChanged: validating
-                          ? null
-                          : (v) => setState(() {
-                              mode = v!;
-                              error = '';
-                            }),
-                    ),
+                    if (!widget.documentsOnly && !widget.singleDocument)
+                      DropdownButton<String>(
+                        value: mode,
+                        isExpanded: true,
+                        items: ['资料', if (widget.document == null) '课程', '章节']
+                            .map(
+                              (v) => DropdownMenuItem(value: v, child: Text(v)),
+                            )
+                            .toList(),
+                        onChanged: validating
+                            ? null
+                            : (v) {
+                                setState(() {
+                                  mode = v!;
+                                  error = '';
+                                });
+                                if (widget.document case final doc?
+                                    when v == '章节') {
+                                  loadChapters(doc['id'] as String);
+                                }
+                              },
+                      ),
                     if (error.isNotEmpty) Text(error),
                     Column(
                       mainAxisSize: MainAxisSize.min,
@@ -302,6 +342,8 @@ class _ScopeDialogState extends State<ScopeDialog> {
                                   ? null
                                   : (v) => setState(() {
                                       if (v == true) {
+                                        if (widget.singleDocument)
+                                          selected.clear();
                                         selected.add(doc['id']);
                                       } else {
                                         selected.remove(doc['id']);
@@ -329,27 +371,36 @@ class _ScopeDialogState extends State<ScopeDialog> {
                             ListTile(title: Text(doc['display_name'])),
                         ],
                         if (mode == '章节') ...[
-                          DropdownButton<String>(
-                            value: chapterDocument,
-                            hint: const Text('选择资料'),
-                            isExpanded: true,
-                            items: documents
-                                .map(
-                                  (d) => DropdownMenuItem(
-                                    value: d['id'] as String,
-                                    child: Text(
-                                      d['display_name'],
-                                      overflow: TextOverflow.ellipsis,
+                          if (widget.document case final doc?)
+                            ListTile(title: Text(doc['display_name']))
+                          else
+                            DropdownButton<String>(
+                              value: chapterDocument,
+                              hint: const Text('选择资料'),
+                              isExpanded: true,
+                              items: documents
+                                  .map(
+                                    (d) => DropdownMenuItem(
+                                      value: d['id'] as String,
+                                      child: Text(
+                                        d['display_name'],
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
                                     ),
-                                  ),
-                                )
-                                .toList(),
-                            onChanged: validating
-                                ? null
-                                : (v) {
-                                    if (v != null) loadChapters(v);
-                                  },
-                          ),
+                                  )
+                                  .toList(),
+                              onChanged: validating
+                                  ? null
+                                  : (v) {
+                                      if (v != null) loadChapters(v);
+                                    },
+                            ),
+                          if (loadingChapters) const Text('正在读取章节'),
+                          if (!loadingChapters &&
+                              chapterDocument != null &&
+                              chapters.isEmpty &&
+                              error.isEmpty)
+                            const Text('这份资料没有可选章节'),
                           for (final item in chapters)
                             CheckboxListTile(
                               value: chapter == item['id'],
@@ -380,7 +431,7 @@ class _ScopeDialogState extends State<ScopeDialog> {
         ),
         TextButton(
           onPressed: loading || validating ? null : confirm,
-          child: const Text('确认范围'),
+          child: Text(widget.singleDocument ? '确认学习' : '确认范围'),
         ),
       ],
     );

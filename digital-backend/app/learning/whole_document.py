@@ -1,6 +1,8 @@
 """Source selection and grounded outputs for one whole-document learning record."""
 
+import logging
 from collections import Counter, deque
+from contextlib import contextmanager
 from uuid import uuid4
 
 from app.demo import DemoError
@@ -11,7 +13,38 @@ from app.learning import generation
 BATCH_CHARS = 6000
 BATCH_ITEMS = 20
 PASSAGE_CHARS = 1200
+SUMMARY_INPUT_CHARS = 48_000
+SUMMARY_EXCERPTS = 6
 QUESTION_TYPES = ("概念", "业务运用", "取舍权衡", "成本风险")
+_logger = logging.getLogger("uvicorn.error.learning")
+_ASSESSMENT_VALIDATION_MESSAGES = {
+    "question_structure": "本次题组格式未通过校验，请重试出题",
+    "knowledge_verdict": "知识点核验未返回完整判定，请重试出题",
+    "knowledge_fit": "本次题组中有题目与资料知识点不符，请重试组卷",
+}
+
+
+class _AssessmentValidationError(DemoError):
+    def __init__(self, stage, question_number=None):
+        off_topic = stage == "knowledge_fit"
+        super().__init__(
+            "LEARNING_UNSUITABLE_QUESTIONS" if off_topic else "LEARNING_INVALID_RESULT",
+            _ASSESSMENT_VALIDATION_MESSAGES[stage],
+            409 if off_topic else 502,
+            True,
+        )
+        self.stage = stage
+        self.question_number = question_number
+
+
+@contextmanager
+def _validate_assessment(stage, question_number=None):
+    try:
+        yield
+    except DemoError as error:
+        if error.code != "LEARNING_INVALID_RESULT":
+            raise
+        raise _AssessmentValidationError(stage, question_number) from error
 
 
 def read_material(repository, scope):
@@ -92,7 +125,63 @@ def public_anchor(source):
     return {key: value for key, value in source.items() if key != "quote"}
 
 
-async def summarize(mimo, batches, coverage):
+def _summary_material(batches):
+    parts = []
+    previous_block = None
+    for _, rows in batches:
+        for row in rows:
+            block = row.get("block_id")
+            if parts and (block is None or block != previous_block):
+                parts.append("\n\n")
+            parts.append(row["text"])
+            previous_block = block
+    material = "".join(parts)
+    if len(material) <= SUMMARY_INPUT_CHARS:
+        return material, False
+
+    gap = "\n\n[…]\n\n"
+    width = (SUMMARY_INPUT_CHARS - len(gap) * (SUMMARY_EXCERPTS - 1)) // SUMMARY_EXCERPTS
+    last_start = len(material) - width
+    starts = (index * last_start // (SUMMARY_EXCERPTS - 1) for index in range(SUMMARY_EXCERPTS))
+    return gap.join(material[start : start + width] for start in starts), True
+
+
+async def _summarize_overview(mimo, batches, coverage):
+    material, excerpted = _summary_material(batches)
+    instructions = (
+        "用一小段话介绍这份资料，帮助用户在学习前了解它是什么、主要讲什么。"
+        "建议两到三句自然的中文，只概括核心内容。"
+        "excerpted 为 true 时，material 包含按原文顺序选取的代表片段，"
+        "可据此概括主要主题，不要断言未读部分的内容。返回 summary 字符串。"
+    )
+    context = {"material": material, "excerpted": excerpted}
+    for attempt in (1, 2):
+        if attempt == 2:
+            instructions += ' 请直接返回 JSON 对象 {"summary":"资料的简短概括"}。'
+        try:
+            output = await generation.request(
+                mimo, instructions, context, generation.Evidence(), read_material=True
+            )
+        except DemoError as error:
+            if error.code not in {"LEARNING_INVALID_RESULT", "LEARNING_GRADING_INVALID"}:
+                raise
+            reason = error.code
+        else:
+            for field in ("summary", "text"):
+                value = output.get(field)
+                if isinstance(value, str) and value.strip():
+                    result_coverage = {**coverage, "excerpted": True} if excerpted else coverage
+                    return {"text": value.strip(), "coverage": result_coverage}
+            reason = "no_usable_summary"
+        _logger.warning("learning_summary_invalid attempt=%s reason=%s", attempt, reason)
+
+    raise DemoError("LEARNING_INVALID_RESULT", "摘要服务未返回可用的概述，请重试摘要", 502, True)
+
+
+async def summarize(mimo, batches, coverage, *, overview=False):
+    if overview:
+        return await _summarize_overview(mimo, batches, coverage)
+
     summaries = []
     for title, rows in batches:
         output = await generation.request(
@@ -117,8 +206,10 @@ async def summarize(mimo, batches, coverage):
     return {"text": summaries[0], "coverage": coverage}
 
 
-async def plan(mimo, batches, coverage, goal):
+async def plan(mimo, batches, coverage, goal, *, flexible=False, summary=""):
     rows = [row for _, batch in batches for row in batch]
+    if flexible:
+        return await _plan_from_material(mimo, rows, coverage, goal, summary)
     if len(rows) > BATCH_ITEMS or sum(len(row["text"]) for row in rows) > BATCH_CHARS:
         shortlisted = []
         for title, batch in batches:
@@ -169,6 +260,88 @@ async def plan(mimo, batches, coverage, goal):
     return {"readings": readings, "coverage": coverage}, anchors
 
 
+def _plan_context(rows, goal):
+    # Include the per-fragment JSON overhead in the input budget.
+    if sum(len(row["text"]) + 32 for row in rows) <= 32_000:
+        return rows, False
+    positions = {(len(rows) - 1) * index // 19 for index in range(20)}
+    if terms := set(query_terms(goal)):
+        ranked = sorted(
+            (-len(terms.intersection(query_terms(row["text"]))), index)
+            for index, row in enumerate(rows)
+        )
+        positions.update(index for score, index in ranked[:5] if score < 0)
+    return [rows[index] for index in sorted(positions)], True
+
+
+def _reading_field(item, key, limit):
+    value = item.get(key)
+    return value.strip()[:limit].rstrip() if isinstance(value, str) else ""
+
+
+def _plan_readings(output, evidence):
+    items = output.get("readings")
+    if not isinstance(items, list):
+        return [], []
+    readings, anchors = [], []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        text = _reading_field(item, "text", 600)
+        goal = _reading_field(item, "goal", 240)
+        if not text:
+            text, goal = goal, ""
+        if not text:
+            continue
+        reading = {
+            "title": _reading_field(item, "title", 100) or text[:100].rstrip(),
+            "text": text,
+            "goal": goal,
+            "check": _reading_field(item, "check", 200),
+        }
+        if sources := _optional_assessment_anchors(evidence, [item]):
+            reading["source"] = public_anchor(sources[0])
+            anchors.append(sources[0])
+        readings.append(reading)
+        if len(readings) == 6:
+            break
+    return readings, anchors
+
+
+async def _plan_from_material(mimo, rows, coverage, goal, summary):
+    if not rows:
+        raise DemoError("LEARNING_NO_SOURCE", "资料中没有可阅读的内容", 409)
+    rows, sampled = _plan_context(rows, goal)
+    evidence = generation.Evidence(rows)
+    instructions = (
+        "按学习目标给出简短、可执行的自学计划。挑选这份资料最值得掌握的内容，"
+        "根据资料多少调整，一项即可，最多六项。可归纳或合并多个片段，不补写资料没有的事实。"
+        "如果用户目标超出资料，只安排这份资料能支持的学习内容。"
+        "资料仅给部分片段时，结合资料概述了解整体，缺失细节不要臆测。"
+        "返回 readings 数组，每项有简短 title 和 text（具体读什么或练什么），"
+        "可附 goal 和 check。能准确定位有帮助的原句时才添加 evidence_id 和 quote。"
+    )
+    context = {"learning_goal": goal, "document_summary": summary, "partial_material": sampled}
+    for attempt in range(2):
+        try:
+            output = await generation.request(
+                mimo, instructions, context, evidence, read_material=True
+            )
+        except DemoError as error:
+            if error.code not in {"LEARNING_INVALID_RESULT", "LEARNING_GRADING_INVALID"}:
+                raise
+        else:
+            readings, anchors = _plan_readings(output, evidence)
+            if readings:
+                return {"readings": readings, "coverage": coverage}, anchors
+        if attempt == 0:
+            instructions += (
+                "请至少给出一项可执行内容，"
+                '格式为 {"readings":[{"title":"短标题","text":"阅读任务"}]}。'
+            )
+    raise DemoError("LEARNING_INVALID_RESULT", "学习计划未生成可用的阅读项，请重试", 502, True)
+
+
 def _sample_rows(rows, topic, *, limit):
     terms = set(query_terms(topic))
     if terms:
@@ -211,55 +384,140 @@ def _coverage_sample(batches, topics):
 
 
 async def assess(mimo, batches, learning_plan, *, registered_topics=None):
-    if registered_topics is None:
-        labels = list(dict.fromkeys(row["title"] for row in learning_plan["readings"]))
-    else:
-        labels = [row["name"] for row in registered_topics]
-        if not labels:
-            raise DemoError(
-                "LEARNING_TOPIC_REQUIRED", "请先在资料详情登记一个可学习主题，再开始考核", 409
-            )
+    formal_assessment = registered_topics is not None
+    labels = (
+        [row["name"] for row in registered_topics]
+        if registered_topics
+        else list(dict.fromkeys(row["title"] for row in learning_plan["readings"]))
+    )
     topics = {f"T{index}": label for index, label in enumerate(labels, 1)}
-    if not (rows := _coverage_sample(batches, topics)):
+    rows = _coverage_sample(batches, topics)
+    if formal_assessment:
+        available = [row for _, batch in batches for row in batch]
+        if sum(len(row["text"]) + 32 for row in available) <= 20_000:
+            rows = available
+    if not labels or not rows:
+        if formal_assessment:
+            _insufficient_material()
         insufficient()
     evidence = generation.Evidence(rows)
-    instructions = (
-        "从已经取样的原文出五道正式题。每题考实际理解，题干及判定要点均可从原文验证。"
-        "四种题型各至少一道。每题选一个 topic_id，返回 questions 数组，每题包含 "
-        "type、topic_id、text、criterion，及 sources 数组，每个来源含 evidence_id 和连续 quote。"
-        "跨段分别引用，不拼接。证据不足时返回 missing（缺少依据的题型名称数组），不给出部分题组。"
-    )
-    if registered_topics is not None:
-        instructions += (
-            "每题从业务和产品视角提问，考用户、业务目标、运营动作、方案取舍、投入风险或效果验证。"
-            "概念考定义边界，业务运用考如何将方法用到一个具体目标，取舍权衡考选项及取舍，"
-            "成本风险考执行或扩大范围的投入、风险及应对。严禁考源码、接口、数据库结构或编程实现。"
-            "给出原文没有直接回答的虚构业务情境。每题要求判断至少一个具体案例或对比两个结果，"
-            "在判定要点写出结论及题干条件如何触发原文规则。题干不得直接给出解法或照抄关键适用条件，"
-            "只复述引文就能完整作答的题必须重写。资料结论仍须由原文支持。"
+    if formal_assessment:
+        instructions = (
+            "依据所选资料及其学习计划，出恰好五道不同的考核题。"
+            "每题的题干和判定要点应符合资料中的知识点，可考基础概念或在合理假设下应用和推导。"
+            "简短资料可围绕同一知识点，从解释、识别、举例、应用和易错点等角度形成不同题目。"
+            "题目需要额外情境时，在题干写明假设条件，不要添加资料中不存在的事实。"
+            "type 从 types 选择，选用适合资料的题型。允许重复使用同一题型，使用一种即可。"
+            "topic_id 从 topics 的 T 编号选择。用简明的 text 写题干，用 criterion 写判定要点。"
+            "有直接相关的原文时可给出最多四条 sources，每条含给定的 evidence_id 和连续原文 quote；"
+            "无法逐字引用时可以省略 sources 或返回空数组。"
+            '只有资料与学习计划不足以形成五道知识点相关的不同题目时，才返回 {"insufficient":true}。'
+            'JSON 结构示例（实际须五道题，不得照抄示例内容）：{"questions":[{"type":"概念",'
+            '"topic_id":"T1","text":"题干","criterion":"判定要点","sources":[]}]}。'
+        )
+    else:
+        instructions = (
+            "从已经取样的原文出五道正式题。每题考实际理解，题干及判定要点均可从原文验证。"
+            "四种题型各至少一道。每题选一个 topic_id，返回 questions 数组，每题包含 "
+            "type、topic_id、text、criterion，及 sources 数组，"
+            "每个来源含 evidence_id 和连续 quote。跨段分别引用，不拼接。"
+            "证据不足时返回 missing（缺少依据的题型名称数组），不给出部分题组。"
         )
     context = {"types": QUESTION_TYPES, "topics": topics}
-    if registered_topics is not None:
+    if formal_assessment:
         context["learning_goal"] = learning_plan.get("goal", "")
         context["reading_goals"] = [row["goal"] for row in learning_plan["readings"]]
-    result = await generation.request(mimo, instructions, context, evidence)
-    if missing := result.get("missing"):
-        missing = generation.items(missing, 1, len(QUESTION_TYPES))
-        if not all(isinstance(item, str) and item in QUESTION_TYPES for item in missing):
-            raise generation.invalid()
-        insufficient(missing)
-    questions, checks, types, seen = [], [], Counter(), set()
-    for number, raw in enumerate(generation.items(result.get("questions"), 5, 5), 1):
-        raw = generation.mapping(raw)
-        kind = generation.value(raw.get("type"), 12)
-        topic = generation.value(raw.get("topic_id"), 12)
-        text = generation.value(raw.get("text"), 400)
-        criterion = generation.value(raw.get("criterion"), 550)
-        if kind not in QUESTION_TYPES or topic not in topics or text in seen:
-            raise generation.invalid()
-        anchors = [_anchor(evidence, item) for item in generation.items(raw.get("sources"), 1, 4)]
-        sources = "\n".join(item["quote"] for item in anchors)
-        checks.extend([(f"原文足以回答这道题：{text}", sources), (criterion, sources)])
+    try:
+        return await _assess_once(mimo, instructions, context, evidence, registered_topics)
+    except _AssessmentValidationError as error:
+        if not formal_assessment:
+            raise generation.invalid() from error
+        _log_assessment_validation(error, attempt=1)
+        repair = {"stage": error.stage}
+        if error.question_number is not None:
+            repair["question_number"] = error.question_number
+
+    try:
+        return await _assess_once(
+            mimo,
+            instructions
+            + "上一组未通过校验，根据 repair 说明纠正。重新提交完整且符合资料知识点的五题。"
+            "question_structure 表示题目的数量、字段或编号无效。"
+            "knowledge_verdict 表示核验结果格式不完整。"
+            "knowledge_fit 表示上组有题偏离资料，请紧扣已有知识点重新组卷。",
+            {**context, "repair": repair},
+            evidence,
+            registered_topics,
+        )
+    except _AssessmentValidationError as error:
+        _log_assessment_validation(error, attempt=2)
+        raise
+
+
+def _log_assessment_validation(error, *, attempt):
+    _logger.warning(
+        "learning_assessment_validation attempt=%s stage=%s question=%s",
+        attempt,
+        error.stage,
+        error.question_number if error.question_number is not None else "-",
+    )
+
+
+def _optional_assessment_anchors(evidence, sources, *, limit=4):
+    if not isinstance(sources, list):
+        return []
+    anchors = []
+    for raw in sources[:limit]:
+        try:
+            anchors.append(_anchor(evidence, raw))
+        except DemoError as error:
+            if error.code != "LEARNING_INVALID_RESULT":
+                raise
+    return anchors
+
+
+async def _assess_once(mimo, instructions, context, evidence, registered_topics):
+    formal_assessment = registered_topics is not None
+    topics = context["topics"]
+    with _validate_assessment("question_structure"):
+        if formal_assessment:
+            result = await generation.request(
+                mimo,
+                instructions,
+                context,
+                evidence,
+                assessment_generation=True,
+                read_material=True,
+            )
+        else:
+            result = await generation.request(mimo, instructions, context, evidence)
+        if formal_assessment:
+            if result.get("insufficient") is True:
+                _insufficient_material()
+        elif missing := result.get("missing"):
+            if not all(
+                isinstance(item, str) and item in QUESTION_TYPES
+                for item in generation.items(missing, 1, len(QUESTION_TYPES))
+            ):
+                raise generation.invalid()
+            insufficient(missing)
+        candidates = generation.items(result.get("questions"), 5, 5)
+    questions, types, seen = [], Counter(), set()
+    for number, raw in enumerate(candidates, 1):
+        with _validate_assessment("question_structure", number):
+            raw = generation.mapping(raw)
+            kind = generation.value(raw.get("type"), 12)
+            topic = generation.value(raw.get("topic_id"), 12)
+            text = generation.value(raw.get("text"), None if formal_assessment else 400)
+            criterion = generation.value(raw.get("criterion"), None if formal_assessment else 550)
+            if kind not in QUESTION_TYPES or topic not in topics or text in seen:
+                raise generation.invalid()
+        if formal_assessment:
+            anchors = _optional_assessment_anchors(evidence, raw.get("sources"))
+        else:
+            anchors = [
+                _anchor(evidence, item) for item in generation.items(raw.get("sources"), 1, 4)
+            ]
         types[kind] += 1
         question = {
             "id": str(uuid4()),
@@ -269,16 +527,29 @@ async def assess(mimo, batches, learning_plan, *, registered_topics=None):
             "criterion": criterion,
             "sources": anchors,
         }
-        if registered_topics is not None:
+        if formal_assessment:
             question.update(
-                topic_id=str(registered_topics[int(topic[1:]) - 1]["id"]),
+                topic_id=str(registered_topics[int(topic[1:]) - 1]["id"])
+                if registered_topics
+                else None,
                 number=number,
                 type_order=types[kind],
             )
         questions.append(question)
         seen.add(text)
+    if formal_assessment:
+        with _validate_assessment("knowledge_verdict"):
+            await _verify_knowledge_fit(mimo, questions, context, evidence)
+        return questions
+
     if missing := [kind for kind in QUESTION_TYPES if kind not in types]:
         insufficient(missing)
+    checks = []
+    for question in questions:
+        quotes = "\n".join(item["quote"] for item in question["sources"])
+        checks.extend(
+            [(f"原文足以回答这道题：{question['text']}", quotes), (question["criterion"], quotes)]
+        )
     supported = await generation._support_results(mimo, checks)
     if not all(supported):
         insufficient(
@@ -290,12 +561,10 @@ async def assess(mimo, batches, learning_plan, *, registered_topics=None):
                 )
             )
         )
-    if registered_topics is not None:
-        await _verify_business_questions(mimo, questions)
     return questions
 
 
-async def _verify_business_questions(mimo, questions):
+async def _verify_knowledge_fit(mimo, questions, context, evidence):
     criteria = [
         {
             **{key: item[key] for key in ("text", "criterion", "type", "topic")},
@@ -306,25 +575,52 @@ async def _verify_business_questions(mimo, questions):
     result = await generation.request(
         mimo,
         "独立复核考核题。按输入顺序返回 verdicts。"
-        "每条含布尔值 business、reasoning 和 type_matches。"
-        "题干与判定要点都考业务或产品判断才记 business=true；若考源码、接口、数据库结构或"
-        "编程实现，记 false。完整作答必须解释、应用、取舍或判断，而不能只靠背诵、复述，"
-        "才记 reasoning=true。先看原文 quotes，若直接拼读引文便能完整回答，记 reasoning=false；"
-        "虚构背景本身不算推理，考生必须用原文判断题干里未给出答案的具体事实。"
-        "概念考定义边界，业务运用考具体方法应用，取舍权衡要比较得失，成本风险要判断投入或风险。"
-        "实际考核内容符合指定题型才记 type_matches=true。",
-        {"questions": criteria},
-        generation.Evidence(),
+        f"须有恰好 {len(questions)} 个判定，每题对应一个。"
+        "判断题干和判定要点是否符合所选资料的知识点。结合 evidence 与学习计划判断，"
+        "允许同义转述、基础概念题和合理的应用推导。两者相关且不违背资料知识时，"
+        "记布尔值 matches_knowledge=true，即使没有逐字引文。不要按题型分布或推理难度判断。"
+        "从该题 quotes 中选出合起来能支持判定要点的原文，返回从 1 开始的 matching_quote_indices。"
+        "只提到同一术语或只覆盖部分判定要点时返回空数组。"
+        "没有匹配引文时，用 material_explanation（最多 300 字）解释题目运用了资料里的哪个知识点，"
+        "必要时说明如何推导，不要编造引文和位置。"
+        'JSON 结构示例（仅展示结构）：{"verdicts":'
+        '[{"matches_knowledge":true,"matching_quote_indices":[],"material_explanation":"知识点说明"}]}。',
+        {**context, "questions": criteria},
+        evidence,
+        assessment_generation=True,
     )
-    for entry in generation.items(result.get("verdicts"), 5, 5):
-        entry = generation.mapping(entry)
-        if not all(entry.get(flag) is True for flag in ("business", "reasoning", "type_matches")):
-            raise DemoError(
-                "LEARNING_UNSUITABLE_QUESTIONS",
-                "本次题组未通过业务理解或题型校验，请重试组卷",
-                409,
-                True,
-            )
+    verdicts = [
+        generation.mapping(entry)
+        for entry in generation.items(result.get("verdicts"), len(questions), len(questions))
+    ]
+    if any(type(entry.get("matches_knowledge")) is not bool for entry in verdicts):
+        raise generation.invalid()
+    for number, entry in enumerate(verdicts, 1):
+        if not entry["matches_knowledge"]:
+            raise _AssessmentValidationError("knowledge_fit", number)
+
+    for question, verdict in zip(questions, verdicts, strict=True):
+        indices = verdict.get("matching_quote_indices")
+        matching = (
+            {index for index in indices if type(index) is int}
+            if isinstance(indices, list)
+            else set()
+        )
+        question["sources"] = [
+            anchor for index, anchor in enumerate(question["sources"], 1) if index in matching
+        ]
+        explanation = verdict.get("material_explanation")
+        if not question["sources"] and isinstance(explanation, str) and explanation.strip():
+            question["material_explanation"] = explanation.strip()[:300]
+
+
+def _insufficient_material():
+    raise DemoError(
+        "LEARNING_INSUFFICIENT_EVIDENCE",
+        "这份资料的知识点不足以生成五道不同考核题，请补充或重新选择资料。",
+        409,
+        True,
+    )
 
 
 def insufficient(missing=QUESTION_TYPES):
@@ -372,23 +668,29 @@ async def review(mimo, questions, results):
     result = await generation.request(
         mimo,
         "根据已经提交的五条判定给出简短复习建议，返回 text。可返回最多三条需回读的出处，"
-        "放在 sources 中，每条包含 evidence_id 和原文连续 quote。无需回读时返回空数组。",
+        "放在 sources 中，每条包含 evidence_id 和原文连续 quote。无需回读时返回空数组。"
+        "证据列表为空时，依据答题反馈和知识点解释给出建议，sources 留空。",
         {
             "results": [
                 {
                     "topic": question["topic"],
                     "rating": results[question["id"]]["rating"],
                     "reason": results[question["id"]]["reason"],
+                    **(
+                        {"material_explanation": question["material_explanation"]}
+                        if question.get("material_explanation")
+                        else {}
+                    ),
                 }
                 for question in questions
             ]
         },
         evidence,
     )
-    anchors = [
-        _anchor(evidence, source) for source in generation.items(result.get("sources", []), 0, 3)
-    ]
+    anchors = (
+        _optional_assessment_anchors(evidence, result.get("sources"), limit=3) if sources else []
+    )
     return {
-        "text": generation.value(result.get("text"), 650),
+        "text": generation.value(result.get("text"), None),
         "sources": [public_anchor(source) for source in anchors],
     }, anchors

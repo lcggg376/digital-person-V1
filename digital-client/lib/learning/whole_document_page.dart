@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:uuid/uuid.dart';
@@ -7,11 +8,13 @@ import '../conversations/models.dart';
 import '../demo_controller.dart';
 import '../library/controller.dart';
 import '../library/source_answer.dart';
+import '../reading_text.dart';
 import 'api.dart';
 import 'feedback_speech.dart';
 
 const _questionTypes = ['概念', '业务运用', '取舍权衡', '成本风险'];
 const _ratings = ['答对', '部分答对', '答错'];
+const _masteryMarks = ['已掌握', '部分掌握', '未掌握'];
 
 class WholeDocumentLearningPane extends StatefulWidget {
   const WholeDocumentLearningPane({
@@ -23,6 +26,13 @@ class WholeDocumentLearningPane extends StatefulWidget {
     this.startRequested = false,
     this.onStartConsumed,
     this.inlineSubtitle = false,
+    this.onSourcesChanged,
+    this.onRecordChanged,
+    this.onOpenProgress,
+    this.stageMode = false,
+    this.denseDesktopStage = false,
+    this.onStateChanged,
+    this.onTranscriptChanged,
   });
 
   final LibraryController library;
@@ -30,23 +40,40 @@ class WholeDocumentLearningPane extends StatefulWidget {
   final String recordId;
   final bool writable, startRequested, inlineSubtitle;
   final VoidCallback? onStartConsumed;
+  final ValueChanged<List<Map<String, dynamic>>>? onSourcesChanged;
+  final ValueChanged<Map<String, dynamic>?>? onRecordChanged;
+  final VoidCallback? onOpenProgress;
+  final bool stageMode, denseDesktopStage;
+  final VoidCallback? onStateChanged;
+  final ValueChanged<List<Map<String, String>>>? onTranscriptChanged;
 
   @override
-  State<WholeDocumentLearningPane> createState() =>
-      _WholeDocumentLearningPaneState();
+  WholeDocumentLearningPaneState createState() =>
+      WholeDocumentLearningPaneState();
 }
 
-class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
+class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
   final answer = TextEditingController();
+  final answerFieldKey = GlobalKey();
   final followUp = TextEditingController();
   Map<String, dynamic>? record, reply;
-  String? error, activeOperation;
+  Map<String, dynamic> pastAssessments = {};
+  String? error, activeOperation, activeAction, failedAction;
   bool busy = false;
+  bool askingDuringQuestion = false;
   int epoch = 0;
   int? speechEpoch;
-  String? speechContent;
+  String? speechContent, pendingNarration;
+  String? mastery, masteryError;
+  bool loadingMastery = false, savingMastery = false;
+  int requestedHistory = 0;
   final spokenFeedback = <String>{};
   Timer? refreshTimer;
+  String? reportedSources;
+  String? reportedRecord;
+  String? reportedTranscript;
+  Object? transcriptSnapshot;
+  (bool, bool)? reportedComposer;
 
   LearningApi get api => LearningApi(widget.library);
   String get path => 'records/${widget.recordId}';
@@ -57,10 +84,66 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
   String get phase => data['phase'] as String? ?? 'summary';
   bool get available => record?['source_available'] != false;
   bool get canAct => widget.writable && !busy && available;
+  bool get acceptsComposerText => record != null && canAct;
+  bool get answering => phase == 'question' && !askingDuringQuestion;
+  bool get openingAssessment =>
+      activeAction == 'document-assessment' || activeAction == 'cancel';
+  bool get _denseStage => widget.stageMode && widget.denseDesktopStage;
+  TextStyle? get _readingStyle =>
+      _denseStage ? const TextStyle(fontSize: 14, height: 1.4) : null;
+
+  void reportRecord() {
+    if (widget.onRecordChanged == null) return;
+    final snapshot = record;
+    final fingerprint = jsonEncode([
+      snapshot?['id'],
+      snapshot?['revision'],
+      snapshot?['source_available'],
+      snapshot?['updated_at'],
+    ]);
+    if (reportedRecord == fingerprint) return;
+    reportedRecord = fingerprint;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && reportedRecord == fingerprint) {
+        widget.onRecordChanged?.call(snapshot);
+      }
+    });
+  }
+
+  void reportVisibleSources() {
+    if (widget.onSourcesChanged == null) return;
+    final sources = !available || openingAssessment
+        ? const <Map<String, dynamic>>[]
+        : learningItems(switch (phase) {
+            _ when reply?['assistant_text'] is String => reply?['citations'],
+            'feedback' => learningMap(assessment['feedback'])['sources'],
+            'results' => learningMap(data['review'])['sources'],
+            _ => null,
+          });
+    final fingerprint = jsonEncode(sources);
+    if (reportedSources == fingerprint) return;
+    reportedSources = fingerprint;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && reportedSources == fingerprint) {
+        widget.onSourcesChanged?.call(sources);
+      }
+    });
+  }
+
+  void reportComposer() {
+    if (widget.onStateChanged == null) return;
+    final current = (acceptsComposerText, answering);
+    if (current == reportedComposer) return;
+    reportedComposer = current;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && reportedComposer == current) widget.onStateChanged?.call();
+    });
+  }
 
   @override
   void initState() {
     super.initState();
+    if (widget.stageMode) bindStageVoice(widget.demo);
     unawaited(load());
     refreshTimer = Timer.periodic(const Duration(seconds: 12), (_) {
       if (mounted && !busy && record != null) unawaited(load(quiet: true));
@@ -70,7 +153,12 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
   @override
   void didUpdateWidget(WholeDocumentLearningPane oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!widget.writable && oldWidget.writable) cancelOperation();
+    if (oldWidget.demo != widget.demo ||
+        oldWidget.stageMode != widget.stageMode) {
+      if (oldWidget.stageMode) unbindStageVoice(oldWidget.demo);
+      if (widget.stageMode) bindStageVoice(widget.demo);
+    }
+    if (!widget.writable && oldWidget.writable) unawaited(cancelOperation());
     if (widget.startRequested && !oldWidget.startRequested && record != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) unawaited(beginIfRequested());
@@ -81,29 +169,57 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
   @override
   void dispose() {
     refreshTimer?.cancel();
-    cancelOperation();
+    if (widget.stageMode) unbindStageVoice(widget.demo);
+    unawaited(cancelOperation());
+    final notifySources = widget.onSourcesChanged;
+    if (notifySources != null &&
+        reportedSources != null &&
+        reportedSources != '[]') {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => notifySources(const []),
+      );
+    }
     answer.dispose();
     followUp.dispose();
     super.dispose();
   }
 
-  void cancelOperation() {
-    unawaited(widget.demo.cancelAssessmentDictation());
-    unawaited(stopPlayback());
-    epoch++;
+  Future<void> cancelOperation({bool requested = false}) async {
+    if (requested && activeAction != 'document-assessment') return;
+    final current = ++epoch;
     final operation = activeOperation;
     activeOperation = null;
-    busy = false;
-    if (operation != null) {
-      unawaited(
-        api
-            .request('POST', '$path/cancel', body: {'operation_id': operation})
-            .catchError((Object _) => <String, dynamic>{}),
-      );
+    if (requested) {
+      setState(() {
+        busy = true;
+        activeAction = 'cancel';
+      });
+    } else {
+      busy = false;
+      activeAction = null;
     }
+    await widget.demo.cancelAssessmentDictation();
+    await stopPlayback();
+    String? failure;
+    if (operation != null) {
+      try {
+        await api
+            .request('POST', '$path/cancel', body: {'operation_id': operation})
+            .timeout(const Duration(seconds: 10));
+      } catch (_) {
+        failure = '未能确认停止，请重新读取学习记录。';
+      }
+    }
+    if (!requested || !mounted || current != epoch) return;
+    setState(() {
+      busy = false;
+      activeAction = null;
+      error = failure;
+    });
+    await load(quiet: failure != null);
   }
 
-  bool accept(Map<String, dynamic> next) {
+  bool accept(Map<String, dynamic> next, {bool preservePlayback = false}) {
     if (next['id'] != widget.recordId) throw const FormatException('学习记录不匹配');
     if (next['revision'] case final int revision) {
       if (record?['revision'] case final int current when revision < current) {
@@ -114,8 +230,15 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
     final priorPhase = phase;
     final priorRevision = record?['revision'];
     record = next;
-    if (priorQuestion != question['id']) answer.clear();
-    if (priorQuestion != question['id'] || priorPhase != phase || !available) {
+    if (priorPhase != phase || !available) reply = null;
+    if (priorQuestion != question['id']) {
+      answer.clear();
+      askingDuringQuestion = false;
+    }
+    if (!preservePlayback &&
+        (priorQuestion != question['id'] ||
+            priorPhase != phase ||
+            !available)) {
       unawaited(stopPlayback());
     }
     if (priorQuestion != question['id'] ||
@@ -123,6 +246,15 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
         !available ||
         priorRevision != record?['revision']) {
       unawaited(widget.demo.cancelAssessmentDictation());
+    }
+    if (assessment['completed'] case final int completed
+        when widget.onTranscriptChanged != null &&
+            completed > requestedHistory) {
+      requestedHistory = completed;
+      unawaited(loadPastAssessments(completed));
+    }
+    if (widget.stageMode && priorPhase != 'results' && phase == 'results') {
+      unawaited(loadMastery());
     }
     return true;
   }
@@ -143,9 +275,136 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
 
   Future<void> stopPlayback() async {
     final shouldStop = speaking;
+    pendingNarration = null;
     speechEpoch = null;
     speechContent = null;
     if (shouldStop) await widget.demo.stop();
+  }
+
+  void announce(String? text) {
+    if (text == null || text.trim().isEmpty) return;
+    widget.demo.prepareLearningPlayback();
+    speak(text);
+  }
+
+  void watchNarration() {
+    if (pendingNarration == null) return;
+    if (speechEpoch != widget.demo.epoch || widget.demo.error.isNotEmpty) {
+      pendingNarration = null;
+    } else if (!widget.demo.busy) {
+      final text = pendingNarration;
+      pendingNarration = null;
+      if (mounted && phase == 'study') announce(text);
+    }
+  }
+
+  void bindStageVoice(DemoController demo) {
+    demo.learningVoiceContext = voiceContext;
+    demo.onLearningVoiceRecord = acceptVoiceRecord;
+    demo.onLearningVoiceMessage = acceptVoiceMessage;
+    demo.addListener(watchNarration);
+  }
+
+  void unbindStageVoice(DemoController demo) {
+    if (demo.learningVoiceContext == voiceContext)
+      demo.learningVoiceContext = null;
+    if (demo.onLearningVoiceRecord == acceptVoiceRecord)
+      demo.onLearningVoiceRecord = null;
+    if (demo.onLearningVoiceMessage == acceptVoiceMessage)
+      demo.onLearningVoiceMessage = null;
+    demo.removeListener(watchNarration);
+  }
+
+  Map<String, dynamic>? voiceContext() {
+    final revision = record?['revision'];
+    if (revision is! int || !available) return null;
+    final document = record?['document_id'];
+    final version = record?['parse_version'];
+    final journal = widget.demo.journal;
+    final history = journal == null
+        ? const []
+        : harnessContext(
+            journal.records,
+            widget.demo.conversation,
+            journal.scopeEpoch,
+            studyRecordId: widget.recordId,
+          );
+    return {
+      'record_id': widget.recordId,
+      'revision': revision,
+      if (document is String && version is String)
+        'scope': {
+          'documents': [
+            {'document_id': document, 'parse_version': version},
+          ],
+        },
+      if (history.isNotEmpty) 'harness_history': history,
+    };
+  }
+
+  void acceptVoiceRecord(Map<String, dynamic> next) {
+    if (!mounted || !acceptsComposerText || next['id'] != widget.recordId)
+      return;
+    setState(() => accept(next, preservePlayback: true));
+  }
+
+  void acceptVoiceMessage(Map<String, dynamic> message) {
+    if (!mounted ||
+        !acceptsComposerText ||
+        widget.demo.learningVoiceContext != voiceContext)
+      return;
+    setState(() => reply = message);
+    if (message['turn_id'] case final String id) {
+      if (message['user_text'] case final String text) {
+        unawaited(saveExchange(id, text, message, TurnSource.voice));
+      }
+    }
+  }
+
+  Future<void> prepareToLeave() async {
+    await cancelOperation();
+    await widget.demo.closeVoice();
+  }
+
+  Future<void> startVoice({
+    required ValueChanged<String> onAnswerTranscript,
+  }) async {
+    if (widget.demo.voiceOn) {
+      await widget.demo.closeVoice();
+      return;
+    }
+    if (!acceptsComposerText) return;
+    if (answering) {
+      await dictate(onAnswerTranscript);
+    } else {
+      await widget.demo.toggleVoice();
+    }
+  }
+
+  Future<void> submitFromComposer(
+    String text, {
+    VoidCallback? onAccepted,
+  }) async {
+    final value = text.trim();
+    if (value.isEmpty ||
+        !acceptsComposerText ||
+        widget.demo.dictatingAssessment)
+      return;
+    if (answering) {
+      final id = question['id'];
+      if (id is! String) return;
+      await run(
+        'document-answer',
+        inputs: {'question_id': id, 'text': value},
+        onSavedInput: onAccepted,
+      );
+    } else {
+      await run(
+        'document-ask',
+        inputs: {'text': value},
+        onSavedInput: onAccepted,
+      );
+    }
   }
 
   void playFeedback(
@@ -170,7 +429,7 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
     if (speech != null && spokenFeedback.add(identity)) speak(speech);
   }
 
-  void dictate() {
+  Future<void> dictate([ValueChanged<String>? onTranscript]) async {
     final document = record?['document_id'];
     final version = record?['parse_version'];
     final revision = record?['revision'];
@@ -182,34 +441,36 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
       return;
     final currentEpoch = epoch;
     final demo = widget.demo;
-    unawaited(
-      demo.dictateAssessment(
-        scope: {
-          'documents': [
-            {'document_id': document, 'parse_version': version},
-          ],
-        },
-        binding: {
-          'record_id': widget.recordId,
-          'revision': revision,
-          'question_id': currentQuestion,
-        },
-        onTranscript: (text) {
-          if (mounted &&
-              epoch == currentEpoch &&
-              widget.demo == demo &&
-              phase == 'question' &&
-              widget.writable &&
-              available &&
-              question['id'] == currentQuestion &&
-              record?['revision'] == revision) {
+    await demo.dictateAssessment(
+      scope: {
+        'documents': [
+          {'document_id': document, 'parse_version': version},
+        ],
+      },
+      binding: {
+        'record_id': widget.recordId,
+        'revision': revision,
+        'question_id': currentQuestion,
+      },
+      onTranscript: (text) {
+        if (mounted &&
+            epoch == currentEpoch &&
+            widget.demo == demo &&
+            phase == 'question' &&
+            widget.writable &&
+            available &&
+            question['id'] == currentQuestion &&
+            record?['revision'] == revision) {
+          if (onTranscript != null) {
+            if (answering) onTranscript(text);
+          } else {
             answer.value = TextEditingValue(
               text: text,
               selection: TextSelection.collapsed(offset: text.length),
             );
           }
-        },
-      ),
+        }
+      },
     );
   }
 
@@ -269,7 +530,9 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
     String action, {
     Map<String, dynamic> inputs = const {},
     bool preparePlan = false,
+    bool preservePlayback = false,
     String? operationId,
+    VoidCallback? onSavedInput,
   }) async {
     if (!canAct || record == null) return;
     final grading = action == 'document-answer' || action == 'document-retry';
@@ -289,10 +552,14 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
     setState(() {
       busy = true;
       error = null;
+      failedAction = null;
+      activeAction = action;
     });
     try {
       await widget.demo.cancelAssessmentDictation();
-      await stopPlayback();
+      if (widget.stageMode && widget.demo.voiceOn)
+        await widget.demo.closeVoice();
+      if (!preservePlayback) await stopPlayback();
       if (!mounted || current != epoch) return;
       activeOperation = operation;
       final outcome = await api.request(
@@ -311,43 +578,74 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
       final message = learningMap(outcome['message']);
       var accepted = false;
       setState(() {
-        accepted = accept(learningMap(outcome['record']));
+        accepted = accept(
+          learningMap(outcome['record']),
+          preservePlayback: preservePlayback,
+        );
         if (accepted && isFollowUp) {
           reply = message;
           followUp.clear();
         }
       });
+      if (accepted &&
+          (grading || isFollowUp && message['assistant_text'] is String)) {
+        onSavedInput?.call();
+      }
       if (accepted && grading)
         playFeedback(outcome, operation, inputs['question_id']);
-      if (accepted && isFollowUp && journal != null) {
-        final proof = message['history_proof'];
-        final text = message['assistant_text'];
-        if (proof is String &&
-            proof.isNotEmpty &&
-            text is String &&
-            text.isNotEmpty) {
-          await journal.begin(
-            operation,
-            inputs['text'] as String,
-            TurnSource.text,
-            studyRecordId: widget.recordId,
+      if (accepted && isFollowUp) {
+        if (widget.stageMode && widget.demo.textAutoSpeak) {
+          announce(
+            (message['speech_text'] ?? message['assistant_text']) as String?,
           );
-          await journal.finish(
-            operation,
-            GenerationStatus.completed,
-            answer: text,
-            historyProof: proof,
-            answerStatus: AnswerStatus.fromWire(message['answer_status']),
-          );
+        }
+        await saveExchange(
+          operation,
+          inputs['text'] as String,
+          message,
+          TurnSource.text,
+        );
+      }
+      if (accepted && widget.stageMode) {
+        switch (action) {
+          case 'document-summary':
+            announce(learningMap(data['summary'])['text'] as String?);
+          case 'document-plan':
+            final titles = learningItems(learningMap(data['plan'])['readings'])
+                .map((entry) => entry['title'])
+                .whereType<String>()
+                .toList();
+            if (titles.isNotEmpty) {
+              final narration = '学习计划共 ${titles.length} 项。${titles.join('。')}。';
+              if (speaking) {
+                pendingNarration = narration;
+              } else {
+                announce(narration);
+              }
+            }
+          case 'document-select':
+            announce(question['text'] as String?);
         }
       }
     } catch (failure) {
       if (!mounted || current != epoch) return;
       error = '$failure';
+      failedAction = action;
       // A failed response may already have saved an answer or the results phase.
       try {
         final refreshed = await api.request('GET', path);
-        if (mounted && current == epoch) accept(refreshed);
+        if (mounted && current == epoch && accept(refreshed) && grading) {
+          final pending = learningMap(assessment['pending_answer']);
+          final feedback = learningMap(assessment['feedback']);
+          if (inputs['text'] is String &&
+              [pending, feedback].any(
+                (entry) =>
+                    entry['question_id'] == inputs['question_id'] &&
+                    entry['answer'] == inputs['text'],
+              )) {
+            onSavedInput?.call();
+          }
+        }
       } on LearningRequestException catch (reloadError) {
         if (mounted && current == epoch && reloadError.status == 404)
           record = null;
@@ -359,6 +657,7 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
         setState(() {
           busy = false;
           activeOperation = null;
+          activeAction = null;
         });
     }
     if (mounted &&
@@ -366,7 +665,206 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
         preparePlan &&
         error == null &&
         phase == 'plan') {
-      await run('document-plan');
+      await run('document-plan', preservePlayback: widget.stageMode);
+    }
+  }
+
+  Future<void> saveExchange(
+    String operation,
+    String input,
+    Map<String, dynamic> message,
+    TurnSource source,
+  ) async {
+    final journal = widget.demo.journal;
+    final text = message['assistant_text'] ?? message['text'];
+    if (journal == null || text is! String || text.isEmpty) return;
+    await journal.begin(
+      operation,
+      input,
+      source,
+      studyRecordId: widget.recordId,
+    );
+    await journal.finish(
+      operation,
+      GenerationStatus.completed,
+      answer: text,
+      citations: learningItems(message['citations']),
+      segments: learningItems(message['segments']),
+      speechText: message['speech_text'] as String?,
+      historyProof: message['history_proof'] as String?,
+      answerStatus: AnswerStatus.fromWire(message['answer_status']),
+    );
+    if (mounted) setState(() {});
+  }
+
+  Future<void> loadPastAssessments(int completed) async {
+    try {
+      final full = await api.request('GET', path, query: {'history': 'true'});
+      if (!mounted ||
+          requestedHistory != completed ||
+          full['id'] != widget.recordId)
+        return;
+      setState(
+        () => pastAssessments = learningMap(
+          learningMap(full['state'])['assessment'],
+        ),
+      );
+    } catch (_) {
+      if (mounted && requestedHistory == completed) requestedHistory = 0;
+    }
+  }
+
+  void reportTranscript() {
+    if (widget.onTranscriptChanged == null) return;
+    final turns = widget.demo.journal?.records ?? const <TurnRecord>[];
+    final snapshot = (record, pastAssessments, turns.length, turns.lastOrNull);
+    if (transcriptSnapshot == snapshot) return;
+    transcriptSnapshot = snapshot;
+    final messages = <Map<String, String>>[];
+    void add(String role, String text) =>
+        messages.add({'role': role, 'content': text});
+    if (learningMap(data['summary'])['text'] case final String text) {
+      add('assistant', '**资料摘要**\n\n$text');
+    }
+    final items = learningItems(learningMap(data['plan'])['readings']);
+    if (items.isNotEmpty) {
+      add(
+        'assistant',
+        [
+          '**学习计划**',
+          for (final (index, item) in items.indexed)
+            [
+              '${index + 1}. **${item['title']}**',
+              for (final key in ['goal', 'text'])
+                if (item[key] case final String text when text.isNotEmpty) text,
+              if (item['check'] case final String check when check.isNotEmpty)
+                '理解检查 · $check',
+            ].join('\n'),
+        ].join('\n\n'),
+      );
+    }
+    final examResults = learningMap(pastAssessments['results']);
+    final currentFeedback = learningMap(assessment['feedback']);
+    final feedbacks = {
+      ...examResults,
+      if (currentFeedback['question_id'] case final String id)
+        id: currentFeedback,
+    };
+    final examQuestions = {
+      for (final item in [
+        ...learningItems(pastAssessments['questions']),
+        question,
+      ])
+        if (item['id'] case final String id) id: item,
+    };
+    final events = <({int at, List<Map<String, String>> messages})>[];
+    for (final turn in turns) {
+      if (turn.studyRecordId != widget.recordId) continue;
+      events.add((
+        at: turn.createdAt,
+        messages: [
+          {'role': 'user', 'content': turn.userText, 'turn_id': turn.id},
+          if (turn.assistantText case final String text)
+            {'role': 'assistant', 'content': text, 'turn_id': turn.id},
+        ],
+      ));
+    }
+    for (final entry in examQuestions.entries) {
+      final item = entry.value;
+      final feedback = learningMap(feedbacks[entry.key]);
+      final timestamp = feedback['graded_at'];
+      final at = timestamp is String
+          ? DateTime.tryParse(timestamp)?.millisecondsSinceEpoch
+          : null;
+      final pending = learningMap(assessment['pending_answer']);
+      final answer =
+          feedback['answer'] ??
+          (pending['question_id'] == entry.key ? pending['answer'] : null);
+      if (item['text'] case final String text) {
+        events.add((
+          at:
+              at ??
+              (feedback.isEmpty ? 1 << 52 : (item['number'] as int? ?? 0)),
+          messages: [
+            {
+              'role': 'assistant',
+              'content':
+                  '**第 ${item['number']} / 5 题 · ${item['type']}**\n\n$text',
+            },
+            if (answer is String) {'role': 'user', 'content': answer},
+            if (feedback.isNotEmpty)
+              {
+                'role': 'assistant',
+                'content': [
+                  if (feedback['rating'] case final String rating)
+                    '**评阅结果 · $rating**',
+                  if (feedback['reason'] case final String reason)
+                    '理由 · $reason',
+                  if (feedback['reference_answer'] case final String reference)
+                    '参考答案 · $reference',
+                  if (feedback['material_explanation'] case final String value
+                      when value.trim().isNotEmpty)
+                    '知识点解释 · $value',
+                  if (feedback['review_advice'] case final String advice)
+                    '复习建议 · $advice',
+                ].join('\n\n'),
+              },
+          ],
+        ));
+      }
+    }
+    events.sort((a, b) => a.at.compareTo(b.at));
+    messages.addAll(events.expand((event) => event.messages));
+    if (learningMap(data['review'])['text'] case final String review) {
+      add('assistant', '**复习建议**\n\n$review');
+    }
+    final fingerprint = jsonEncode(messages);
+    if (reportedTranscript == fingerprint) return;
+    reportedTranscript = fingerprint;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && reportedTranscript == fingerprint)
+        widget.onTranscriptChanged?.call(messages);
+    });
+  }
+
+  Future<void> loadMastery() async {
+    final id = record?['document_id'];
+    if (id is! String) return;
+    loadingMastery = true;
+    try {
+      final result = await api.request(
+        'GET',
+        'progress',
+        query: {'document_id': id},
+      );
+      if (!mounted || record?['document_id'] != id || savingMastery) return;
+      final value = learningItems(result['items']).firstOrNull?['mark'];
+      if (_masteryMarks.contains(value)) mastery = value as String;
+    } catch (_) {
+      // A saved mark can still be set while its previous value is unavailable.
+    } finally {
+      if (mounted) setState(() => loadingMastery = false);
+    }
+  }
+
+  Future<void> markMastery(String mark) async {
+    final id = record?['document_id'];
+    if (id is! String || !canAct || savingMastery || loadingMastery) return;
+    setState(() {
+      savingMastery = true;
+      masteryError = null;
+    });
+    try {
+      await api.request(
+        'PATCH',
+        'progress/$id/mastery',
+        body: {'mark': mark, 'record_id': widget.recordId},
+      );
+      if (mounted && record?['document_id'] == id) mastery = mark;
+    } catch (failure) {
+      if (mounted && record?['document_id'] == id) masteryError = '$failure';
+    } finally {
+      if (mounted) setState(() => savingMastery = false);
     }
   }
 
@@ -407,7 +905,7 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
                     ..._plan(state),
                     for (final item in learningItems(exam['questions'])) ...[
                       const Divider(),
-                      Text('${item['type']} · ${item['text']}'),
+                      ReadingText('${item['type']} · ${item['text']}'),
                       if (results[item['id']] is Map) ...[
                         ..._feedback(learningMap(results[item['id']])),
                         if (savedFeedbackSpeech(
@@ -434,33 +932,59 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
     if (mounted) await stopPlayback();
   }
 
-  List<Widget> _plan(Map<String, dynamic> state) {
+  List<Widget> _plan(Map<String, dynamic> state, {bool includeSummary = true}) {
     final summary = learningMap(state['summary']);
     final coverage = learningMap(summary['coverage']);
     final plan = learningMap(state['plan']);
+    final readings = learningItems(plan['readings']);
     return [
-      if (summary['text'] case final String text) Text(text),
-      if (coverage['quality'] == 'partial')
-        Text(
-          '仅依据实际可读正文，已覆盖 ${coverage['block_count'] ?? '部分'} 个原文块。'
-          '${(coverage['warnings'] as List? ?? []).join('、')}',
-        ),
-      for (final reading in learningItems(plan['readings'])) ...[
-        const SizedBox(height: 8),
-        Text('${reading['title']} · ${reading['goal']}'),
-        Text('${reading['text']}'),
-        Text('理解检查 · ${reading['check']}'),
-      ],
+      if (summary['text'] case final String text when includeSummary)
+        _card([
+          _heading('资料摘要'),
+          ReadingText(text, style: _readingStyle),
+          if (coverage['excerpted'] == true)
+            Text(
+              '摘要根据长文中的代表性内容概括。',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          if (coverage['quality'] == 'partial')
+            Text(
+              '部分正文无法提取。'
+              '${(coverage['warnings'] as List? ?? []).join('、')}',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+        ]),
+      if (readings.isNotEmpty)
+        _card([
+          for (final (index, reading) in readings.indexed) ...[
+            if (index > 0) Divider(height: _denseStage ? 10 : null),
+            _heading('${reading['title']}'),
+            if (reading['goal'] case final String goal when goal.isNotEmpty)
+              ReadingText(
+                goal,
+                style: _readingStyle ?? Theme.of(context).textTheme.bodySmall,
+              ),
+            ReadingText('${reading['text']}', style: _readingStyle),
+            if (reading['check'] case final String check when check.isNotEmpty)
+              ReadingText('**理解检查** · $check', style: _readingStyle),
+          ],
+        ]),
     ];
   }
 
   List<Widget> _feedback(Map<String, dynamic> item) => [
+    if (item['rating'] case final String rating) _rating(rating),
     if (item['answer'] case final String submitted)
-      SelectableText('我的作答 · $submitted'),
-    if (item['rating'] case final String rating) Text(rating),
-    if (item['reason'] case final String reason) Text('理由 · $reason'),
+      ReadingText('我的作答 · $submitted', formatted: false, style: _readingStyle),
+    if (item['reason'] case final String reason)
+      ReadingText('理由 · $reason', style: _readingStyle),
     if (item['reference_answer'] case final String reference)
-      SelectableText('参考答案 · $reference'),
+      ReadingText('参考答案 · $reference', style: _readingStyle),
+    if (item['material_explanation'] case final String explanation
+        when explanation.trim().isNotEmpty)
+      ReadingText('知识点解释 · $explanation', style: _readingStyle),
+    if (item['review_advice'] case final String advice)
+      ReadingText('复习建议 · $advice', style: _readingStyle),
     if (learningItems(item['sources']).isNotEmpty)
       SourceReferences(
         library: widget.library,
@@ -469,6 +993,83 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
       ),
   ];
 
+  Widget _heading(String text) {
+    final style = Theme.of(context).textTheme.titleMedium;
+    return Semantics(
+      header: true,
+      child: Text(
+        text,
+        style: _denseStage ? style?.copyWith(fontSize: 16) : style,
+      ),
+    );
+  }
+
+  Widget _card(List<Widget> children) {
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      margin: EdgeInsets.only(bottom: _denseStage ? 4 : 8),
+      padding: _denseStage
+          ? const EdgeInsets.symmetric(horizontal: 10, vertical: 8)
+          : const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: _denseStage
+            ? colors.surfaceContainerLowest.withValues(alpha: .18)
+            : colors.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.outlineVariant),
+      ),
+      child: Column(
+        spacing: _denseStage ? 5 : 8,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: children,
+      ),
+    );
+  }
+
+  Widget _rating(String rating, {int? count}) {
+    final colors = Theme.of(context).colorScheme;
+    final dark = colors.brightness == Brightness.dark;
+    final (icon, color) = switch (rating) {
+      '答对' => (
+        Icons.check_circle_outline,
+        dark ? const Color(0xFF8FD4B3) : const Color(0xFF246044),
+      ),
+      '部分答对' => (
+        Icons.info_outline,
+        dark ? const Color(0xFFF1C071) : const Color(0xFF805310),
+      ),
+      '答错' => (Icons.cancel_outlined, colors.error),
+      _ => (Icons.help_outline, colors.onSurfaceVariant),
+    };
+    return Align(
+      alignment: Alignment.centerLeft,
+      widthFactor: 1,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: .10),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: 6,
+            children: [
+              Icon(icon, size: 16, color: color),
+              Flexible(
+                child: Text(
+                  count == null ? rating : '$rating $count',
+                  style: Theme.of(context).textTheme.labelLarge
+                      ?.copyWith(color: color),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _speechControls(String text, {required bool feedback}) =>
       ListenableBuilder(
         listenable: widget.demo,
@@ -476,6 +1077,7 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
           final currentSpeech = text == speechContent;
           final isPlaying = currentSpeech && speaking;
           return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               TextButton.icon(
                 onPressed: isPlaying
@@ -496,7 +1098,12 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
                 ),
               ),
               if (currentSpeech && widget.demo.error.isNotEmpty)
-                Text(widget.demo.error),
+                Semantics(liveRegion: true, child: Text(widget.demo.error)),
+              if (isPlaying)
+                Semantics(
+                  liveRegion: true,
+                  child: Text(widget.demo.playing ? '正在播报' : '正在准备语音'),
+                ),
               if (widget.inlineSubtitle &&
                   isPlaying &&
                   widget.demo.subtitle.isNotEmpty)
@@ -510,6 +1117,8 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
                           : 'learning-question-subtitle',
                     ),
                     textAlign: TextAlign.center,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ),
             ],
@@ -517,22 +1126,63 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
         },
       );
 
-  Widget _answerInput() => ListenableBuilder(
+  Widget _answerInput({required bool compact}) => ListenableBuilder(
     listenable: widget.demo,
     builder: (context, _) {
       final demo = widget.demo;
       final dictating = demo.dictatingAssessment;
+      final field = TextField(
+        key: answerFieldKey,
+        controller: answer,
+        maxLength: 4000,
+        minLines: 2,
+        maxLines: compact ? 2 : 6,
+        enabled: canAct && !dictating,
+        decoration: const InputDecoration(labelText: '作答', counterText: ''),
+      );
+      final submit = FilledButton(
+        style: compact
+            ? FilledButton.styleFrom(
+                minimumSize: const Size(44, 44),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+              )
+            : null,
+        onPressed: canAct && !dictating
+            ? () {
+                final value = answer.text.trim();
+                if (value.isEmpty) {
+                  setState(() => error = '请先填写作答');
+                  return;
+                }
+                unawaited(
+                  run(
+                    'document-answer',
+                    inputs: {'question_id': question['id'], 'text': value},
+                  ),
+                );
+              }
+            : null,
+        child: const Text('提交答案', textAlign: TextAlign.center),
+      );
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          TextField(
-            controller: answer,
-            maxLength: 4000,
-            minLines: 2,
-            maxLines: 6,
-            enabled: canAct && !dictating,
-            decoration: const InputDecoration(labelText: '作答'),
-          ),
+          if (compact)
+            Row(
+              spacing: 8,
+              children: [
+                Expanded(child: field),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 136),
+                  child: submit,
+                ),
+              ],
+            )
+          else
+            field,
           if (demo.audioAvailable)
             TextButton.icon(
               onPressed: dictating
@@ -543,26 +1193,14 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
               icon: Icon(dictating ? Icons.stop : Icons.mic_outlined),
               label: Text(dictating ? '取消录音' : '语音填入作答'),
             ),
-          if (dictating) Text('${demo.status} · 转写后请确认并提交'),
-          if (demo.error.isNotEmpty) Text(demo.error),
-          FilledButton(
-            onPressed: canAct && !dictating
-                ? () {
-                    final value = answer.text.trim();
-                    if (value.isEmpty) {
-                      setState(() => error = '请先填写作答');
-                      return;
-                    }
-                    unawaited(
-                      run(
-                        'document-answer',
-                        inputs: {'question_id': question['id'], 'text': value},
-                      ),
-                    );
-                  }
-                : null,
-            child: const Text('提交答案'),
-          ),
+          if (dictating)
+            Semantics(
+              liveRegion: true,
+              child: Text(demo.status == '正在处理' ? '正在听写' : demo.status),
+            ),
+          if (speechContent == null && demo.error.isNotEmpty)
+            Semantics(liveRegion: true, child: Text(demo.error)),
+          if (!compact) submit,
         ],
       );
     },
@@ -587,23 +1225,15 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
         child: Text(error == null ? '生成学习规划' : '重试规划'),
       ),
     if (phase == 'study') ...[
-      if (reply?['assistant_text'] case final String text) ...[
-        if (AnswerStatus.fromWire(reply?['answer_status'])?.label
-            case final String label)
-          Text(label, style: Theme.of(context).textTheme.labelSmall),
-        SelectableText(text),
-        if (learningItems(reply?['citations']).isNotEmpty)
-          SourceReferences(
-            library: widget.library,
-            sources: learningItems(reply?['citations']),
-            learning: true,
-          ),
-      ],
+      if (reply?['assistant_text'] case final String text) _studyReply(text),
       TextField(
         controller: followUp,
         maxLength: 4000,
         enabled: canAct,
-        decoration: const InputDecoration(labelText: '向小七追问资料'),
+        decoration: const InputDecoration(
+          labelText: '向小七追问资料',
+          counterText: '',
+        ),
       ),
       TextButton(
         onPressed: canAct
@@ -615,139 +1245,386 @@ class _WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
             : null,
         child: const Text('提问'),
       ),
-      FilledButton(
-        onPressed: canAct ? () => run('document-assessment') : null,
-        child: const Text('学完了，开始考核'),
-      ),
+      _startAssessment(),
     ],
   ];
 
-  List<Widget> _exam() {
+  Widget _studyReply(String text) => _card([
+    if (AnswerStatus.fromWire(reply?['answer_status'])?.label
+        case final String label)
+      _heading(label),
+    ReadingText(text, style: _readingStyle),
+    if (learningItems(reply?['citations']).isNotEmpty)
+      SourceReferences(
+        library: widget.library,
+        sources: learningItems(reply?['citations']),
+        learning: true,
+      ),
+  ]);
+
+  Widget _startAssessment() => FilledButton(
+    onPressed: canAct ? () => run('document-assessment') : null,
+    child: Text(failedAction == 'document-assessment' ? '重试出题' : '学完了，开始考核'),
+  );
+
+  Widget _questionModeAction() => TextButton(
+    onPressed: canAct
+        ? () async {
+            await widget.demo.closeVoice();
+            if (mounted && canAct && phase == 'question') {
+              setState(() => askingDuringQuestion = !askingDuringQuestion);
+            }
+          }
+        : null,
+    child: Text(askingDuringQuestion ? '返回作答' : '追问资料'),
+  );
+
+  List<Widget> _exam({required bool compactAnswer}) {
     final counts = learningMap(assessment['type_counts']);
-    final completed = assessment['completed'] ?? 0;
+    final completed = assessment['completed'] as int? ?? 0;
     final pendingAnswer = learningMap(assessment['pending_answer']);
     final item = learningMap(assessment['feedback']);
     return [
-      Text('已评阅 $completed / 5'),
-      if (phase == 'types')
-        Wrap(
-          spacing: 6,
-          runSpacing: 4,
-          children: [
-            for (final type in _questionTypes)
-              Builder(
-                builder: (_) {
-                  final count = learningMap(counts[type]);
-                  final total = count['total'] as int? ?? 0;
-                  final done = count['completed'] as int? ?? 0;
-                  return OutlinedButton(
-                    onPressed: canAct && done < total
-                        ? () => run(
-                            'document-select',
-                            inputs: {'question_type': type},
-                          )
-                        : null,
-                    child: Text(
-                      '$type $done / $total${total > 0 && done == total ? ' · 已完成' : ''}',
-                    ),
-                  );
-                },
-              ),
-          ],
+      _card([
+        Text(
+          '已评阅 $completed / 5',
+          style: Theme.of(context).textTheme.labelLarge,
         ),
-      if (question['text'] case final String text when phase != 'types') ...[
-        const SizedBox(height: 8),
-        Text('第 ${question['number']} / 5 题 · ${question['type']}'),
-        SelectableText(text),
-        if (phase == 'question' && canAct)
-          _speechControls(text, feedback: false),
-      ],
-      if (phase == 'question') _answerInput(),
-      if (phase == 'pending_review') ...[
-        SelectableText('已提交 · ${pendingAnswer['answer'] ?? ''}'),
-        FilledButton(
-          onPressed: canAct ? () => retryAnswer(pendingAnswer) : null,
-          child: const Text('重试评阅'),
+        ExcludeSemantics(
+          child: LinearProgressIndicator(value: completed.clamp(0, 5) / 5),
         ),
-      ],
-      if (phase == 'feedback') ...[
-        ..._feedback(item),
-        if (savedFeedbackSpeech(item) case final String speech)
-          _speechControls(speech, feedback: true),
-        FilledButton(
-          onPressed: canAct
-              ? () => run(
-                  completed == 5 ? 'document-results' : 'document-continue',
-                )
-              : null,
-          child: Text(completed == 5 ? '查看结果' : '选择下一题'),
-        ),
-      ],
+        if (phase == 'types')
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              for (final type in _questionTypes)
+                Builder(
+                  builder: (_) {
+                    final count = learningMap(counts[type]);
+                    final total = count['total'] as int? ?? 0;
+                    final done = count['completed'] as int? ?? 0;
+                    return OutlinedButton(
+                      onPressed: canAct && done < total
+                          ? () => run(
+                              'document-select',
+                              inputs: {'question_type': type},
+                            )
+                          : null,
+                      child: Text(
+                        total == 0
+                            ? '$type · 本轮无题'
+                            : '$type $done / $total${done == total ? ' · 已完成' : ''}',
+                      ),
+                    );
+                  },
+                ),
+            ],
+          ),
+        if (question['text'] case final String text when phase != 'types') ...[
+          _heading('第 ${question['number']} / 5 题 · ${question['type']}'),
+          ReadingText(text, style: _readingStyle),
+          if (phase == 'question' && canAct)
+            _speechControls(text, feedback: false),
+        ],
+        if (busy) _operationNotice(),
+        if (phase == 'question' && !widget.stageMode)
+          _answerInput(compact: compactAnswer),
+        if (phase == 'pending_review') ...[
+          ReadingText(
+            '已提交 · ${pendingAnswer['answer'] ?? ''}',
+            formatted: false,
+            style: _readingStyle,
+          ),
+          FilledButton(
+            onPressed: canAct ? () => retryAnswer(pendingAnswer) : null,
+            child: const Text('重试反馈'),
+          ),
+        ],
+        if (phase == 'feedback') ...[
+          ..._feedback(item),
+          if (savedFeedbackSpeech(item) case final String speech)
+            _speechControls(speech, feedback: true),
+          if (!widget.stageMode) _nextExamAction(completed),
+        ],
+      ]),
     ];
   }
+
+  Widget _nextExamAction(int completed) => FilledButton(
+    onPressed: canAct
+        ? () => run(completed == 5 ? 'document-results' : 'document-continue')
+        : null,
+    child: Text(completed == 5 ? '查看结果' : '选择下一题'),
+  );
 
   List<Widget> _results() {
     final review = learningMap(data['review']);
     final distribution = learningMap(assessment['distribution']);
     return [
-      Text('已学完 · ${assessment['completed']} / 5'),
-      Text(
-        _ratings
-            .map((rating) => '$rating ${distribution[rating] ?? 0}')
-            .join(' · '),
-      ),
-      if (review['text'] case final String text) SelectableText(text),
-      if (learningItems(review['sources']).isNotEmpty)
-        SourceReferences(
-          library: widget.library,
-          sources: learningItems(review['sources']),
-          learning: true,
+      _card([
+        _heading('已学完 · ${assessment['completed']} / 5'),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            for (final rating in _ratings)
+              _rating(rating, count: distribution[rating] as int? ?? 0),
+          ],
         ),
-      if (review['text'] == null)
-        TextButton(
-          onPressed: canAct ? () => run('document-results') : null,
-          child: const Text('重试复习建议'),
-        ),
+        if (review['text'] case final String text)
+          ReadingText(text, style: _readingStyle),
+        if (learningItems(review['sources']).isNotEmpty)
+          SourceReferences(
+            library: widget.library,
+            sources: learningItems(review['sources']),
+            learning: true,
+          ),
+        if (review['text'] == null)
+          TextButton(
+            onPressed: canAct ? () => run('document-results') : null,
+            child: const Text('重试复习建议'),
+          ),
+        if (widget.onOpenProgress case final VoidCallback openProgress)
+          if (!widget.stageMode)
+            OutlinedButton.icon(
+              onPressed: openProgress,
+              icon: const Icon(Icons.show_chart),
+              label: const Text('查看知识库进度'),
+            ),
+        if (widget.stageMode && available && assessment['completed'] == 5) ...[
+          _heading('标记资料掌握程度'),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              for (final mark in _masteryMarks)
+                ChoiceChip(
+                  label: Text(mark),
+                  selected: mark == mastery,
+                  onSelected: !canAct || loadingMastery || savingMastery
+                      ? null
+                      : (_) => unawaited(markMastery(mark)),
+                ),
+            ],
+          ),
+          if (masteryError case final String failure)
+            Semantics(liveRegion: true, child: Text(failure)),
+        ],
+      ]),
     ];
+  }
+
+  Widget _operationNotice() {
+    final label = switch (activeAction) {
+      'cancel' => '正在停止',
+      'document-summary' => '正在生成摘要',
+      'document-plan' => '正在生成学习规划',
+      'document-ask' => '正在回答',
+      'document-assessment' => '正在根据《${record?['document_name']}》出题',
+      'document-answer' || 'document-retry' => '正在评阅本题',
+      'document-results' => '正在生成复习建议',
+      _ => '正在处理',
+    };
+    return Wrap(
+      spacing: 12,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Semantics(liveRegion: true, child: Text(label)),
+        if (activeAction == 'document-assessment')
+          TextButton(
+            onPressed: () => cancelOperation(requested: true),
+            child: const Text('停止出题'),
+          ),
+      ],
+    );
+  }
+
+  Widget _stagePane(String title, {required bool isExam}) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final action = record == null || openingAssessment
+        ? null
+        : switch (phase) {
+            'study' => _startAssessment(),
+            'question' => _questionModeAction(),
+            'feedback' => _nextExamAction(assessment['completed'] as int? ?? 0),
+            _ => null,
+          };
+    final spokenReply = reply?['assistant_text'] ?? reply?['text'];
+    final pane = Material(
+      key: const ValueKey('learning-stage-pane'),
+      color: _denseStage
+          ? colors.surface.withValues(alpha: .88)
+          : colors.surface,
+      shape: RoundedRectangleBorder(
+        side: BorderSide(color: colors.outlineVariant),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        children: [
+          Expanded(
+            child: ListView(
+              key: ValueKey((phase, question['id'], reply)),
+              padding: _denseStage
+                  ? const EdgeInsets.fromLTRB(10, 6, 10, 3)
+                  : const EdgeInsets.fromLTRB(12, 8, 12, 4),
+              children: [
+                if (error case final String problem)
+                  Semantics(
+                    liveRegion: true,
+                    child: Text(problem, style: TextStyle(color: colors.error)),
+                  ),
+                if (record == null)
+                  if (error == null)
+                    const Text('正在读取学习记录…')
+                  else
+                    TextButton(onPressed: load, child: const Text('重新读取学习记录'))
+                else ...[
+                  if (!available) const Text('来源已失效 · 可回看已保存的记录'),
+                  if (spokenReply is String && spokenReply.isNotEmpty)
+                    _studyReply(spokenReply),
+                  if (openingAssessment)
+                    _operationNotice()
+                  else if (isExam)
+                    ..._exam(compactAnswer: false)
+                  else if (phase == 'results')
+                    ..._results()
+                  else if (phase == 'study') ...[
+                    if (busy) _operationNotice(),
+                    if (learningItems(learningMap(data['plan'])['readings'])
+                        .isNotEmpty)
+                      ExpansionTile(
+                        tilePadding: EdgeInsets.zero,
+                        minTileHeight: _denseStage ? 38 : null,
+                        title: const Text('学习计划'),
+                        initiallyExpanded: true,
+                        children: _plan(data, includeSummary: false),
+                      ),
+                    if (learningMap(data['summary'])['text']
+                        case final String text)
+                      ExpansionTile(
+                        tilePadding: EdgeInsets.zero,
+                        minTileHeight: _denseStage ? 38 : null,
+                        title: const Text('资料摘要'),
+                        subtitle: Text(
+                          text,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        expandedCrossAxisAlignment: CrossAxisAlignment.start,
+                        children: [ReadingText(text, style: _readingStyle)],
+                      ),
+                    TextButton(
+                      onPressed: available ? original : null,
+                      child: const Text('查看原文'),
+                    ),
+                  ] else ...[
+                    _heading(phase == 'summary' ? '资料摘要' : title),
+                    if (busy) _operationNotice(),
+                    ..._study(),
+                  ],
+                ],
+              ],
+            ),
+          ),
+          if (action != null)
+            Padding(
+              padding: _denseStage
+                  ? const EdgeInsets.fromLTRB(10, 0, 10, 3)
+                  : const EdgeInsets.fromLTRB(12, 0, 12, 4),
+              child: Align(alignment: Alignment.centerRight, child: action),
+            ),
+        ],
+      ),
+    );
+    if (!_denseStage) return pane;
+    final text = theme.textTheme;
+    return Theme(
+      data: theme.copyWith(
+        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        visualDensity: VisualDensity.compact,
+        textTheme: text.copyWith(
+          bodyLarge: text.bodyLarge?.copyWith(fontSize: 14, height: 1.4),
+          bodyMedium: text.bodyMedium?.copyWith(fontSize: 14, height: 1.4),
+          bodySmall: text.bodySmall?.copyWith(fontSize: 12, height: 1.35),
+          labelLarge: text.labelLarge?.copyWith(fontSize: 13, height: 1.3),
+        ),
+      ),
+      child: pane,
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    reportRecord();
+    reportVisibleSources();
+    reportComposer();
+    reportTranscript();
+    final isExam = const {
+      'types',
+      'question',
+      'pending_review',
+      'feedback',
+    }.contains(phase);
     final title = switch (phase) {
       'types' || 'question' || 'pending_review' => '考核作答',
       'feedback' => '本题反馈',
       'results' => '复习结果',
       _ => '学习规划',
     };
+    if (widget.stageMode) return _stagePane(title, isExam: isExam);
     return Material(
-      child: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          Text(title, style: Theme.of(context).textTheme.titleLarge),
-          if (error != null)
-            Text(
-              error!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
+      child: LayoutBuilder(
+        builder: (context, constraints) => ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Semantics(
+              header: true,
+              child: Text(title, style: Theme.of(context).textTheme.titleLarge),
             ),
-          if (record == null)
-            (error == null
-                ? const LinearProgressIndicator()
-                : TextButton(onPressed: load, child: const Text('重新读取学习记录')))
-          else ...[
-            Text('${record!['document_name']}'),
-            if (!available) const Text('来源已失效 · 可回看已保存的记录'),
-            TextButton(onPressed: history, child: const Text('查看学习记录')),
-            if (busy) const LinearProgressIndicator(),
-            ...switch (phase) {
-              'types' ||
-              'question' ||
-              'pending_review' ||
-              'feedback' => _exam(),
-              'results' => _results(),
-              _ => _study(),
-            },
+            if (error != null)
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  error!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
+            if (record == null)
+              (error == null
+                  ? const LinearProgressIndicator(semanticsLabel: '正在读取学习记录')
+                  : TextButton(onPressed: load, child: const Text('重新读取学习记录')))
+            else ...[
+              Text(
+                '${record!['document_name']}',
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+              if (!available)
+                Semantics(
+                  liveRegion: true,
+                  child: const Text('来源已失效 · 可回看已保存的记录'),
+                ),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: history,
+                  icon: const Icon(Icons.history),
+                  label: const Text('查看学习记录'),
+                ),
+              ),
+              if (openingAssessment)
+                _card([_operationNotice()])
+              else if (isExam)
+                ..._exam(compactAnswer: constraints.maxHeight <= 360)
+              else ...[
+                if (busy) _operationNotice(),
+                if (phase == 'results') ..._results() else ..._study(),
+              ],
+            ],
           ],
-        ],
+        ),
       ),
     );
   }

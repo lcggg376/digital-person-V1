@@ -268,8 +268,8 @@ def _previous_target(scope, target):
 
 
 class LearningService:
-    def __init__(self, store, mimo, registry, *, grader=None, harness_state=None):
-        self.store, self.mimo, self.registry = store, mimo, registry
+    def __init__(self, store, text_model, registry, *, grader=None, harness_state=None):
+        self.store, self.text_model, self.registry = store, text_model, registry
         self.harness_state = harness_state
         self.repository = store.repository
         self.drafts = OrderedDict()
@@ -278,7 +278,7 @@ class LearningService:
         self.operation_hashes = {}
         self.plans = {}
         self.cancelled = OrderedDict()
-        self.whole_document_session = whole_document_session.Session(store, mimo, grader)
+        self.whole_document_session = whole_document_session.Session(store, grader)
 
     async def records(self, **values):
         result = await background(self.store.list_records, **values)
@@ -361,7 +361,7 @@ class LearningService:
                 async with self.registry.guard(registry_token):
                     await self._check_history(history_ids)
             state = await generation.planning(
-                self.mimo,
+                self.text_model,
                 self.repository,
                 scope,
                 target,
@@ -450,12 +450,39 @@ class LearningService:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def react_to_text(self, record_id, revision, operation_id, text, *, expected_scope):
+    async def react_to_text(
+        self,
+        record_id,
+        revision,
+        operation_id,
+        text,
+        *,
+        expected_scope,
+        conversation_id=None,
+        harness_history=(),
+    ):
         record = await background(self.store.get, record_id)
         if not _previous_target(expected_scope, record):
             raise problem("当前资料范围与学习记录不一致，请重新选择", "SCOPE_INVALID")
-        action = "document-ask" if record.get("rules_version") == "2.8" else "text"
-        return await self.act(record_id, revision, operation_id, action, text=text)
+        if record.get("rules_version") == "2.8":
+            return await self.act(
+                record_id,
+                revision,
+                operation_id,
+                "document-ask",
+                text=text,
+                conversation_id=conversation_id,
+                harness_history=list(harness_history),
+            )
+        return await self.act(
+            record_id,
+            revision,
+            operation_id,
+            "text",
+            text=text,
+            conversation_id=conversation_id,
+            harness_history=list(harness_history),
+        )
 
     async def act(self, record_id, revision, operation_id, action, **inputs):
         if action not in whole_document_session.ASSESSMENT_ACTIONS:
@@ -511,11 +538,7 @@ class LearningService:
                 }
             return response
         deadline = None
-        if (
-            action == "document-ask"
-            and self.harness_state is not None
-            and self.harness_state.settings.agent_study_qa_enabled
-        ):
+        if action == "document-ask":
             from app.agent_harness.history import HistoryPair
             from app.agent_harness.runtime import Turn
 
@@ -619,12 +642,14 @@ class LearningService:
     async def _whole_document(self, record, revision, operation_id, action, inputs, fingerprint):
         is_v28 = record.get("rules_version") == "2.8"
         is_assessment = is_v28 and action in whole_document_session.ASSESSMENT_ACTIONS
-        can_read_results = (
-            is_v28 and action == "document-results" and record["status"] == "finished"
+        can_open_finished = (
+            is_v28
+            and action in {"document-ask", "document-results"}
+            and record["status"] == "finished"
         )
         if not is_assessment and (
             record["revision"] != revision
-            or (record["status"] != "active" and not can_read_results)
+            or (record["status"] != "active" and not can_open_finished)
         ):
             raise problem("学习进度已更新，请刷新后重试", "LEARNING_CONFLICT")
         scope = scope_for(record)
@@ -642,27 +667,22 @@ class LearningService:
                         )
 
                     if action == "document-ask":
-                        turn = inputs.get("_harness_turn")
-                        if turn is not None:
-                            from app.agent_harness.runtime import answer
+                        from app.agent_harness.runtime import answer
 
-                            if record["state"]["phase"] != "study":
-                                raise problem("请先进入自学环节再追问资料")
-                            question = (inputs.get("text") or "").strip()
-                            if not question:
-                                raise problem("请输入问题", status=422)
-                            spoken = await answer(
-                                self.harness_state.harness_provider,
-                                self.harness_state.harness_key,
-                                self.repository,
-                                question,
-                                scope,
-                                replace(turn, title=record["document_name"]),
-                                mode="hybrid",
-                                locked=False,
-                            )
-                        else:
-                            spoken = await self.whole_document_session.ask(record, scope, inputs)
+                        turn = inputs["_harness_turn"]
+                        question = (inputs.get("text") or "").strip()
+                        if not question:
+                            raise problem("请输入问题", status=422)
+                        spoken = await answer(
+                            self.harness_state.harness_provider,
+                            self.harness_state.harness_key,
+                            self.repository,
+                            question,
+                            scope,
+                            replace(turn, title=record["document_name"]),
+                            mode="hybrid",
+                            locked=False,
+                        )
 
                         async def verify():
                             if (record["id"], operation_id) in self.cancelled:
@@ -676,11 +696,7 @@ class LearningService:
                             if (record["id"], operation_id) in self.cancelled:
                                 raise problem("本次学习操作已停止", "LEARNING_CANCELLED")
 
-                        if turn is not None:
-                            return StudyReply(_reply(record, spoken), turn, verify)
-                        async with self.registry.guard(token):
-                            await verify()
-                            return _reply(record, spoken)
+                        return StudyReply(_reply(record, spoken), turn, verify)
                     if is_assessment:
                         updated, receipt = await self.whole_document_session.assess_answer(
                             record["id"], revision, operation_id, action, inputs, fingerprint, save
@@ -729,13 +745,13 @@ class LearningService:
         batches, coverage = await background(whole_document.read_material, self.repository, scope)
         anchors = []
         if field == "summary":
-            outcome = await whole_document.summarize(self.mimo, batches, coverage)
+            outcome = await whole_document.summarize(self.text_model, batches, coverage)
         elif field == "plan":
             outcome, anchors = await whole_document.plan(
-                self.mimo, batches, coverage, inputs.get("text") or ""
+                self.text_model, batches, coverage, inputs.get("text") or ""
             )
         else:
-            questions = await whole_document.assess(self.mimo, batches, state["plan"])
+            questions = await whole_document.assess(self.text_model, batches, state["plan"])
             anchors = [source for question in questions for source in question["sources"]]
             outcome = {"questions": questions, "results": {}}
 
@@ -761,7 +777,7 @@ class LearningService:
             raise problem("请输入答案", status=422)
         anchors = question["sources"]
         await background(self.store.validate_anchors, anchors)
-        result = await whole_document.grade(self.mimo, question, answer)
+        result = await whole_document.grade(self.text_model, question, answer)
 
         def update(saved):
             saved["assessment"]["results"][question_id] = result
@@ -794,7 +810,10 @@ class LearningService:
         if action in {"start", "enter-stage"}:
             return _mark(stage.get("intro"))
         if action == "ask":
-            return _mark(stage.get("last_explanation"))
+            explanation = stage.get("last_explanation")
+            return (
+                explanation if explanation and "speech_text" in explanation else _mark(explanation)
+            )
         assessment = stage.get("assessment")
         if assessment:
             result = assessment["results"].get(str(inputs.get("question_id")))
@@ -854,7 +873,7 @@ class LearningService:
         if action == "review":
             return await self._review(record, operation_id, token, scope, stage)
         if action == "ask":
-            return await self._ask(record, operation_id, token, scope, stage, inputs.get("text"))
+            return await self._ask(record, operation_id, token, scope, stage, inputs)
         raise problem("无法识别学习操作", status=422)
 
     @staticmethod
@@ -898,7 +917,7 @@ class LearningService:
                 raise problem("请选择未开始阶段并说明要调整的内容")
             target = await background(self.store.resolve_scope, scope)
             result = await generation.planning(
-                self.mimo,
+                self.text_model,
                 self.repository,
                 scope,
                 target,
@@ -953,7 +972,7 @@ class LearningService:
         introduction = stage.get("intro")
         if introduction is None and assessment is None:
             introduction = await generation.narrative(
-                self.mimo,
+                self.text_model,
                 self.repository,
                 scope,
                 stage,
@@ -979,25 +998,46 @@ class LearningService:
         )
         return _reply(updated, spoken)
 
-    async def _ask(self, record, operation_id, token, scope, stage, text):
+    async def _ask(self, record, operation_id, token, scope, stage, inputs):
+        from app.agent_harness.history import HistoryPair
+        from app.agent_harness.runtime import Turn, answer
+
+        text = inputs.get("text")
         if not text or not text.strip():
             raise problem("请输入你想追问的内容", status=422)
         if record["state"]["current_stage_id"] != stage["id"]:
             raise problem("请先进入该阶段再追问")
         context = {
+            "goal": stage["goal"][:400],
             "intro": (stage.get("intro") or {}).get("assistant_text", "")[:400],
             "previous_explanation": (stage.get("last_explanation") or {}).get("assistant_text", "")[
                 :400
             ],
         }
-        content = await generation.narrative(
-            self.mimo, self.repository, scope, stage, text, context
+        turn = Turn.start(
+            operation_id,
+            inputs.get("conversation_id"),
+            [HistoryPair.model_validate(item) for item in inputs.get("harness_history", [])],
+            learning_id=record["id"],
+            revision=record["revision"],
+            title=stage["title"],
+            study_context=context,
+        )
+        content = await answer(
+            self.harness_state.harness_provider,
+            self.harness_state.harness_key,
+            self.repository,
+            text.strip(),
+            scope,
+            turn,
+            mode="hybrid",
+            locked=False,
         )
 
         def update(state):
             _stage_or_error(state, stage["id"])["last_explanation"] = content
 
-        return _reply(await self._save(record, operation_id, token, update), _mark(content))
+        return _reply(await self._save(record, operation_id, token, update), content)
 
     async def _assessment(self, record, operation_id, token, scope, stage):
         state = record["state"]
@@ -1011,7 +1051,7 @@ class LearningService:
             )
             notice = f"你原来在第 {number} 阶段，现在开始第 {target} 阶段的考核。原进度已保留。"
         if assessment is None:
-            questions = await generation.assessment(self.mimo, self.repository, scope, stage)
+            questions = await generation.assessment(self.text_model, self.repository, scope, stage)
             assessment = {"questions": questions, "position": 0, "results": {}}
 
         def update(state):
@@ -1071,7 +1111,7 @@ class LearningService:
                     anchors=anchors,
                 )
             result = {
-                **await generation.feedback(self.mimo, question, text),
+                **await generation.feedback(self.text_model, question, text),
                 "answer": text,
                 "operation_id": str(operation_id),
             }
@@ -1141,7 +1181,7 @@ class LearningService:
                     }
                 )
         content = await generation.narrative(
-            self.mimo,
+            self.text_model,
             self.repository,
             scope,
             stage,
@@ -1152,7 +1192,7 @@ class LearningService:
         def update(state):
             _stage_or_error(state, stage["id"])["review"] = content
 
-        return _reply(await self._save(record, operation_id, token, update), _mark(content))
+        return _reply(await self._save(record, operation_id, token, update), content)
 
     async def _end(self, record, operation_id, token, action):
         if not record["state"]["started"]:
@@ -1175,7 +1215,9 @@ class LearningService:
             return _reply(record, _mark(record["state"]["summary"]))
         state = record["state"]
         lines, sources, progress = _summary_progress(state)
-        suggestion = await generation.summary_recommendation(self.mimo, state["title"], progress)
+        suggestion = await generation.summary_recommendation(
+            self.text_model, state["title"], progress
+        )
         content = {
             "assistant_text": "\n".join(
                 [f"本次学习总结：{state['title']}", *lines, f"下次建议：{suggestion}"]

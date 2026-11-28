@@ -12,6 +12,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'conversations/journal.dart';
 import 'conversations/models.dart';
+import 'runtime_health/turn_activity.dart';
 import 'speech_playback.dart';
 import 'speech_playback_stub.dart'
     if (dart.library.js_interop) 'speech_playback_web.dart';
@@ -85,7 +86,9 @@ class DemoController extends ChangeNotifier {
   String? _httpTurn;
   Future<void>? _httpCancellation;
   Map<String, String>? _synthesis;
+  TurnActivity? _synthesisActivity;
   Future<void>? _speechCancellation;
+  TurnActivity? _turnActivity;
   List<_SpeechCue> _cues = [];
   final List<String> _remainingReadSegments = [];
   int? _learningPlaybackEpoch;
@@ -159,6 +162,25 @@ class DemoController extends ChangeNotifier {
     if (voiceOn && !gated) return InteractionPhase.listening;
     if (busy) return InteractionPhase.processing;
     return InteractionPhase.idle;
+  }
+
+  TurnActivity? get turnActivity =>
+      _turnActivity?.scopeEpoch == journal?.scopeEpoch ? _turnActivity : null;
+
+  String? get playingTurnId => playing ? _playback?.activity?.turnId : null;
+  String? get synthesizingTurnId => _synthesisActivity?.turnId;
+
+  TurnActivity? _activityFor(String? id) =>
+      turnActivity?.turnId == id ? turnActivity : null;
+
+  TurnActivity _observeTurn(String id) =>
+      _activityFor(id) ??
+      (_turnActivity = TurnActivity(id, journal?.scopeEpoch));
+
+  void _settleAnswer(String? id, TurnActivityState state) {
+    final activity = _activityFor(id);
+    activity?.finishActive(TurnActivityStage.recognition, state);
+    activity?.finishActive(TurnActivityStage.response, state);
   }
 
   List<Map<String, String>> scopedHarnessHistory() => journal == null
@@ -293,10 +315,13 @@ class DemoController extends ChangeNotifier {
     final requestTurn = _uuid.v4();
     userMessage['turn_id'] = requestTurn;
     _httpTurn = requestTurn;
+    final activity = _observeTurn(requestTurn)
+      ..start(TurnActivityStage.response);
     changed();
     try {
       await journal?.begin(requestTurn, text.trim(), TurnSource.text);
       if (journal?.conflicted == true) {
+        activity.finish(TurnActivityStage.response, TurnActivityState.failed);
         writable = false;
         busy = false;
         _httpTurn = null;
@@ -325,6 +350,7 @@ class DemoController extends ChangeNotifier {
       final citations = result['citations'] is List
           ? List<Map<String, dynamic>>.from(result['citations'])
           : <Map<String, dynamic>>[];
+      activity.finish(TurnActivityStage.response, TurnActivityState.completed);
       _httpTurn = null;
       await _finishTurn(
         requestTurn,
@@ -349,10 +375,15 @@ class DemoController extends ChangeNotifier {
           result['speech_text'] as String? ?? answer,
           requestTurn,
           current,
+          activity: activity,
         );
       }
     } catch (e) {
       if (current == epoch) {
+        activity.finishActive(
+          TurnActivityStage.response,
+          TurnActivityState.failed,
+        );
         await _finishTurn(requestTurn, GenerationStatus.failed, reason: '$e');
         error = '$e';
         status = '可重试或继续提问';
@@ -368,8 +399,15 @@ class DemoController extends ChangeNotifier {
 
   void prepareLearningPlayback() => activateLearningAudio();
 
-  Future<void> readAnswer(String text, {bool allowMobilePlayback = false}) =>
-      _readAnswer(text, useLearningPlayback: allowMobilePlayback);
+  Future<void> readAnswer(
+    String text, {
+    bool allowMobilePlayback = false,
+    String? turnId,
+  }) => _readAnswer(
+    text,
+    useLearningPlayback: allowMobilePlayback,
+    turnId: turnId,
+  );
 
   Future<void> readSavedFeedbackInLibrary(String text) async {
     if (!inLibrary) return;
@@ -381,6 +419,7 @@ class DemoController extends ChangeNotifier {
     String text, {
     required bool useLearningPlayback,
     bool libraryFeedback = false,
+    String? turnId,
   }) async {
     if (inLibrary != libraryFeedback ||
         libraryCleanupPending ||
@@ -396,6 +435,18 @@ class DemoController extends ChangeNotifier {
     busy = true;
     await closeVoice();
     if (_closed || current != epoch) return;
+    final latestTurnId = journal == null
+        ? messages
+              .where((message) => message['role'] == 'user')
+              .map((message) => message['turn_id'])
+              .lastOrNull
+        : journal!.records
+              .where((record) => record.scopeEpoch == journal!.scopeEpoch)
+              .lastOrNull
+              ?.id;
+    final activity = turnId != null && turnId == latestTurnId
+        ? (_observeTurn(turnId)..resetAudio())
+        : null;
     final characters = text.trim().runes.toList();
     _remainingReadSegments.clear();
     var start = 0;
@@ -413,7 +464,12 @@ class DemoController extends ChangeNotifier {
       final part = String.fromCharCodes(characters.sublist(start));
       if (part.trim().isNotEmpty) _remainingReadSegments.add(part);
     }
-    await _render(_remainingReadSegments.removeAt(0), _uuid.v4(), current);
+    await _render(
+      _remainingReadSegments.removeAt(0),
+      _uuid.v4(),
+      current,
+      activity: activity,
+    );
   }
 
   bool _speechIsSilenced(int current) =>
@@ -421,7 +477,12 @@ class DemoController extends ChangeNotifier {
       _silencedEpoch == current ||
       inLibrary != (_libraryFeedbackEpoch == current);
 
-  Future<void> _render(String text, String requestTurn, int current) async {
+  Future<void> _render(
+    String text,
+    String requestTurn,
+    int current, {
+    TurnActivity? activity,
+  }) async {
     final learningPlayback = _learningPlaybackEpoch == current;
     if (!(audioAvailable || learningPlayback) ||
         !foreground ||
@@ -443,6 +504,8 @@ class DemoController extends ChangeNotifier {
       'synthesis_id': _uuid.v4(),
     };
     _synthesis = identity;
+    _synthesisActivity = activity;
+    activity?.start(TurnActivityStage.synthesis);
     changed();
     try {
       final response = await _post('speech/render', {
@@ -461,12 +524,25 @@ class DemoController extends ChangeNotifier {
       }
       final bytes = base64Decode(result['audio_base64'] as String);
       _prepareAudio(bytes, result['cues'], text.trim());
+      activity?.finish(
+        TurnActivityStage.synthesis,
+        TurnActivityState.completed,
+      );
       _synthesis = null;
-      await _play(bytes, learningPlayback: learningPlayback);
+      _synthesisActivity = null;
+      await _play(
+        bytes,
+        learningPlayback: learningPlayback,
+        activity: activity,
+      );
     } catch (e) {
       if (current != epoch || _closed) return;
       // A timed-out Future does not abort the server's synthesis request.
       if (identical(_synthesis, identity)) {
+        activity?.finishActive(
+          TurnActivityStage.synthesis,
+          TurnActivityState.failed,
+        );
         await (_speechCancellation ??= _cancelSpeech(identity));
         if (current != epoch || _closed || _synthesis != null) return;
       }
@@ -488,7 +564,12 @@ class DemoController extends ChangeNotifier {
         throw Exception('取消确认与当前合成请求不匹配');
       }
       if (identical(_synthesis, identity)) {
+        _synthesisActivity?.finishActive(
+          TurnActivityStage.synthesis,
+          TurnActivityState.cancelled,
+        );
         _synthesis = null;
+        _synthesisActivity = null;
         busy = false;
         status = '安静待机';
       }
@@ -655,7 +736,13 @@ class DemoController extends ChangeNotifier {
   Future<void> _startTurn() async {
     if (!voiceOn || !foreground || _closed) return;
     final dictation = _dictation;
-    final scope = dictation?.scope ?? journal?.scope;
+    final learning = dictation == null ? learningVoiceContext?.call() : null;
+    final learningScope = learning?['scope'];
+    final scope =
+        dictation?.scope ??
+        (learningScope is Map<String, dynamic>
+            ? learningScope
+            : journal?.scope);
     if (scope != null && !_supportsDocumentQa) {
       await fail('请更新本机服务以支持资料语音问答');
       return;
@@ -664,7 +751,6 @@ class DemoController extends ChangeNotifier {
       await fail('请更新本机服务以支持题卡转写，可继续文字作答');
       return;
     }
-    final learning = dictation == null ? learningVoiceContext?.call() : null;
     if (learning != null && !_supportsGuidedLearning) {
       await fail('请更新本机服务以支持教学语音');
       return;
@@ -682,10 +768,12 @@ class DemoController extends ChangeNotifier {
     _awaitCapture = true;
     outputAudio = BytesBuilder(copy: false);
     audioSeq = expectedBytes = 0;
-    final harnessHistory =
-        scope != null && learning == null && dictation == null
-        ? scopedHarnessHistory()
-        : const [];
+    final harnessHistory = switch (learning?['harness_history']) {
+      final List history => history,
+      _ when scope != null && learning == null && dictation == null =>
+        scopedHarnessHistory(),
+      _ => const [],
+    };
     command('voice.start', {
       if (dictation == null) 'history': history,
       if (scope != null) 'scope': scope,
@@ -693,7 +781,11 @@ class DemoController extends ChangeNotifier {
       if (scope != null && dictation == null)
         'retrieval_mode_explicit': _retrievalModeExplicit,
       if (harnessHistory.isNotEmpty) 'harness_history': harnessHistory,
-      if (learning != null) 'learning': learning,
+      if (learning != null)
+        'learning': {
+          'record_id': learning['record_id'],
+          'revision': learning['revision'],
+        },
       if (dictation != null) 'dictation': dictation.binding,
     });
   }
@@ -846,9 +938,17 @@ class DemoController extends ChangeNotifier {
       return;
     switch (event) {
       case 'learning.requested':
+        _activityFor(turn)?.finishActive(
+          TurnActivityStage.recognition,
+          TurnActivityState.completed,
+        );
         if (!_learningVoiceTurn) onLearningRequested?.call();
         break;
       case 'learning.exit_requested':
+        _activityFor(turn)?.finishActive(
+          TurnActivityStage.recognition,
+          TurnActivityState.completed,
+        );
         if (_learningVoiceTurn) onLearningExitRequested?.call();
         break;
       case 'capture.resume':
@@ -863,6 +963,9 @@ class DemoController extends ChangeNotifier {
       case 'turn.input_committed':
         status = '正在处理';
         gated = true;
+        if (_dictation == null && turn != null) {
+          _observeTurn(turn!).start(TurnActivityStage.recognition);
+        }
         break;
       case 'capture.pause':
         await _stopCapture();
@@ -873,6 +976,12 @@ class DemoController extends ChangeNotifier {
           dictation.transcript = payload['text'];
           break;
         }
+        final activity = _observeTurn(turn!);
+        activity.finish(
+          TurnActivityStage.recognition,
+          TurnActivityState.completed,
+        );
+        activity.start(TurnActivityStage.response);
         if (journal?.scope != null) status = '正在检索资料并生成回答';
         if (_learningVoiceTurn) break;
         if (messages.any((m) => m['role'] == 'user' && m['turn_id'] == turn))
@@ -908,6 +1017,8 @@ class DemoController extends ChangeNotifier {
           await fail('本机服务未返回资料出处');
           return;
         }
+        _activityFor(turn)
+            ?.finish(TurnActivityStage.response, TurnActivityState.completed);
         if (!_learningVoiceTurn) {
           unawaited(
             _finishTurn(
@@ -942,6 +1053,10 @@ class DemoController extends ChangeNotifier {
         _incomingCues = payload['cues'];
         if (expectedBytes <= 0 || expectedBytes > 16 * 1024 * 1024) {
           await fail('语音文件超过限制');
+        } else {
+          _activityFor(
+            turn,
+          )?.finish(TurnActivityStage.synthesis, TurnActivityState.completed);
         }
         break;
       case 'tts.done':
@@ -955,7 +1070,7 @@ class DemoController extends ChangeNotifier {
           final bytes = outputAudio.takeBytes();
           _prepareAudio(bytes, _incomingCues, _incomingSpeechText);
           _turnAudioStarted = true;
-          await _play(bytes);
+          await _play(bytes, activity: _activityFor(turn));
         } catch (e) {
           await fail('语音播放失败：$e');
         }
@@ -977,6 +1092,7 @@ class DemoController extends ChangeNotifier {
           }
           break;
         }
+        _settleAnswer(turn, TurnActivityState.interrupted);
         if (_waitingCompletion || !gated || _libraryTurn != null) {
           _waitingCompletion = false;
           _awaitCapture = false;
@@ -999,13 +1115,18 @@ class DemoController extends ChangeNotifier {
     changed();
   }
 
-  Future<void> _play(Uint8List bytes, {bool learningPlayback = false}) async {
+  Future<void> _play(
+    Uint8List bytes, {
+    bool learningPlayback = false,
+    TurnActivity? activity,
+  }) async {
     final current = epoch;
     _parseWav(bytes);
     wav = bytes;
     final playback = _Playback(
       (learningPlayback ? activatedSpeechPlayback() : null) ??
           SpeechPlayback.fromPlayer(createPlayer()),
+      activity,
     );
     _playback = playback;
     bool ownsPlayback() => !_closed && identical(_playback, playback);
@@ -1053,22 +1174,34 @@ class DemoController extends ChangeNotifier {
         onTimeout: () => throw Exception('播放未能启动，请点击朗读重试或检查浏览器音频权限'),
       );
       if (!ownsPlayback() || current != epoch) return;
+      activity?.start(TurnActivityStage.playback);
       playing = true;
       subtitle = _subtitleAt(0);
       status = '正在回答';
       changed();
     } catch (_) {
-      if (ownsPlayback()) await _stopPlayback();
+      if (ownsPlayback()) {
+        activity?.finish(TurnActivityStage.playback, TurnActivityState.failed);
+        await _stopPlayback();
+      }
       if (current == epoch && !_closed) rethrow;
     }
   }
 
-  Future<void> _stopPlayback() async {
+  Future<void> _stopPlayback({
+    TurnActivityState state = TurnActivityState.cancelled,
+  }) async {
     final playback = _playback;
     _playback = null;
     _cues = [];
     wav = null;
     if (playback != null) {
+      if (state == TurnActivityState.completed ||
+          state == TurnActivityState.failed) {
+        playback.activity?.finish(TurnActivityStage.playback, state);
+      } else {
+        playback.activity?.finishActive(TurnActivityStage.playback, state);
+      }
       _retiringPlaybacks.add(playback);
       if (await playback.dispose() && playback.startFinished)
         _retiringPlaybacks.remove(playback);
@@ -1078,13 +1211,19 @@ class DemoController extends ChangeNotifier {
   Future<void> _playbackEnded() async {
     if (_closed) return;
     final current = epoch;
+    final activity = _playback?.activity;
     playing = false;
     mouth = 0;
     subtitle = '';
-    await _stopPlayback();
+    await _stopPlayback(state: TurnActivityState.completed);
     if (_closed || current != epoch) return;
     if (_remainingReadSegments.isNotEmpty) {
-      await _render(_remainingReadSegments.removeAt(0), _uuid.v4(), current);
+      await _render(
+        _remainingReadSegments.removeAt(0),
+        _uuid.v4(),
+        current,
+        activity: activity,
+      );
       return;
     }
     if (turn != null) {
@@ -1208,6 +1347,7 @@ class DemoController extends ChangeNotifier {
       voiceOn = false;
     }
     _remainingReadSegments.clear();
+    _settleAnswer(_httpTurn ?? turn, TurnActivityState.cancelled);
     epoch++;
     unawaited(
       _finishTurn(_httpTurn ?? turn, GenerationStatus.cancelled, reason: '已取消'),
@@ -1276,6 +1416,11 @@ class DemoController extends ChangeNotifier {
 
   Future<void> interrupt({bool background = true}) async {
     if (background) foreground = false;
+    _settleAnswer(_httpTurn ?? turn, TurnActivityState.interrupted);
+    _playback?.activity?.finishActive(
+      TurnActivityStage.playback,
+      TurnActivityState.interrupted,
+    );
     unawaited(
       _finishTurn(
         _httpTurn ?? turn,
@@ -1338,6 +1483,7 @@ class DemoController extends ChangeNotifier {
 
   Future<void> fail(String message) async {
     if (_closed) return;
+    _settleAnswer(_httpTurn ?? turn, TurnActivityState.failed);
     _remainingReadSegments.clear();
     _dictation = null;
     unawaited(
@@ -1354,7 +1500,7 @@ class DemoController extends ChangeNotifier {
     playing = false;
     mouth = 0;
     subtitle = '';
-    await _stopPlayback();
+    await _stopPlayback(state: TurnActivityState.failed);
     if (turn != null) command('turn.cancel');
     turn = null;
     busy = false;
@@ -1517,8 +1663,9 @@ class _SpeechCue {
 }
 
 class _Playback {
-  _Playback(this.player);
+  _Playback(this.player, this.activity);
   final SpeechPlayback player;
+  final TurnActivity? activity;
   final subscriptions = <StreamSubscription<dynamic>>[];
   Future<void>? starting;
   bool startFinished = false;

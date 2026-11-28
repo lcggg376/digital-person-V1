@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
 
 import 'package:web/web.dart' as web;
@@ -8,6 +9,10 @@ import 'speech_playback.dart';
 
 web.AudioContext? _context;
 Future<Object?>? _activation;
+
+bool supportsBrowserVoiceCapture() =>
+    web.window.isSecureContext &&
+    web.window.navigator.hasProperty('mediaDevices'.toJS).toDart;
 
 // The context that is resumed during the tap also plays the deferred WAV.
 void activateLearningAudio() {

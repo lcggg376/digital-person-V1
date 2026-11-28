@@ -6,7 +6,8 @@ from uuid import uuid4
 import pytest
 
 from app.demo import DemoError
-from app.knowledge import answer
+from app.knowledge import answer as knowledge
+from evaluation import fixed_answer as answer
 
 
 class Repository:
@@ -30,7 +31,7 @@ class Repository:
 
 
 class Mimo:
-    settings = SimpleNamespace(mimo_chat_model="test")
+    settings = SimpleNamespace(deepseek_model="test")
 
     def __init__(self, responses):
         self.responses = iter(responses)
@@ -170,7 +171,7 @@ def test_complete_json_fence_is_accepted(language):
             }
         ]
     }
-    assert answer._json_message(Mimo([]), result) == {"supported": [True]}
+    assert knowledge._json_message(Mimo([]), result) == {"supported": [True]}
 
 
 @pytest.mark.parametrize(
@@ -185,7 +186,7 @@ def test_complete_json_fence_is_accepted(language):
 def test_malformed_or_surrounded_json_fence_is_rejected(content):
     result = {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
     with pytest.raises(DemoError, match="资料问答结果格式无效"):
-        answer._json_message(Mimo([]), result)
+        knowledge._json_message(Mimo([]), result)
 
 
 def test_fenced_model_result_still_checks_evidence_and_support(monkeypatch):

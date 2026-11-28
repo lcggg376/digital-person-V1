@@ -1,6 +1,6 @@
 from dataclasses import replace
 from io import BytesIO
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import numpy as np
 from fastapi.testclient import TestClient
@@ -90,6 +90,65 @@ def test_upload_query_preview_metadata_and_confirmed_deletion(repository, tmp_pa
         client.get(base + "/documents/" + document["id"] + "/deletion").json()["cleanup_pending"]
         is False
     )
+
+
+def test_original_search_returns_only_versioned_matches(repository, tmp_path, monkeypatch):
+    app = create_app()
+    app.state.knowledge_service = KnowledgeService(repository, KnowledgeFiles(tmp_path / "files"))
+    client = TestClient(app)
+    base = "/api/v1/knowledge"
+    payload = "# 条件\n\nBUDGET42 可计算期初余额。".encode()
+    created = client.post(
+        base + "/documents",
+        data={"requestId": str(uuid4())},
+        files={"file": ("预算.md", payload, "text/markdown")},
+    ).json()
+    source = tmp_path / "budget.md"
+    source.write_bytes(payload)
+    owner = uuid4()
+    job = repository.claim(owner)
+    parsed = parse_document(source, "markdown", UUID(created["id"]), uuid4())
+    chunks = make_chunks(parsed.blocks)
+    vectors = np.zeros((len(chunks), DIMENSIONS), dtype=np.float32)
+    vectors[:, 0] = 1
+    repository.publish(job["id"], owner, parsed, chunks, vectors)
+    version = client.get(base + "/documents/" + created["id"]).json()["active_parse_version"]
+    scope = {"documents": [{"document_id": created["id"], "parse_version": version}]}
+    search_vector = np.zeros(DIMENSIONS, dtype=np.float32)
+    search_vector[1] = 1
+    calls = []
+
+    def vectorize(query):
+        calls.append(query)
+        return search_vector
+
+    monkeypatch.setattr(api, "_vectorize", vectorize)
+    response = client.post(base + "/search", json={"query": " BUDGET42 ", "scope": scope})
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert calls == ["BUDGET42"]
+    hits = response.json()["items"]
+    assert hits and "BUDGET42" in hits[0]["quote"]
+    for hit in hits:
+        assert hit["document_id"] == created["id"]
+        assert hit["parse_version"] == version
+        response = client.get(
+            f"{base}/documents/{created['id']}/content",
+            params={"blockId": hit["block_id"], "parseVersion": version},
+        )
+        item = response.json()["items"][0]
+        assert item["text"][hit["start_offset"] : hit["end_offset"]] == hit["quote"]
+        assert item["locator"]["block"] == hit["locator"]["block"]
+    anchors = [{key: value for key, value in hit.items() if key != "display_name"} for hit in hits]
+    statuses = client.post(base + "/sources/status", json={"sources": anchors}).json()["items"]
+    assert [row["status"] for row in statuses] == ["available"] * len(hits)
+    assert client.post(
+        base + "/search", json={"query": "exampleNotFound", "scope": scope}
+    ).json() == {"items": []}
+    assert client.delete(base + "/documents/" + created["id"]).status_code == 200
+    stale = client.post(base + "/search", json={"query": "BUDGET42", "scope": scope})
+    assert stale.status_code == 404
+    assert calls == ["BUDGET42", "exampleNotFound"]
 
 
 def test_source_name_collision_reflects_rename_outside_requested_batch(repository, tmp_path):

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../demo_controller.dart';
@@ -5,7 +7,11 @@ import 'controller.dart';
 import 'learning_progress.dart';
 import 'learning_topics.dart';
 import 'organization_page.dart';
+import 'scope_dialog.dart';
+import 'source_answer.dart';
 import 'source_location.dart';
+import 'status_badge.dart';
+import 'upload_target.dart';
 import '../learning/page.dart';
 
 class LibraryPane extends StatefulWidget {
@@ -16,6 +22,9 @@ class LibraryPane extends StatefulWidget {
     this.audioCleanupPending = false,
     this.onRetryAudio,
     this.onResumeWholeDocument,
+    this.onAskAboutScope,
+    this.onStartWholeDocument,
+    this.showProgress = false,
     this.feedbackAudio,
   });
   final LibraryController controller;
@@ -23,6 +32,10 @@ class LibraryPane extends StatefulWidget {
   final bool audioCleanupPending;
   final VoidCallback? onRetryAudio;
   final ResumeWholeDocument? onResumeWholeDocument;
+  final Future<void> Function(Map<String, dynamic> scope)? onAskAboutScope;
+  final Future<void> Function(String documentId, String parseVersion)?
+  onStartWholeDocument;
+  final bool showProgress;
   final DemoController? feedbackAudio;
   @override
   State<LibraryPane> createState() => _LibraryPaneState();
@@ -31,6 +44,185 @@ class LibraryPane extends StatefulWidget {
 class _LibraryPaneState extends State<LibraryPane> {
   LibraryController get c => widget.controller;
   bool showCleanup = false;
+  bool _openingConversation = false;
+  bool _showSearch = false;
+  final _query = TextEditingController();
+  Map<String, dynamic>? _searchScope;
+  List<Map<String, dynamic>>? _hits;
+  int _searchRevision = 0;
+  bool _searching = false;
+  String? _searchError;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.showProgress) _openInitialProgress();
+  }
+
+  @override
+  void didUpdateWidget(LibraryPane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.showProgress && !oldWidget.showProgress) _openInitialProgress();
+  }
+
+  @override
+  void dispose() {
+    _query.dispose();
+    super.dispose();
+  }
+
+  Future<void> _selectSearchScope() async {
+    final scope = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (_) => ScopeDialog(library: c, documentsOnly: true),
+    );
+    if (!mounted || scope == null) return;
+    setState(() {
+      _searchRevision++;
+      _searchScope = scope;
+      _hits = null;
+      _searchError = null;
+      _searching = false;
+    });
+  }
+
+  Future<void> _search() async {
+    final scope = _searchScope;
+    final query = _query.text.trim();
+    if (scope == null || query.isEmpty || _searching) return;
+    final revision = ++_searchRevision;
+    setState(() {
+      _searching = true;
+      _hits = null;
+      _searchError = null;
+    });
+    try {
+      final result = await c.request(
+        'POST',
+        'search',
+        body: {'query': query, 'scope': scope},
+      );
+      if (!mounted || revision != _searchRevision) return;
+      setState(() => _hits = List<Map<String, dynamic>>.from(result['items']));
+    } on LibraryException catch (error) {
+      if (!mounted || revision != _searchRevision) return;
+      setState(() {
+        if (error.status == 404 || error.status == 409) {
+          _searchScope = null;
+          _searchError = '资料范围已失效，请重新选择';
+        } else {
+          _searchError = error.message;
+        }
+      });
+    } catch (_) {
+      if (!mounted || revision != _searchRevision) return;
+      setState(() => _searchError = '暂时无法检索原文，请重试');
+    } finally {
+      if (mounted && revision == _searchRevision) {
+        setState(() => _searching = false);
+      }
+    }
+  }
+
+  Future<void> _continueSearch() async {
+    final scope = _searchScope;
+    final ask = widget.onAskAboutScope;
+    if (scope == null || ask == null || _openingConversation) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('用当前范围继续提问？'),
+        content: ScopeSummary(library: c, scope: scope),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('确认范围'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    await _openConversation(() async {
+      try {
+        await c.request('POST', 'scopes/validate', body: scope);
+      } on LibraryException catch (error) {
+        if (mounted && (error.status == 404 || error.status == 409)) {
+          setState(() {
+            _searchRevision++;
+            _searchScope = null;
+            _searching = false;
+            _hits = null;
+            _searchError = '资料范围已失效，请重新选择';
+          });
+          return;
+        }
+        rethrow;
+      }
+      if (mounted) await ask(scope);
+    });
+  }
+
+  void _openInitialProgress() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.showProgress) unawaited(openLearningRecords());
+    });
+  }
+
+  Future<void> askAboutDocuments([Map<String, dynamic>? document]) async {
+    final ask = widget.onAskAboutScope;
+    if (ask == null || _openingConversation) return;
+    final scope = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (_) => ScopeDialog(library: c, document: document),
+    );
+    if (!mounted || scope == null) return;
+    await _openConversation(() => ask(scope));
+  }
+
+  Future<void> startWholeDocument(Map<String, dynamic> document) async {
+    final start = widget.onStartWholeDocument;
+    if (start == null || _openingConversation) return;
+    final documentId = document['id'] as String;
+    final version = document['active_parse_version'] as String;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        scrollable: true,
+        title: const Text('开始整份资料学习？'),
+        content: Text('《${document['display_name']}》'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('确认学习'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    await _openConversation(() => start(documentId, version));
+  }
+
+  Future<void> _openConversation(Future<void> Function() open) async {
+    setState(() => _openingConversation = true);
+    try {
+      await open();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(SnackBar(content: Text('无法打开会话：$error')));
+      }
+    } finally {
+      if (mounted) setState(() => _openingConversation = false);
+    }
+  }
 
   String stateName(dynamic value) =>
       const {
@@ -97,6 +289,9 @@ class _LibraryPaneState extends State<LibraryPane> {
         },
       ),
     );
+    if (mounted && c.documents.any((row) => row['status'] == 'ready')) {
+      unawaited(c.refreshLearningSummaries());
+    }
   }
 
   Future<void> openLearningTopics(Map<String, dynamic> document) =>
@@ -355,7 +550,7 @@ class _LibraryPaneState extends State<LibraryPane> {
         scrollable: true,
         title: const Text('删除资料？'),
         content: Text(
-          '“${document['display_name']}”将移出资料库，并清理文件和解析内容。正在处理的任务也会停止。'
+          '“${document['display_name']}”将移出知识库，并清理文件和解析内容。正在处理的任务也会停止。'
           '已确认或修改过的内容仍可在知识整理中查看。',
         ),
         actions: [
@@ -489,6 +684,7 @@ class _LibraryPaneState extends State<LibraryPane> {
   Widget panel(Widget child) {
     final colors = Theme.of(context).colorScheme;
     return Card(
+      semanticContainer: false,
       margin: EdgeInsets.zero,
       elevation: 0,
       color: colors.surface,
@@ -515,34 +711,18 @@ class _LibraryPaneState extends State<LibraryPane> {
       SizedBox(width: 82, child: status),
       const SizedBox(width: 12),
       Expanded(flex: 3, child: metadata),
-      SizedBox(width: 20, child: arrow),
+      SizedBox(width: 44, child: arrow),
     ],
   );
 
   Widget documentStatus(dynamic value) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final (background, foreground) = switch (value) {
-      'ready' => (colors.tertiaryContainer, colors.onTertiaryContainer),
-      'running' => (colors.primaryContainer, colors.onPrimaryContainer),
-      'failed' => (colors.errorContainer, colors.onErrorContainer),
-      _ => (colors.surfaceContainerHigh, colors.onSurfaceVariant),
+    final (tone, icon) = switch (value) {
+      'ready' => (LibraryStatusTone.success, Icons.check_circle_outline),
+      'running' => (LibraryStatusTone.working, Icons.sync),
+      'failed' => (LibraryStatusTone.error, Icons.error_outline),
+      _ => (LibraryStatusTone.neutral, Icons.schedule),
     };
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: background,
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-        child: Text(
-          stateName(value),
-          style: theme.textTheme.labelSmall?.copyWith(color: foreground),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-      ),
-    );
+    return LibraryStatusBadge(label: stateName(value), tone: tone, icon: icon);
   }
 
   Widget documentRow(Map<String, dynamic> document, {required bool tabular}) {
@@ -550,7 +730,7 @@ class _LibraryPaneState extends State<LibraryPane> {
     final colors = theme.colorScheme;
     final name = document['display_name'] as String;
     final originalName = document['original_name'] as String?;
-    final format = document['format'].toString().toUpperCase();
+    final format = (document['format'] as String? ?? '—').toUpperCase();
     final classifications = ['subject', 'course', 'topic']
         .map((key) => document[key])
         .whereType<String>()
@@ -568,7 +748,48 @@ class _LibraryPaneState extends State<LibraryPane> {
     final caption = theme.textTheme.bodySmall?.copyWith(
       color: colors.onSurfaceVariant,
     );
-    const arrow = Icon(Icons.chevron_right, size: 18);
+    final id = document['id'] as String;
+    final progress = document['status'] == 'ready'
+        ? c.learningSummaries[id]
+        : null;
+    final graded = progress?['graded_count'];
+    final phase = switch (progress?['phase']) {
+      'not_started' => '未开始',
+      'study' => '学习中',
+      'assessment' || 'completed' when graded is int => '已评阅 $graded / 5',
+      _ => '—',
+    };
+    final mark = progress?['mark'] as String?;
+    final failed = document['status'] == 'failed';
+    final failure = failed ? document['error'] as String? : null;
+    final actions = PopupMenuButton<String>(
+      tooltip: '资料操作',
+      icon: const Icon(Icons.more_horiz, size: 20),
+      onSelected: (action) async {
+        switch (action) {
+          case 'open':
+            await c.select(document);
+          case 'study':
+            await openLearningRecords(id);
+          case 'organize':
+            await openOrganization(id);
+          case 'retry':
+            await c.select(document);
+            if (mounted && c.selected?['id'] == id) await c.retryDocument();
+          case 'delete':
+            await confirmDelete(document);
+        }
+      },
+      itemBuilder: (_) => [
+        const PopupMenuItem(value: 'open', child: Text('查看资料')),
+        if (document['status'] == 'ready') ...[
+          const PopupMenuItem(value: 'study', child: Text('查看学习进度')),
+          const PopupMenuItem(value: 'organize', child: Text('知识整理')),
+        ],
+        if (failed) const PopupMenuItem(value: 'retry', child: Text('重试处理')),
+        const PopupMenuItem(value: 'delete', child: Text('删除资料')),
+      ],
+    );
     return ListTile(
       key: ValueKey(document['id']),
       dense: true,
@@ -596,26 +817,39 @@ class _LibraryPaneState extends State<LibraryPane> {
               Text(format, style: caption, overflow: TextOverflow.ellipsis),
               Align(
                 alignment: Alignment.centerLeft,
-                child: documentStatus(document['status']),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    documentStatus(document['status']),
+                    if (failure != null)
+                      Text(
+                        failure,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: caption,
+                      ),
+                  ],
+                ),
               ),
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    metadata,
+                    phase,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: caption,
                   ),
-                  Text(
-                    timestamp,
-                    style: caption,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
+                  if (mark != null)
+                    Text(
+                      mark,
+                      style: caption,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                 ],
               ),
-              arrow,
+              actions,
             )
           : title,
       subtitle: tabular
@@ -630,10 +864,12 @@ class _LibraryPaneState extends State<LibraryPane> {
                   documentStatus(document['status']),
                   Text('$format · $metadata', style: caption),
                   if (timestamp.isNotEmpty) Text(timestamp, style: caption),
+                  if (failure != null) Text(failure, style: caption),
+                  if (progress != null) Text(mark ?? phase, style: caption),
                 ],
               ),
             ),
-      trailing: tabular ? null : arrow,
+      trailing: tabular ? null : actions,
     );
   }
 
@@ -642,44 +878,61 @@ class _LibraryPaneState extends State<LibraryPane> {
     final hint = theme.textTheme.bodySmall?.copyWith(
       color: theme.colorScheme.onSurfaceVariant,
     );
-    final import = FilledButton.icon(
-      onPressed:
-          c.busy ||
-              c.pendingUpload != null ||
-              c.capabilities['status']?['database'] == false
-          ? null
-          : c.chooseAndUpload,
-      icon: const Icon(Icons.upload_file_outlined, size: 18),
-      label: Text(c.busy ? '操作中…' : '导入资料'),
-    );
-    final description = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text('上传资料', style: theme.textTheme.titleMedium),
-        const SizedBox(height: 4),
-        Text(
-          'PDF、DOCX、Markdown、HTML · 单文件最多 ${byteLimitLabel(c.maximumBytes)}',
-          style: hint,
-        ),
-      ],
-    );
+    final canUpload =
+        !c.busy &&
+        c.pendingUpload == null &&
+        c.capabilities['status']?['database'] != false;
+    final formats =
+        (c.capabilities['formats'] as List?)?.whereType<String>().toList() ??
+        const ['pdf', 'docx', 'markdown', 'html'];
+    final formatNames = formats
+        .map((name) => name == 'markdown' ? 'Markdown' : name.toUpperCase())
+        .join('、');
     return panel(
       Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 10,
         children: [
-          LayoutBuilder(
-            builder: (context, space) => space.maxWidth >= 480
-                ? Row(
-                    children: [
-                      Expanded(child: description),
-                      const SizedBox(width: 14),
-                      import,
-                    ],
-                  )
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [description, const SizedBox(height: 10), import],
+          Text('上传资料', style: theme.textTheme.titleMedium),
+          LibraryUploadTarget(
+            library: c,
+            enabled: canUpload,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                spacing: 6,
+                children: [
+                  Icon(
+                    Icons.cloud_upload_outlined,
+                    color: theme.colorScheme.primary,
                   ),
+                  Text(
+                    c.uploadName ??
+                        (libraryDesktopDrop ? '点击选择或拖放文件' : '选择本地文件'),
+                    textAlign: TextAlign.center,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleSmall,
+                  ),
+                  Text(
+                    '$formatNames · 单文件最多 ${byteLimitLabel(c.maximumBytes)}',
+                    textAlign: TextAlign.center,
+                    style: hint,
+                  ),
+                  if (c.busy && c.pendingUpload != null)
+                    Semantics(liveRegion: true, child: const Text('正在上传')),
+                  FilledButton.tonalIcon(
+                    onPressed: canUpload ? c.chooseAndUpload : null,
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(44, 44),
+                    ),
+                    icon: const Icon(Icons.upload_file_outlined, size: 18),
+                    label: const Text('导入资料'),
+                  ),
+                ],
+              ),
+            ),
           ),
           Wrap(
             crossAxisAlignment: WrapCrossAlignment.center,
@@ -732,7 +985,6 @@ class _LibraryPaneState extends State<LibraryPane> {
 
   List<Widget> listView({bool includeTools = false}) => [
     importPanel(),
-    if (includeTools) ...[const SizedBox(height: 16), toolsPanel()],
     const SizedBox(height: 16),
     panel(
       Column(
@@ -808,17 +1060,29 @@ class _LibraryPaneState extends State<LibraryPane> {
                               const Text('资料名称'),
                               const Text('格式'),
                               const Text('处理状态'),
-                              const Text('分类与时间'),
-                              const SizedBox.shrink(),
+                              const Text('学习进度'),
+                              const Text('操作'),
                             ),
                           ),
                         ),
                       ),
-                    for (final document in c.documents) ...[
-                      documentRow(document, tabular: tabular),
-                      if (document != c.documents.last)
-                        const Divider(height: 1),
-                    ],
+                    if (tabular && c.documents.length > 5)
+                      SizedBox(
+                        height: 320,
+                        child: ListView.separated(
+                          primary: false,
+                          itemCount: c.documents.length,
+                          itemBuilder: (_, index) =>
+                              documentRow(c.documents[index], tabular: true),
+                          separatorBuilder: (_, _) => const Divider(height: 1),
+                        ),
+                      )
+                    else
+                      for (final document in c.documents) ...[
+                        documentRow(document, tabular: tabular),
+                        if (document != c.documents.last)
+                          const Divider(height: 1),
+                      ],
                   ],
                 );
               },
@@ -844,33 +1108,149 @@ class _LibraryPaneState extends State<LibraryPane> {
         ],
       ),
     ),
+    if (includeTools) ...[const SizedBox(height: 16), toolsPanel()],
   ];
 
-  Widget searchPanel() => panel(
-    Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text('检索资料', style: Theme.of(context).textTheme.titleMedium),
-        const SizedBox(height: 12),
-        const TextField(
-          enabled: false,
-          decoration: InputDecoration(
-            hintText: '独立检索暂未开放',
-            prefixIcon: Icon(Icons.search_off_outlined, size: 20),
-            filled: true,
-            isDense: true,
-            border: OutlineInputBorder(),
+  Widget _originalSearchPanel() {
+    final theme = Theme.of(context);
+    final scope = _searchScope;
+    final hits = _hits;
+    return panel(
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 12,
+        children: [
+          Text('检索原文', style: theme.textTheme.titleMedium),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _query,
+                  maxLength: 512,
+                  textInputAction: TextInputAction.search,
+                  onChanged: (_) => setState(() {}),
+                  onSubmitted: (_) => _search(),
+                  decoration: const InputDecoration(
+                    hintText: '输入关键词或问题',
+                    counterText: '',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                onPressed:
+                    scope == null || _searching || _query.text.trim().isEmpty
+                    ? null
+                    : _search,
+                style: FilledButton.styleFrom(minimumSize: const Size(48, 44)),
+                child: const Text('检索'),
+              ),
+            ],
           ),
-        ),
-        const SizedBox(height: 10),
-        Text('可回到对话，选择资料后提问。', style: Theme.of(context).textTheme.bodySmall),
-      ],
-    ),
-  );
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: TextButton.icon(
+                  onPressed: _selectSearchScope,
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(44, 44),
+                    alignment: Alignment.centerLeft,
+                  ),
+                  icon: const Icon(Icons.filter_list),
+                  label: scope == null
+                      ? const Text('选择资料范围')
+                      : ScopeSummary(library: c, scope: scope),
+                ),
+              ),
+              if (scope != null)
+                IconButton(
+                  tooltip: '更换资料范围',
+                  onPressed: _selectSearchScope,
+                  icon: const Icon(Icons.edit_outlined),
+                ),
+            ],
+          ),
+          if (_searching)
+            Semantics(liveRegion: true, child: const Text('正在检索原文'))
+          else if (_searchError case final message?)
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                message,
+                style: TextStyle(color: theme.colorScheme.error),
+              ),
+            )
+          else if (hits == null)
+            Text(
+              scope == null ? '先选资料，再输入关键词或问题。' : '输入关键词或问题，查找原文片段。',
+              style: theme.textTheme.bodySmall,
+            )
+          else if (hits.isEmpty)
+            Semantics(liveRegion: true, child: const Text('没有找到匹配的原文'))
+          else ...[
+            Text('${hits.length} 条命中', style: theme.textTheme.bodySmall),
+            for (final (index, hit) in hits.indexed)
+              Container(
+                key: ValueKey((hit['block_id'], hit['parse_version'])),
+                decoration: BoxDecoration(
+                  border: index == 0
+                      ? null
+                      : Border(
+                          top: BorderSide(
+                            color: theme.colorScheme.outlineVariant,
+                          ),
+                        ),
+                ),
+                padding: const EdgeInsets.only(top: 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      hit['display_name'] as String,
+                      style: theme.textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      hit['quote'] as String,
+                      maxLines: 5,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    SourceReferences(
+                      library: c,
+                      sources: [hit],
+                      actionLabel: '查看原文',
+                    ),
+                  ],
+                ),
+              ),
+          ],
+          if (widget.onAskAboutScope != null)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: FilledButton.tonalIcon(
+                onPressed: _openingConversation
+                    ? null
+                    : scope == null
+                    ? () => askAboutDocuments()
+                    : _continueSearch,
+                icon: const Icon(Icons.chat_bubble_outline, size: 18),
+                label: const Text('到会话中问资料'),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 
   List<Widget> details() {
     final document = c.selected!, body = c.content;
+    final ready =
+        document['status'] == 'ready' &&
+        document['active_parse_version'] is String;
     return [
       Align(
         alignment: Alignment.centerLeft,
@@ -884,8 +1264,17 @@ class _LibraryPaneState extends State<LibraryPane> {
         document['display_name'],
         style: Theme.of(context).textTheme.titleLarge,
       ),
-      Text(
-        '${stateName(document['status'])} · ${classification(document['subject'])} / ${classification(document['course'])} / ${classification(document['topic'])}',
+      const SizedBox(height: 6),
+      Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        runSpacing: 4,
+        children: [
+          documentStatus(document['status']),
+          Text(
+            '${classification(document['subject'])} / ${classification(document['course'])} / ${classification(document['topic'])}',
+          ),
+        ],
       ),
       if (document['status'] == 'running')
         Text(
@@ -896,6 +1285,34 @@ class _LibraryPaneState extends State<LibraryPane> {
           document['error'],
           style: TextStyle(color: Theme.of(context).colorScheme.error),
         ),
+      if (ready &&
+          (widget.onAskAboutScope != null ||
+              widget.onStartWholeDocument != null)) ...[
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          children: [
+            if (widget.onAskAboutScope != null)
+              FilledButton.tonalIcon(
+                onPressed: _openingConversation
+                    ? null
+                    : () => askAboutDocuments(document),
+                icon: const Icon(Icons.chat_bubble_outline, size: 19),
+                label: const Text('到会话中问资料'),
+              ),
+            if (widget.onStartWholeDocument != null)
+              OutlinedButton.icon(
+                onPressed: _openingConversation
+                    ? null
+                    : () => startWholeDocument(document),
+                icon: const Icon(Icons.school_outlined, size: 19),
+                label: const Text('带我学习'),
+              ),
+          ],
+        ),
+      ],
+      const SizedBox(height: 8),
       Wrap(
         spacing: 8,
         children: [
@@ -933,7 +1350,9 @@ class _LibraryPaneState extends State<LibraryPane> {
         ],
       ),
       if (body != null) ...[
-        Text(body['quality'] == 'partial' ? '部分解析 · 请核对以下限制' : '正文已解析'),
+        const Divider(height: 28),
+        Text('原文', style: Theme.of(context).textTheme.titleMedium),
+        if (body['quality'] == 'partial') const Text('部分解析 · 请核对以下限制'),
         for (final warning in body['warnings'] ?? [])
           Padding(
             padding: const EdgeInsets.only(top: 4),
@@ -1042,7 +1461,7 @@ class _LibraryPaneState extends State<LibraryPane> {
                       ),
                       if (!showCleanup && c.selected == null)
                         Text(
-                          '按课程查阅和整理资料',
+                          '${c.total} 份资料',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: theme.colorScheme.onSurfaceVariant,
                           ),
@@ -1086,17 +1505,14 @@ class _LibraryPaneState extends State<LibraryPane> {
               flex: 2,
               child: ListView(
                 key: const PageStorageKey('library-list'),
-                children: [...notices(), ...listView()],
+                children: [...notices(), ...listView(includeTools: true)],
               ),
             ),
             const SizedBox(width: 16),
             Expanded(
               child: ListView(
-                children: [
-                  searchPanel(),
-                  const SizedBox(height: 16),
-                  toolsPanel(),
-                ],
+                key: const PageStorageKey('library-search'),
+                children: [_originalSearchPanel()],
               ),
             ),
           ],
@@ -1121,6 +1537,43 @@ class _LibraryPaneState extends State<LibraryPane> {
                     c.selected == null &&
                     !showCleanup) {
                   return wideOverview();
+                }
+                if (c.selected == null && !showCleanup) {
+                  return Column(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                        child: SegmentedButton<bool>(
+                          expandedInsets: EdgeInsets.zero,
+                          style: SegmentedButton.styleFrom(
+                            minimumSize: const Size(0, 44),
+                          ),
+                          segments: const [
+                            ButtonSegment(value: false, label: Text('资料')),
+                            ButtonSegment(
+                              value: true,
+                              label: Text('检索原文', maxLines: 1),
+                            ),
+                          ],
+                          showSelectedIcon: false,
+                          selected: {_showSearch},
+                          onSelectionChanged: (values) =>
+                              setState(() => _showSearch = values.single),
+                        ),
+                      ),
+                      Expanded(
+                        child: ListView(
+                          key: PageStorageKey(
+                            _showSearch ? 'library-search' : 'library-list',
+                          ),
+                          padding: const EdgeInsets.all(16),
+                          children: _showSearch
+                              ? [_originalSearchPanel()]
+                              : [...notices(), ...listView(includeTools: true)],
+                        ),
+                      ),
+                    ],
+                  );
                 }
                 final split =
                     constraints.maxWidth >= 900 &&
@@ -1165,9 +1618,9 @@ class _LibraryPaneState extends State<LibraryPane> {
                     if (showCleanup) ...[
                       TextButton(
                         onPressed: () => setState(() => showCleanup = false),
-                        child: const Text('返回资料库'),
+                        child: const Text('返回知识库'),
                       ),
-                      const Text('这些资料已移出资料库，无法预览或检索。'),
+                      const Text('这些资料已移出知识库，无法预览或检索。'),
                       if (c.deletions.isEmpty) const Text('没有待清理资料。'),
                       Wrap(
                         children: [
@@ -1199,12 +1652,7 @@ class _LibraryPaneState extends State<LibraryPane> {
                           ),
                         ),
                     ] else if (c.selected != null)
-                      ...details()
-                    else ...[
-                      ...listView(includeTools: true),
-                      const SizedBox(height: 16),
-                      searchPanel(),
-                    ],
+                      ...details(),
                   ],
                 );
               },

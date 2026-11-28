@@ -21,7 +21,7 @@ from app.realtime import HEADER
 
 
 def test_scoped_chat_can_ask_for_clarification_without_calling_a_tool():
-    app = create_app(Settings(_env_file=None, agent_scoped_qa_enabled=True))
+    app = create_app(Settings(_env_file=None))
 
     class Repository:
         def validate_scope(self, scope):
@@ -55,6 +55,73 @@ def test_scoped_chat_can_ask_for_clarification_without_calling_a_tool():
     assert result.json()["citations"] == []
 
 
+def test_deepseek_sdk_encodes_tool_roundtrip_without_contacting_a_provider(monkeypatch):
+    import httpx2 as httpx
+    from openai import AsyncOpenAI
+
+    from app.agent_harness import provider
+
+    settings = Settings(_env_file=None, deepseek_api_key="test-text", mimo_api_key="test-voice")
+    seen = []
+
+    def respond(request):
+        assert request.url.host == "api.deepseek.com"
+        assert request.headers["authorization"] == "Bearer test-text"
+        body = json.loads(request.content)
+        assert body["model"] == settings.deepseek_model
+        assert body["thinking"] == {"type": "disabled"}
+        seen.append(body)
+        if len(seen) == 1:
+            assert {tool["function"]["name"] for tool in body["tools"]} == {
+                "search_material",
+                "read_source",
+            }
+            message = _calls(_tool("lookup", "search_material", query="复核规则"))
+            finish = "tool_calls"
+        else:
+            assert body["response_format"] == {"type": "json_object"}
+            assert "tools" not in body
+            assert body["messages"][-2]["tool_calls"][0]["id"] == "lookup"
+            assert body["messages"][-1]["tool_call_id"] == "lookup"
+            message = _response({"status": "insufficient_evidence"})
+            finish = "stop"
+        return httpx.Response(
+            200,
+            json={
+                "id": "test",
+                "object": "chat.completion",
+                "created": 1,
+                "model": settings.deepseek_model,
+                "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+            },
+        )
+
+    def local_sdk(**options):
+        return AsyncOpenAI(
+            **options, http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        )
+
+    monkeypatch.setattr(provider, "AsyncOpenAI", local_sdk)
+    agent = provider.DeepSeekAgent(settings)
+
+    async def run():
+        messages = [{"role": "user", "content": "查询资料并返回 JSON"}]
+        call = await agent.complete(messages, allow_tools=True, timeout=10)
+        reply = await agent.complete(
+            [
+                *messages,
+                call,
+                {"role": "tool", "tool_call_id": "lookup", "content": '{"evidence":[]}'},
+            ],
+            allow_tools=False,
+            timeout=10,
+        )
+        assert json.loads(reply["content"])["status"] == "insufficient_evidence"
+
+    asyncio.run(run())
+    assert len(seen) == 2
+
+
 def _response(data):
     return {"role": "assistant", "content": json.dumps(data, ensure_ascii=False)}
 
@@ -80,7 +147,7 @@ def _calls(*tools):
     ],
 )
 def test_forced_close_rejects_extra_tools_or_invalid_final_response(final, error):
-    app = create_app(Settings(_env_file=None, agent_scoped_qa_enabled=True))
+    app = create_app(Settings(_env_file=None))
 
     class Repository:
         def validate_scope(self, scope):
@@ -114,7 +181,7 @@ def test_forced_close_rejects_extra_tools_or_invalid_final_response(final, error
 
 
 def test_explicit_material_only_excludes_model_supplement():
-    app = create_app(Settings(_env_file=None, agent_scoped_qa_enabled=True))
+    app = create_app(Settings(_env_file=None))
 
     class Repository:
         def validate_scope(self, scope):
@@ -143,7 +210,7 @@ def test_explicit_material_only_excludes_model_supplement():
 
 
 def test_one_tool_per_reply_leaves_fifth_model_request_for_close():
-    app = create_app(Settings(_env_file=None, agent_scoped_qa_enabled=True))
+    app = create_app(Settings(_env_file=None))
     decisions = []
 
     class Repository:
@@ -176,7 +243,7 @@ def test_one_tool_per_reply_leaves_fifth_model_request_for_close():
 
 
 def test_cancel_during_final_scope_check_stops_http_publication(monkeypatch):
-    app = create_app(Settings(_env_file=None, agent_scoped_qa_enabled=True))
+    app = create_app(Settings(_env_file=None))
     conversation, turn = uuid4(), uuid4()
     before_delivery = Event()
     checks = 0
@@ -214,7 +281,7 @@ def test_cancel_during_final_scope_check_stops_http_publication(monkeypatch):
 
 @pytest.mark.parametrize("identities", [("",), ("duplicate", "duplicate")])
 def test_bad_tool_call_id_terminates_before_issuing_a_receipt(identities):
-    app = create_app(Settings(_env_file=None, agent_scoped_qa_enabled=True))
+    app = create_app(Settings(_env_file=None))
 
     class Repository:
         def validate_scope(self, scope):
@@ -250,7 +317,7 @@ def test_turn_deadline_includes_final_scope_check(monkeypatch):
     assert runtime.TURN_SECONDS == 90
     monkeypatch.setattr(runtime, "TURN_SECONDS", 0.5)
     monkeypatch.setattr(runtime, "VERIFY_SECONDS", 0.1)
-    app = create_app(Settings(_env_file=None, agent_scoped_qa_enabled=True))
+    app = create_app(Settings(_env_file=None))
     checks = 0
 
     class Provider:
@@ -283,7 +350,7 @@ def test_turn_deadline_includes_final_scope_check(monkeypatch):
 
 
 def test_rewrite_and_source_read_with_real_material_cannot_execute_fifth_call(repository, tmp_path):
-    settings = Settings(_env_file=None, agent_scoped_qa_enabled=True)
+    settings = Settings(_env_file=None)
     app = create_app(settings)
     current = KnowledgeService(repository, KnowledgeFiles(tmp_path))
     app.state.knowledge_service = current
@@ -303,7 +370,6 @@ def test_rewrite_and_source_read_with_real_material_cannot_execute_fifth_call(re
                 if item["role"] == "tool":
                     receipts[item["tool_call_id"]] = json.loads(item["content"])
             if not receipts:
-                settings.agent_scoped_qa_enabled = False
                 return _calls(_tool("first", "search_material", query="SUMIF"))
             if len(receipts) == 1:
                 assert allow_tools
@@ -336,12 +402,6 @@ def test_rewrite_and_source_read_with_real_material_cannot_execute_fifth_call(re
 
     app.state.harness_provider = Provider()
 
-    async def legacy(body):
-        return {
-            "choices": [{"message": {"content": '{"claims":[],"insufficient":true,"general":""}'}}]
-        }
-
-    app.state.mimo.call = legacy
     with TestClient(app) as client:
         documents = []
         for path in (files / "excel-conditional-sum.md", files / "spreadsheet-archive.md"):
@@ -376,12 +436,13 @@ def test_rewrite_and_source_read_with_real_material_cannot_execute_fifth_call(re
         assert citation["document_id"] == documents[0]["document_id"]
         assert citation["parse_version"] == documents[0]["parse_version"]
         assert citation["locator"]["paragraph"] == 2
-        old = client.post("/api/v1/chat/respond", json={**query, "turn_id": str(uuid4())})
-        assert old.is_success and "answer_status" not in old.json()
+        receipts.clear()
+        again = client.post("/api/v1/chat/respond", json={**query, "turn_id": str(uuid4())})
+        assert again.is_success and again.json()["answer_status"] == "answered"
 
 
 def test_history_proof_preserves_only_bound_exact_completed_exchanges():
-    app = create_app(Settings(_env_file=None, agent_scoped_qa_enabled=True))
+    app = create_app(Settings(_env_file=None))
 
     class Repository:
         def validate_scope(self, scope):
@@ -422,6 +483,23 @@ def test_history_proof_preserves_only_bound_exact_completed_exchanges():
         assert client.post(
             "/api/v1/chat/respond", json={**next_body, "conversation_id": str(uuid4())}
         ).is_success
+        assert work[-1]["history"] == []
+        legacy = {
+            **body,
+            "turn_id": str(uuid4()),
+            "history": [
+                {"role": "user", "content": pair["question"]},
+                {"role": "assistant", "content": pair["answer"]},
+            ],
+        }
+        assert client.post("/api/v1/chat/respond", json=legacy).is_success
+        assert work[-1]["history"] == [{"question": pair["question"], "answer": pair["answer"]}]
+        assert client.post(
+            "/api/v1/chat/respond", json={**legacy, "conversation_id": str(uuid4())}
+        ).is_success
+        assert work[-1]["history"] == []
+        legacy["history"][-1]["content"] = "伪造的旧版回答"
+        assert client.post("/api/v1/chat/respond", json=legacy).is_success
         assert work[-1]["history"] == []
         changed = {**document, "parse_version": str(uuid4())}
         assert client.post(
@@ -503,9 +581,11 @@ def test_desktop_question_dictation_uses_asr_only_and_rejects_changed_question(m
     assert asynchronous == ["asr"]
 
 
-def test_study_only_uses_harness_and_does_not_change_learning_record(repository, monkeypatch):
+def test_material_followup_during_learning_uses_harness_without_changing_record(
+    repository, monkeypatch
+):
     scope = _document(repository, [(None, "按周复核数据汇总。")])
-    app = create_app(Settings(_env_file=None, agent_study_qa_enabled=True))
+    app = create_app(Settings(_env_file=None))
     app.state.knowledge_service = SimpleNamespace(repository=repository)
     work = []
 
@@ -514,10 +594,10 @@ def test_study_only_uses_harness_and_does_not_change_learning_record(repository,
             work.append(json.loads(messages[1]["content"]))
             return _response({"status": "clarification", "question": "你指的是哪项内容？"})
 
-    async def summary(*args):
+    async def summary(*args, **kwargs):
         return {"text": "讲解按周复核。"}
 
-    async def plan(*args):
+    async def plan(*args, **kwargs):
         return {"readings": [], "text": "阅读复核规则。"}, []
 
     monkeypatch.setattr("app.learning.whole_document.summarize", summary)
@@ -526,15 +606,19 @@ def test_study_only_uses_harness_and_does_not_change_learning_record(repository,
     with TestClient(app) as client:
         record = _start(client, scope, rules_version="2.8")
         params = {"text": "那个规则是什么？", "conversation_id": str(uuid4())}
-        _act(client, record, "document-ask", expect=409, **params)
-        assert work == []
+        reply = _act(client, record, "document-ask", **params)
+        assert reply["message"]["answer_status"] == "clarification"
+        assert reply["record"] == record
+        assert reply["message"].get("history_proof")
         record = _act(client, record, "document-summary")["record"]
+        reply = _act(client, record, "document-ask", **params)
+        assert reply["record"] == record
         record = _act(client, record, "document-plan")["record"]
         reply = _act(client, record, "document-ask", **params)
         assert reply["message"]["answer_status"] == "clarification"
         assert reply["record"] == record
         assert client.get(f"/api/v1/learning/records/{record['id']}").json() == record
-        assert len(work) == 1
+        assert len(work) == 3
         assert work[0]["step"] == "study_question"
         assert work[0]["history"] == []
         assert work[0]["user_question"] == params["text"]

@@ -9,7 +9,11 @@
     this.probeFrames++;
     const core = this.model.getModel();
     const values: Record<string, unknown> = {};
-    for (const name of ['ParamMouthOpenY', 'ParamEyeLOpen', 'ParamEyeROpen', 'ParamBreath']) {
+    for (const name of [
+      'ParamMouthOpenY', 'ParamEyeLOpen', 'ParamEyeROpen', 'ParamBreath',
+      'AngleX', 'AngleY', 'AngleZ', 'PositionX', 'PositionY', 'PositionZ',
+      'ParamAngleX', 'ParamAngleZ', 'ParamBodyAngleX', 'Param_Angle_Rotation89'
+    ]) {
       const index = core.getParameterIndex(CubismFramework.getIdManager().getId(name));
       const value = core.getParameterValueByIndex(index);
       const range = this.probeRanges[name] ?? {min: value, max: value};

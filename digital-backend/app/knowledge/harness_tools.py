@@ -157,6 +157,13 @@ class MaterialTools:
                 raise
             if error.code == "DOCUMENT_NOT_FOUND":
                 raise DemoError("SCOPE_INVALID", "所选资料已失效，请重新选择", 409) from None
+            if error.code == "KNOWLEDGE_VECTOR_UNAVAILABLE":
+                message = (
+                    "本机向量暂不可用，可在检索设置切换到关键词检索后重试"
+                    if self.locked_mode
+                    else "本机向量暂不可用，请改用 keyword 搜索"
+                )
+                raise DemoError("TOOL_UNAVAILABLE", message, 503, True) from None
             if error.code == "KNOWLEDGE_TIMEOUT":
                 raise DemoError("TOOL_TIMEOUT", "查证工具超时", 504, True) from None
             raise DemoError("TOOL_UNAVAILABLE", "查证工具暂不可用", 503, True) from None

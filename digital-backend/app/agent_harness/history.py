@@ -2,6 +2,7 @@
 
 import base64
 import json
+from collections import OrderedDict
 from hashlib import sha256
 from hmac import compare_digest, digest
 from uuid import UUID
@@ -29,6 +30,37 @@ def _binding(conversation_id, scope, learning_id):
         for item in scope["documents"]
     )
     return [str(UUID(str(conversation_id))), documents, str(learning_id or "")]
+
+
+class DeliveredProofs:
+    """Recover issued proofs for clients that send only ordinary chat history."""
+
+    def __init__(self, key):
+        self.key = key
+        self.proofs = OrderedDict()
+
+    def _id(self, conversation_id, scope, question, answer):
+        binding = _binding(conversation_id, scope, None)
+        return digest(self.key, _encode([binding, question, answer]), sha256)
+
+    def remember(self, conversation_id, scope, question, result):
+        if proof := result.get("history_proof"):
+            identity = self._id(conversation_id, scope, question.strip(), result["assistant_text"])
+            self.proofs[identity] = proof
+            self.proofs.move_to_end(identity)
+            if len(self.proofs) > 1024:
+                self.proofs.popitem(last=False)
+
+    def recover(self, conversation_id, scope, messages):
+        pairs = []
+        for user, reply in zip(messages, messages[1:]):
+            if user.role != "user" or reply.role != "assistant":
+                continue
+            question, answer = user.content.strip(), reply.content
+            proof = self.proofs.get(self._id(conversation_id, scope, question, answer))
+            if proof:
+                pairs.append(HistoryPair(question=question, answer=answer, proof=proof))
+        return pairs[-3:]
 
 
 def _signature(key, binding, question, answer, body):

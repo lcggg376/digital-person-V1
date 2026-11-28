@@ -93,10 +93,8 @@ async def realtime(socket: WebSocket):
     seen = set()
     output, incoming = asyncio.Queue(maxsize=8), asyncio.Queue(maxsize=64)
     context = None
-    scope = None
     learning = None
     dictation = None
-    agent_enabled = False
     scope_token = None
     registry = socket.app.state.qa_registry
     sentence_cues = False
@@ -211,7 +209,7 @@ async def realtime(socket: WebSocket):
             },
         )
 
-    async def answer(audio, captured, captured_learning, captured_dictation, use_agent):
+    async def answer(audio, captured, captured_learning, captured_dictation):
         nonlocal phase, scope_token
         captured_turn, captured_scope = captured.turn_id, captured.scope
         harness = None
@@ -229,10 +227,11 @@ async def realtime(socket: WebSocket):
                     registry.unregister(scope_token)
                     scope_token = None
                 return
-            if use_agent:
-                harness = Turn.start(
-                    captured_turn, captured.conversation_id, captured.harness_history
+            if captured_scope is not None and captured_learning is None:
+                pairs = captured.harness_history or socket.app.state.delivered_proofs.recover(
+                    captured.conversation_id, captured_scope, captured.history
                 )
+                harness = Turn.start(captured_turn, captured.conversation_id, pairs)
             if captured_learning is not None and _LEARNING_EXIT.fullmatch(text.strip()):
                 phase = "idle"
                 await emit("learning.exit_requested", {"text": text})
@@ -263,10 +262,8 @@ async def realtime(socket: WebSocket):
                     captured.history,
                     captured_scope,
                     captured.retrieval_mode,
-                    captured_turn,
-                    **(
-                        {"harness": harness, "locked_mode": captured.mode_locked} if harness else {}
-                    ),
+                    harness=harness,
+                    locked_mode=captured.mode_locked,
                 )
                 if harness is not None:
                     verify = partial(
@@ -283,6 +280,8 @@ async def realtime(socket: WebSocket):
                     operation_id=captured_turn,
                     text=text,
                     expected_scope=captured_scope,
+                    conversation_id=captured.conversation_id,
+                    harness_history=[pair.model_dump() for pair in captured.harness_history],
                 )
                 if isinstance(learning_result, StudyReply):
                     harness, verify = learning_result.turn, learning_result.verify
@@ -294,6 +293,8 @@ async def realtime(socket: WebSocket):
                 payload.update(result)
             if captured_learning is not None:
                 payload["learning_record"] = jsonable_encoder(learning_result["record"])
+                payload["user_text"] = text
+                payload["turn_id"] = str(captured_turn)
             if harness is None:
                 await emit("llm.done", payload)
             else:
@@ -304,6 +305,10 @@ async def realtime(socket: WebSocket):
                         deadline=harness.deadline,
                         verify=verify,
                     )
+            if captured_scope is not None and captured_learning is None:
+                socket.app.state.delivered_proofs.remember(
+                    captured.conversation_id, captured_scope, text, result
+                )
             if sentence_cues:
                 audio, cues = await render_speech(socket.app.state.mimo, answer_text)
             else:
@@ -382,9 +387,7 @@ async def realtime(socket: WebSocket):
                         await emit("vad.speech_end", {"valid": True})
                         await emit("turn.input_committed")
                         await emit("capture.pause")
-                        worker = asyncio.create_task(
-                            answer(audio, context, learning, dictation, agent_enabled)
-                        )
+                        worker = asyncio.create_task(answer(audio, context, learning, dictation))
                         if scope_token is not None:
                             scope_token.task = worker
                     continue
@@ -514,13 +517,6 @@ async def realtime(socket: WebSocket):
                         await dictation.validate(socket, validated.scope)
                     detector = socket.app.state.voice_factory()
                     context = validated
-                    scope = validated.scope
-                    agent_enabled = (
-                        scope is not None
-                        and learning is None
-                        and dictation is None
-                        and socket.app.state.settings.agent_scoped_qa_enabled
-                    )
                     phase, binary_seq = "capture", 0
                     await emit("capture.resume")
                 elif requested_turn != turn:

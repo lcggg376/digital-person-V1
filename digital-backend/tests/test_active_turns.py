@@ -53,7 +53,7 @@ def test_deleting_scope_during_http_generation_rejects_late_result(monkeypatch, 
         entered = asyncio.Event()
         cancelled = asyncio.Event()
 
-        async def delayed_answer(*args):
+        async def delayed_answer(*args, **kwargs):
             entered.set()
             try:
                 await asyncio.Future()
@@ -106,12 +106,15 @@ def test_failed_deletion_does_not_cancel_an_active_scoped_answer(monkeypatch):
         document, version = uuid4(), uuid4()
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def delayed_answer(*args):
+        async def delayed_answer(*args, **kwargs):
             entered.set()
             await release.wait()
             return {"assistant_text": "有效回答", "citations": []}
 
         class Repository:
+            def validate_scope(self, scope):
+                return scope
+
             def delete(self, identity):
                 raise DemoError("DELETE_FAILED", "删除失败", 503, True)
 
@@ -156,7 +159,7 @@ def test_cancel_while_scoped_result_waits_for_publication_lock(monkeypatch):
 
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def delayed_answer(*args):
+        async def delayed_answer(*args, **kwargs):
             entered.set()
             await release.wait()
             return {"assistant_text": "旧回答", "citations": []}
@@ -267,7 +270,7 @@ def test_deletion_during_voice_scope_validation_never_starts_capture(monkeypatch
     entered, release = threading.Event(), threading.Event()
     started = []
 
-    async def validate(_socket, scope):
+    async def validate(_socket, scope, *, deadline=None):
         entered.set()
         await asyncio.to_thread(release.wait, 3)
         return object(), scope
@@ -318,10 +321,10 @@ def test_deletion_during_voice_generation_cancels_answer(monkeypatch):
     entered = threading.Event()
     cancelled = threading.Event()
 
-    async def validate(_socket, scope):
+    async def validate(_socket, scope, *, deadline=None):
         return object(), scope
 
-    async def answer(*args):
+    async def answer(*args, **kwargs):
         entered.set()
         try:
             await asyncio.Future()
@@ -387,10 +390,10 @@ def test_user_cancels_scoped_voice_while_answer_is_pending(monkeypatch, stage):
     document, version, conversation, turn = (str(uuid4()) for _ in range(4))
     entered, cancelled = threading.Event(), threading.Event()
 
-    async def validate(_socket, scope):
+    async def validate(_socket, scope, *, deadline=None):
         return object(), scope
 
-    async def answer(*args):
+    async def answer(*args, **kwargs):
         # Stage models two different points in the shared answer pipeline.
         assert stage in {"retrieval", "generation"}
         entered.set()
@@ -444,10 +447,10 @@ def test_other_client_deletes_source_after_answer_before_audio(monkeypatch):
     document, version, conversation, turn = (str(uuid4()) for _ in range(4))
     synthesizing, cancelled = threading.Event(), threading.Event()
 
-    async def validate(_socket, scope):
+    async def validate(_socket, scope, *, deadline=None):
         return object(), scope
 
-    async def answer(*args):
+    async def answer(*args, **kwargs):
         return {"assistant_text": "保留的答案", "speech_text": "保留的答案", "citations": []}
 
     async def transcribe(_audio):

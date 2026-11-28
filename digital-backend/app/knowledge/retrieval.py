@@ -15,7 +15,9 @@ from app.knowledge.sources import source_locators, source_statuses
 _RRF_K = 60
 
 
-def search_hybrid(repository, query, vector, scope, *, mode="hybrid", limit=12):
+def search_hybrid(
+    repository, query, vector, scope, *, mode="hybrid", limit=12, similarity_floor=None
+):
     if mode not in {"vector", "keyword", "hybrid"} or not 1 <= limit <= 100:
         raise KnowledgeError("INVALID_SEARCH", "检索方式或结果数量无效", 422)
     encoded = None
@@ -75,10 +77,12 @@ def search_hybrid(repository, query, vector, scope, *, mode="hybrid", limit=12):
         args = [MODEL_ID, MODEL_REVISION, allowed]
         rankings = []
         if encoded is not None:
+            floor = "" if similarity_floor is None else " WHERE embedding<=>%s::vector <= %s"
+            floor_args = [] if similarity_floor is None else [encoded, 1 - similarity_floor]
             rows = connection.execute(
                 f"WITH scoped AS ({scoped}) SELECT id, 1-(embedding<=>%s::vector) AS score "
-                "FROM scoped ORDER BY embedding<=>%s::vector, id LIMIT %s",
-                [*args, encoded, encoded, candidate_limit],
+                f"FROM scoped{floor} ORDER BY embedding<=>%s::vector, id LIMIT %s",
+                [*args, encoded, *floor_args, encoded, candidate_limit],
             ).fetchall()
             rankings.append(rows)
         if mode != "vector" and terms:

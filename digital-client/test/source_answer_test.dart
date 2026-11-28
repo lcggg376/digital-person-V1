@@ -239,11 +239,12 @@ void main() {
       library.dispose();
     },
   );
-  testWidgets('avatar recent answer renders saved PDF location and deletion', (
-    tester,
-  ) async {
+  testWidgets('mobile opens the PDF source on demand', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.reset);
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
           const MethodChannel('com.llfbandit.record/messages'),
@@ -326,21 +327,39 @@ void main() {
     final recent = find.byKey(const ValueKey('current-answer'));
     expect(recent, findsOneWidget);
     expect(
+      find.descendant(of: recent, matching: find.textContaining('第 12 页')),
+      findsNothing,
+    );
+    await tester.tap(find.byTooltip('查看全文'));
+    await tester.pump();
+    expect(
       find.descendant(
-        of: recent,
-        matching: find.textContaining('第 12 页 解析文本块 4'),
+        of: find.byType(SourceAnswer),
+        matching: find.textContaining('第 12 页'),
       ),
       findsOneWidget,
     );
+    expect(find.textContaining('第 3 段'), findsNothing);
+    expect(find.byType(BottomSheet), findsNothing);
+
+    await tester.tap(find.text('出处'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final sheet = find.byType(BottomSheet);
+    expect(sheet, findsOneWidget);
     expect(
-      find.descendant(of: recent, matching: find.textContaining('第 3 段')),
+      find.descendant(of: sheet, matching: find.text('第 12 页')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: sheet, matching: find.textContaining('第 3 段')),
       findsNothing,
     );
     deleted = true;
     await tester.pump(const Duration(seconds: 5));
     await tester.pump();
     expect(
-      find.descendant(of: recent, matching: find.textContaining('来源已删除')),
+      find.descendant(of: sheet, matching: find.text('来源已删除')),
       findsOneWidget,
     );
     await tester.pumpWidget(const SizedBox.shrink());
@@ -410,16 +429,14 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.textContaining('《新名字.pdf》 第 12 页 解析文本块 4'), findsOneWidget);
+    expect(find.textContaining('《新名字.pdf》 第 12 页'), findsOneWidget);
     expect(find.textContaining('第 3 段'), findsNothing);
+    expect(find.textContaining('解析文本块'), findsNothing);
     expect(find.textContaining('来源已删除'), findsOneWidget);
     deleted = true;
     await tester.pump(const Duration(seconds: 5));
     await tester.pump();
-    expect(
-      find.textContaining('《新名字.pdf》 第 12 页 解析文本块 4 · 来源已删除'),
-      findsOneWidget,
-    );
+    expect(find.textContaining('《新名字.pdf》 第 12 页 · 来源已删除'), findsOneWidget);
     expect(find.textContaining('正文块 1 · 来源已删除'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     final requestsAtDispose = requests;

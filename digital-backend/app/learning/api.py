@@ -67,6 +67,9 @@ class PlanInput(Input):
 class WholeDocumentInput(Input):
     scope: Scope
     rules_version: Literal["1", "2.8"] = "1"
+    round_id: UUID | None = Field(
+        default=None, deprecated=True, description="旧客户端兼容字段，已忽略"
+    )
 
 
 class Confirmation(Input):
@@ -102,9 +105,9 @@ async def learning_service_for(request):
         if getattr(state, "learning_service", None) is None:
             state.learning_service = LearningService(
                 LearningStore(current.repository),
-                state.mimo,
+                state.text_model,
                 state.qa_registry,
-                grader=DeepSeekGrader(state.mimo.settings),
+                grader=DeepSeekGrader(state.settings),
                 harness_state=state,
             )
     return state.learning_service
@@ -151,9 +154,18 @@ async def records(
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=20, ge=1, le=100),
     workflow: Literal["guided", "whole_document"] = "guided",
+    rules_version: Literal["1", "2.8"] | None = None,
+    recent: bool = False,
 ):
     service = await learning_service_for(request)
-    values = {"document_id": document_id, "offset": offset, "limit": limit, "workflow": workflow}
+    values = {
+        "document_id": document_id,
+        "offset": offset,
+        "limit": limit,
+        "workflow": workflow,
+        "rules_version": rules_version,
+        "recent": recent,
+    }
     if chapter_id is not None or "chapter_id" in request.query_params:
         values["chapter_id"] = chapter_id
     return await service.records(**values)
@@ -163,7 +175,8 @@ async def records(
 async def open_whole_document(values: WholeDocumentInput, request: Request):
     service = await learning_service_for(request)
     return await service.open_whole_document(
-        values.scope.model_dump(mode="json"), rules_version=values.rules_version
+        values.scope.model_dump(mode="json"),
+        rules_version=values.rules_version,
     )
 
 

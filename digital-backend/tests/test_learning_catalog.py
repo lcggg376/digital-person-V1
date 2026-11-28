@@ -66,6 +66,10 @@ def save_round(
                 {
                     "id": identity,
                     "topic_id": item_topic["id"],
+                    "topic": item_topic["name"],
+                    "type": "概念",
+                    "number": len(questions) + 1,
+                    "type_order": len(questions) + 1,
                     "text": "怎么补齐资料？",
                     "sources": [{**anchor, "quote": quote}],
                 }
@@ -90,7 +94,14 @@ def save_round(
                 source["document_id"],
                 source["parse_version"],
                 status,
-                Jsonb({"assessment": {"questions": questions, "results": results}}),
+                Jsonb(
+                    {
+                        "phase": "results" if status == "finished" else "types",
+                        "assessment": {"questions": questions, "results": results},
+                    }
+                    if questions
+                    else {"phase": "summary"}
+                ),
                 version,
             ],
         ).fetchone()
@@ -222,6 +233,46 @@ def test_mastery_is_per_document_and_progress_ignores_prototype_rounds(repositor
                 [Jsonb({"review": {"text": "回读客户沟通流程", "sources": []}}), completed],
             )
         assert not get_progress()["can_resume"]
+        opened = client.post(
+            f"{BASE}/whole-documents",
+            json={
+                "scope": {"documents": [source]},
+                "rules_version": "2.8",
+                "round_id": str(uuid4()),
+            },
+        )
+        assert opened.status_code == 200, opened.text
+        assert opened.json()["record"]["id"] == completed
+        assert get_progress()["record_id"] == completed and get_progress()["mark"] == "部分掌握"
+        # Older installations can already have several rounds. Keep their history accessible.
+        legacy_round = save_round(repository, source, [], status="active")
+        reopened = client.post(
+            f"{BASE}/whole-documents",
+            json={"scope": {"documents": [source]}, "rules_version": "2.8"},
+        )
+        assert reopened.json()["record"]["id"] == get_progress()["record_id"] == legacy_round
+        assert client.get(f"{BASE}/records/{completed}?history=true").json()["state"]["review"]
+        assert (
+            client.patch(
+                f"{BASE}/progress/{doc}/mastery",
+                json={
+                    "mark": "部分掌握",
+                    "record_id": legacy_round,
+                },
+            ).status_code
+            == 409
+        )
+        assert (
+            client.patch(
+                f"{BASE}/progress/{doc}/mastery",
+                json={
+                    "mark": "部分掌握",
+                    "record_id": completed,
+                },
+            ).status_code
+            == 200
+        )
+        assert client.delete(f"{BASE}/records/{legacy_round}").status_code == 204
         assert client.delete(f"{BASE}/records/{completed}").status_code == 204
         assert get_progress()["mark"] == "部分掌握"
         assert get_progress()["phase"] == "not_started"

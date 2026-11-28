@@ -42,8 +42,8 @@ def test_scoped_http_uses_shared_answer_and_preserves_citations(monkeypatch):
     scope = {"documents": [{"document_id": document, "parse_version": version}]}
     received = []
 
-    async def answer(mimo, repo, question, history, requested_scope, retrieval_mode, *, turn_id):
-        received.append((repo, question, requested_scope, retrieval_mode, turn_id))
+    async def answer(provider, key, repo, question, requested_scope, turn, *, mode, locked):
+        received.append((repo, question, requested_scope, mode, turn.turn_id))
         return {
             "assistant_text": "结论（《讲义》第 1 页第 1 段）",
             "speech_text": "结论",
@@ -51,7 +51,7 @@ def test_scoped_http_uses_shared_answer_and_preserves_citations(monkeypatch):
             "segments": [],
         }
 
-    monkeypatch.setattr("app.knowledge.answer.answer", answer)
+    monkeypatch.setattr("app.agent_harness.runtime.answer", answer)
     body = {
         "conversation_id": str(uuid4()),
         "turn_id": str(uuid4()),
@@ -102,8 +102,8 @@ def test_voice_and_text_share_scope_and_speech_omits_citation(monkeypatch):
         spoken.append(text)
         return audio
 
-    async def answer(mimo, repo, question, history, scope, retrieval_mode, *, turn_id):
-        calls.append((question, scope, retrieval_mode, turn_id))
+    async def answer(provider, key, repo, question, scope, turn, *, mode, locked):
+        calls.append((question, scope, mode, turn.turn_id))
         return {
             "assistant_text": "结论（《讲义》第 1 页第 1 段）",
             "speech_text": "结论",
@@ -113,7 +113,7 @@ def test_voice_and_text_share_scope_and_speech_omits_citation(monkeypatch):
 
     app.state.mimo.transcribe = transcribe
     app.state.mimo.synthesize = synthesize
-    monkeypatch.setattr("app.knowledge.answer.answer", answer)
+    monkeypatch.setattr("app.agent_harness.runtime.answer", answer)
     document, version, conversation, turn = (str(uuid4()) for _ in range(4))
     scope = {"documents": [{"document_id": document, "parse_version": version}]}
     with TestClient(app) as client, client.websocket_connect("/api/v1/realtime") as socket:

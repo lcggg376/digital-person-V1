@@ -105,7 +105,7 @@ def test_ordinary_chat_remains_available_when_local_queue_is_full(monkeypatch):
         async def chat(question, history):
             return "普通回答"
 
-        app.state.mimo.chat = chat
+        app.state.text_model.chat = chat
         body = {
             "conversation_id": str(uuid4()),
             "turn_id": str(uuid4()),

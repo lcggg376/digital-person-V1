@@ -18,8 +18,28 @@ def test_voice_dispatches_learning_action_and_speaks_its_returned_text(monkeypat
     record_id = uuid4()
 
     class Service:
-        async def react_to_text(self, record_id, revision, operation_id, text, *, expected_scope):
-            calls.append((record_id, revision, operation_id, text, expected_scope))
+        async def react_to_text(
+            self,
+            record_id,
+            revision,
+            operation_id,
+            text,
+            *,
+            expected_scope,
+            conversation_id,
+            harness_history,
+        ):
+            calls.append(
+                (
+                    record_id,
+                    revision,
+                    operation_id,
+                    text,
+                    expected_scope,
+                    conversation_id,
+                    harness_history,
+                )
+            )
             return {
                 "record": {
                     "id": record_id,
@@ -95,6 +115,8 @@ def test_voice_dispatches_learning_action_and_speaks_its_returned_text(monkeypat
         result = socket.receive_json()
         assert result["event"] == "llm.done"
         assert result["payload"]["text"] == "公式 $a+b=c$"
+        assert result["payload"]["user_text"] == "第2阶段我学完了"
+        assert result["payload"]["turn_id"] == turn
         assert result["payload"]["learning_record"]["revision"] == 4
         assert result["payload"]["learning_record"]["id"] == str(record_id)
         assert result["payload"]["learning_record"]["updated_at"] == "2026-11-23T00:00:00+00:00"
@@ -107,7 +129,9 @@ def test_voice_dispatches_learning_action_and_speaks_its_returned_text(monkeypat
         assert error["event"] == "turn.error"
         assert error["payload"]["code"] == "LEARNING_NOT_FOUND"
     normalized_scope = {"documents": [{**scope["documents"][0], "chapter_id": None}]}
-    assert calls == [(record_id, 3, UUID(turn), "第2阶段我学完了", normalized_scope)]
+    assert calls == [
+        (record_id, 3, UUID(turn), "第2阶段我学完了", normalized_scope, UUID(conversation), [])
+    ]
     assert spoken == ["公式请看屏幕。"]
 
 
@@ -127,7 +151,7 @@ def test_explicit_voice_instruction_opens_learning_without_normal_chat(monkeypat
     app = create_app(Settings(_env_file=None))
     app.state.voice_factory = Endpoint
     monkeypatch.setattr(app.state.mimo, "transcribe", transcribe)
-    monkeypatch.setattr(app.state.mimo, "chat", unexpected_chat)
+    monkeypatch.setattr(app.state.text_model, "chat", unexpected_chat)
     conversation, turn = str(uuid4()), str(uuid4())
     with TestClient(app) as client, client.websocket_connect("/api/v1/realtime") as socket:
         socket.send_json(command("session.init", conversation, capabilities=["guided_learning"]))

@@ -12,15 +12,17 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.formparsers import MultiPartException
 
+from app.knowledge.answer import _run_local, _vectorize
 from app.knowledge.files import KnowledgeFiles
 from app.knowledge.limits import LIMITS
 from app.knowledge.organization_store import OrganizationStore
 from app.knowledge.parsing import validate_docx
 from app.knowledge.repository import KnowledgeError, KnowledgeRepository, project_connection
+from app.knowledge.retrieval import search_hybrid
 from app.knowledge.sources import SourceAnchor, source_statuses
 
 router = APIRouter(prefix="/api/v1/knowledge", tags=["knowledge"])
@@ -323,6 +325,55 @@ def source_status(query: SourceStatusQuery | ExactSourceStatusQuery, current=Dep
 @router.post("/scopes/validate")
 def validate_scope(scope: Scope, current=Depends(service)):
     return current.repository.validate_scope(scope.model_dump())
+
+
+class OriginalTextSearch(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    query: str = Field(min_length=1, max_length=512)
+    scope: Scope
+
+    @field_validator("query")
+    @classmethod
+    def validate_query(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Invalid query")
+        value.encode("utf-8")
+        return value
+
+
+def _search_original_text(repository, query, scope):
+    repository.validate_scope(scope)
+    vector = _vectorize(query)
+    rows = search_hybrid(repository, query, vector, scope, similarity_floor=0.65)
+    fields = ("document_id", "parse_version", "block_id", "locator", "display_name", "start_offset")
+    items, seen = [], set()
+    for row in rows:
+        identity = row["document_id"], row["parse_version"], row["block_id"]
+        if identity in seen:
+            continue
+        seen.add(identity)
+        quote = row["text"][:650]
+        items.append(
+            {
+                **{key: row[key] for key in fields},
+                "end_offset": row["start_offset"] + len(quote),
+                "quote": quote,
+            }
+        )
+        if len(items) == 12:
+            break
+    return {"items": items}
+
+
+@router.post("/search")
+async def search_original_text(query: OriginalTextSearch, current=Depends(service)):
+    return await _run_local(
+        _search_original_text,
+        current.repository,
+        query.query,
+        query.scope.model_dump(),
+        local_timeout=20,
+    )
 
 
 @router.get("/documents/{identity}/chapters")
