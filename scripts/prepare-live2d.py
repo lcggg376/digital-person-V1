@@ -1,4 +1,4 @@
-"""Local patch of pinned plugin; apply parameter overrides after motion/physics."""
+"""Prepare the pinned runtime with local avatar rendering and lip-sync fixes."""
 
 import hashlib
 import tarfile
@@ -48,6 +48,36 @@ replace(
     "    this._model.setParameterValueById(id, value);",
 )
 replace(
+    web,
+    "    this._updateScheduler.onLateUpdate(this._model, deltaTimeSeconds);",
+    "    // Mouth opening drives the rig's cheek, lip and tongue physics.\n"
+    "    const mouthOpen = this.demoParameters.get('ParamMouthOpenY');\n"
+    "    if (mouthOpen !== undefined) {\n"
+    "      const mouthId = CubismFramework.getIdManager().getId('ParamMouthOpenY');\n"
+    "      this._model.setParameterValueById(mouthId, mouthOpen);\n"
+    "    }\n"
+    "    this._updateScheduler.onLateUpdate(this._model, deltaTimeSeconds);",
+)
+replace(
+    PLUGIN / "web_runtime/vendor/framework/src/model/cubismusermodel.ts",
+    "    this._renderer.initialize(this._model, maskBufferCount);",
+    "    // Cubism packs 36 mask groups on one texture or 32 per texture when using several.\n"
+    "    // Reserving too few lays independent masks over one another.\n"
+    "    const countMaskGroups = (masks: Int32Array[]): number => {\n"
+    "      const groups = new Set<string>();\n"
+    "      for (const mask of masks) {\n"
+    "        if (mask.length > 0) groups.add(Array.from(mask).sort((a, b) => a - b).join(','));\n"
+    "      }\n"
+    "      return groups.size;\n"
+    "    };\n"
+    "    const groups = Math.max(\n"
+    "      countMaskGroups(this._model.getDrawableMasks()),\n"
+    "      countMaskGroups(this._model.getOffscreenMasks())\n"
+    "    );\n"
+    "    const requiredTextures = groups <= 36 && maskBufferCount <= 1 ? 1 : Math.ceil(groups / 32);\n"
+    "    this._renderer.initialize(this._model, Math.max(maskBufferCount, requiredTextures));",
+)
+replace(
     PLUGIN / "web_runtime/src/runtime.ts",
     "      if (model.getModel().getCanvasWidth() > 1.0 && this.canvas.width < this.canvas.height) {\n"
     "        model.getModelMatrix().setWidth(2.0);\n"
@@ -55,13 +85,37 @@ replace(
     "      } else {\n"
     "        projection.scale(this.canvas.height / this.canvas.width, 1.0);\n"
     "      }",
-    "      const aspect = this.canvas.width / this.canvas.height;\n"
-    "      const modelAspect = model.getModel().getCanvasWidth() / model.getModel().getCanvasHeight();\n"
-    "      model.getModelMatrix().setHeight(1.88 * Math.min(1.0, aspect / modelAspect));\n"
-    "      projection.scale(1.0 / aspect, 1.0);",
+    "      const {width, height} = this.canvas;\n"
+    "      if (this.companionPortrait) {\n"
+    "        // Full neutral render at 720px: hair starts at y=91, shoes end at y=666.\n"
+    "        // The half-height frame ends at their midpoint and meets the caption.\n"
+    "        const visible = (666 - 91) / 2;\n"
+    "        const lowerEdge = (91 + visible) / 720;\n"
+    "        // The upper-half silhouette is 218px wide. Leave room for idle motion.\n"
+    "        const fit = Math.min(height * 720 / (visible + 22), width * 720 / 251);\n"
+    "        model.getModelMatrix().setHeight(1.88);\n"
+    "        projection.scale(fit / width, fit / height);\n"
+    "        projection.translateY((fit / height) * (2 * lowerEdge - 1) - 1);\n"
+    "      } else {\n"
+    "        const aspect = width / height;\n"
+    "        const modelAspect = model.getModel().getCanvasWidth() / model.getModel().getCanvasHeight();\n"
+    "        model.getModelMatrix().setHeight(1.88 * Math.min(1.0, aspect / modelAspect));\n"
+    "        projection.scale(1.0 / aspect, 1.0);\n"
+    "      }",
 )
 native = PLUGIN / "android/src/main/cpp/Live2DModel.cpp"
 runtime = PLUGIN / "web_runtime/src/runtime.ts"
+replace(
+    runtime,
+    "  private renderedFrames = 0;",
+    "  private renderedFrames = 0;\n  private companionPortrait = false;",
+)
+replace(
+    runtime,
+    "    const generation = ++this.loadGeneration;",
+    "    const generation = ++this.loadGeneration;\n"
+    "    this.companionPortrait = modelFileName === 'avatar.model3.json';",
+)
 replace(
     runtime,
     "  public constructor(",

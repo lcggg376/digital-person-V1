@@ -33,6 +33,7 @@ class LibraryController extends ChangeNotifier {
         final value = jsonDecode(saved);
         if (value['version'] != 1) throw const FormatException('查询记录版本无法识别');
         pendingUpload = value['upload'];
+        if (pendingUpload != null) uploadName = value['uploadName'] as String?;
         pendingDeletions.addAll(List<String>.from(value['deletions'] ?? []));
       }
     } catch (_) {
@@ -46,8 +47,10 @@ class LibraryController extends ChangeNotifier {
   final LibraryPendingStorage storage;
   Map<String, dynamic> capabilities = {}, filters = {};
   List<Map<String, dynamic>> documents = [], deletions = [];
+  Map<String, Map<String, dynamic>> learningSummaries = {};
   Map<String, dynamic>? selected, content;
   String? pendingUpload;
+  String? uploadName;
   final pendingDeletions = <String>{};
   String error = '', storageError = '';
   int total = 0, offset = 0, cleanupTotal = 0, cleanupOffset = 0;
@@ -58,7 +61,9 @@ class LibraryController extends ChangeNotifier {
       _active = false,
       _storageReadable = true;
   Timer? _poll;
-  int _selectionRevision = 0, _contentRevision = 0;
+  int _selectionRevision = 0,
+      _contentRevision = 0,
+      _learningSummaryRevision = 0;
   int get maximumBytes =>
       capabilities['limits']?['file_bytes'] ?? 20 * 1024 * 1024;
   void changed() {
@@ -72,6 +77,7 @@ class LibraryController extends ChangeNotifier {
         jsonEncode({
           'version': 1,
           'upload': pendingUpload,
+          if (uploadName != null) 'uploadName': uploadName,
           'deletions': pendingDeletions.toList(),
         }),
       );
@@ -81,16 +87,19 @@ class LibraryController extends ChangeNotifier {
     }
   }
 
-  Uri uri(String route, [Map<String, dynamic>? query]) =>
-      Uri.parse(
-        '${api.replaceFirst(RegExp(r'/$'), '')}/api/v1/knowledge/$route',
-      ).replace(
+  Uri uri(
+    String route, [
+    Map<String, dynamic>? query,
+    String area = 'knowledge',
+  ]) => Uri.parse('${api.replaceFirst(RegExp(r'/$'), '')}/api/v1/$area/$route')
+      .replace(
         queryParameters: query?.map(
           (key, value) => MapEntry(key, value.toString()),
         ),
       );
   Future<Map<String, dynamic>> _decode(http.StreamedResponse response) async {
     final data = await http.Response.fromStream(response);
+    if (data.statusCode == 204) return {};
     Map<String, dynamic> value;
     try {
       value = jsonDecode(utf8.decode(data.bodyBytes)) as Map<String, dynamic>;
@@ -110,8 +119,21 @@ class LibraryController extends ChangeNotifier {
     String route, {
     Map<String, dynamic>? body,
     Map<String, dynamic>? query,
-  }) async {
-    final req = http.Request(method, uri(route, query));
+  }) => _request(method, uri(route, query), body);
+
+  Future<Map<String, dynamic>> learningRequest(
+    String method,
+    String route, {
+    Map<String, dynamic>? body,
+    Map<String, dynamic>? query,
+  }) => _request(method, uri(route, query, 'learning'), body);
+
+  Future<Map<String, dynamic>> _request(
+    String method,
+    Uri address,
+    Map<String, dynamic>? body,
+  ) async {
+    final req = http.Request(method, address);
     if (body != null) {
       req.headers['content-type'] = 'application/json';
       req.body = jsonEncode(body);
@@ -175,12 +197,36 @@ class LibraryController extends ChangeNotifier {
       deletions = List<Map<String, dynamic>>.from(cleanup['items']);
       cleanupTotal = cleanup['total'];
       if (selected != null) await _refreshSelected();
+      if (!quiet && documents.any((row) => row['status'] == 'ready')) {
+        unawaited(refreshLearningSummaries());
+      }
     } catch (e) {
       error = '$e';
     } finally {
       loading = false;
       _refreshing = false;
       changed();
+    }
+  }
+
+  Future<void> refreshLearningSummaries() async {
+    final revision = ++_learningSummaryRevision;
+    try {
+      final result = await learningRequest(
+        'GET',
+        'progress',
+        query: {'limit': 100},
+      );
+      if (_closed || revision != _learningSummaryRevision) return;
+      learningSummaries = {
+        for (final item
+            in (result['items'] as List).whereType<Map<String, dynamic>>())
+          if (item['document_id'] is String)
+            item['document_id'] as String: item,
+      };
+      changed();
+    } catch (_) {
+      // The progress summary is supplemental to the document list.
     }
   }
 
@@ -271,7 +317,9 @@ class LibraryController extends ChangeNotifier {
       if (pendingUpload != null && !resume)
         throw const LibraryException('请先查询上次上传结果，避免重复提交', 409);
       pendingUpload ??= const Uuid().v4();
+      uploadName = file.name;
       _savePending();
+      changed();
       final req = http.MultipartRequest('POST', uri('documents'))
         ..fields['requestId'] = pendingUpload!
         ..files.add(
@@ -284,12 +332,14 @@ class LibraryController extends ChangeNotifier {
       } catch (e) {
         if (e is LibraryException && [400, 413, 422].contains(e.status)) {
           pendingUpload = null;
+          uploadName = null;
           _savePending();
           rethrow;
         }
         throw LibraryException('上传结果未确认，可查询结果或重试同次上传：$e', 503);
       }
       pendingUpload = null;
+      uploadName = null;
       _savePending();
       offset = 0;
       await refresh();
@@ -299,11 +349,13 @@ class LibraryController extends ChangeNotifier {
     if (pendingUpload == null) return;
     await request('GET', 'imports/$pendingUpload');
     pendingUpload = null;
+    uploadName = null;
     _savePending();
     await refresh();
   }).then((_) {});
   void endUploadQuery() {
     pendingUpload = null;
+    uploadName = null;
     _savePending();
     changed();
   }

@@ -2,6 +2,16 @@ CREATE TABLE IF NOT EXISTS knowledge_schema (
     singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), version INTEGER NOT NULL
 );
 INSERT INTO knowledge_schema(singleton,version) VALUES(TRUE,1) ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS runtime_turn_diagnostics (
+    turn_id UUID PRIMARY KEY, operation_id UUID, conversation_id UUID,
+    mode TEXT NOT NULL CHECK (mode IN ('material', 'study')),
+    started_at TIMESTAMPTZ NOT NULL, status TEXT NOT NULL, elapsed_ms INTEGER NOT NULL,
+    steps JSONB NOT NULL, tool_calls INTEGER NOT NULL, tool_finished INTEGER NOT NULL,
+    tool_failures INTEGER NOT NULL, model_calls INTEGER NOT NULL, usage_calls INTEGER NOT NULL,
+    input_tokens BIGINT NOT NULL, output_tokens BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS runtime_turn_diagnostics_recent
+    ON runtime_turn_diagnostics(started_at DESC, turn_id);
 CREATE TABLE IF NOT EXISTS documents (
     id UUID PRIMARY KEY, original_name TEXT NOT NULL, display_name TEXT NOT NULL,
     format TEXT NOT NULL CHECK (format IN ('pdf','docx','markdown','html')),
@@ -24,6 +34,13 @@ CREATE TABLE IF NOT EXISTS ingestion_jobs (
     UNIQUE(document_id,generation)
 );
 CREATE INDEX IF NOT EXISTS ingestion_jobs_queue ON ingestion_jobs(created_at) WHERE status='queued';
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS stage_started_at TIMESTAMPTZ;
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS stage_ms JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS block_count INTEGER;
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS chunk_count INTEGER;
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS warning_count INTEGER;
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS warnings JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS diagnostic_code TEXT;
 CREATE TABLE IF NOT EXISTS import_requests (
     request_id UUID PRIMARY KEY, sha256 TEXT NOT NULL, format TEXT NOT NULL,
     document_id UUID NOT NULL REFERENCES documents(id), job_id UUID NOT NULL REFERENCES ingestion_jobs(id)
@@ -147,8 +164,16 @@ CREATE TABLE IF NOT EXISTS learning_records (
             AND document_name IS NOT NULL AND (chapter_id IS NULL)=(chapter_name IS NULL))
     )
 );
-CREATE UNIQUE INDEX IF NOT EXISTS learning_active_document
-    ON learning_records(document_id) WHERE status='active' AND chapter_id IS NULL;
+ALTER TABLE learning_records ADD COLUMN IF NOT EXISTS workflow TEXT NOT NULL DEFAULT 'guided'
+    CHECK (workflow IN ('guided','whole_document'));
+ALTER TABLE learning_records ADD COLUMN IF NOT EXISTS rules_version TEXT NOT NULL DEFAULT '1'
+    CHECK (rules_version IN ('1','2.8'));
+CREATE UNIQUE INDEX IF NOT EXISTS learning_active_legacy_document_rules
+    ON learning_records(document_id,workflow,rules_version)
+    WHERE status='active' AND chapter_id IS NULL AND rules_version='1';
+DROP INDEX IF EXISTS learning_active_document_rules;
+DROP INDEX IF EXISTS learning_active_document_workflow;
+DROP INDEX IF EXISTS learning_active_document;
 CREATE UNIQUE INDEX IF NOT EXISTS learning_active_chapter
     ON learning_records(document_id,chapter_id) WHERE status='active' AND chapter_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS learning_history
@@ -159,4 +184,18 @@ CREATE TABLE IF NOT EXISTS learning_operations (
     record_id UUID NOT NULL REFERENCES learning_records(id),
     operation_id UUID NOT NULL,
     PRIMARY KEY (record_id,operation_id)
+);
+ALTER TABLE learning_operations ADD COLUMN IF NOT EXISTS request_hash TEXT;
+
+CREATE TABLE IF NOT EXISTS learning_topics (
+    id UUID PRIMARY KEY,
+    document_id UUID NOT NULL REFERENCES documents(id),
+    name TEXT NOT NULL CHECK (char_length(btrim(name)) BETWEEN 1 AND 120),
+    enabled BOOLEAN NOT NULL DEFAULT TRUE
+);
+CREATE INDEX IF NOT EXISTS learning_topics_by_document ON learning_topics(document_id,id);
+
+CREATE TABLE IF NOT EXISTS learning_mastery (
+    document_id UUID PRIMARY KEY REFERENCES documents(id),
+    mark TEXT NOT NULL CHECK (mark IN ('已掌握','部分掌握','未掌握'))
 );

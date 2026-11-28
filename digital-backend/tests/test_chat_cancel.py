@@ -12,7 +12,7 @@ from app.main import create_app
 
 def test_cancel_waits_for_cleanup_and_releases_only_its_own_turn():
     async def scenario():
-        app = create_app(Settings(_env_file=None, mimo_api_key="test-only"))
+        app = create_app(Settings(_env_file=None, deepseek_api_key="test-only"))
         first_entered, first_cancelled, release_cleanup = (
             asyncio.Event(),
             asyncio.Event(),
@@ -36,7 +36,7 @@ def test_cancel_waits_for_cleanup_and_releases_only_its_own_turn():
                 await release_second.wait()
             return httpx.Response(200, json={"choices": [{"message": {"content": "reply"}}]})
 
-        app.state.mimo.transport = httpx.MockTransport(upstream)
+        app.state.text_model.transport = httpx.MockTransport(upstream)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
@@ -79,13 +79,13 @@ def test_cancel_waits_for_cleanup_and_releases_only_its_own_turn():
 
 def test_cancel_before_respond_prevents_late_upstream_call():
     calls = []
-    app = create_app(Settings(_env_file=None, mimo_api_key="test-only"))
+    app = create_app(Settings(_env_file=None, deepseek_api_key="test-only"))
 
     def upstream(request):
         calls.append(request)
         return httpx.Response(200, json={"choices": [{"message": {"content": "reply"}}]})
 
-    app.state.mimo.transport = httpx.MockTransport(upstream)
+    app.state.text_model.transport = httpx.MockTransport(upstream)
     body = question()
     identity = {key: body[key] for key in ("conversation_id", "turn_id")}
     with TestClient(app) as client:
@@ -101,8 +101,8 @@ def test_cancel_before_respond_prevents_late_upstream_call():
 
 
 def test_cancel_markers_retain_only_the_most_recent_1024_turns():
-    app = create_app(Settings(_env_file=None, mimo_api_key="test-only"))
-    app.state.mimo.transport = httpx.MockTransport(
+    app = create_app(Settings(_env_file=None, deepseek_api_key="test-only"))
+    app.state.text_model.transport = httpx.MockTransport(
         lambda request: httpx.Response(200, json={"choices": [{"message": {"content": "reply"}}]})
     )
     first = question()

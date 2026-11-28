@@ -11,6 +11,60 @@ LibraryPendingStorage pendingStorage() => LibraryPendingStorage(
       web.window.localStorage.setItem('xiaoqi.knowledge.pending.v1', value),
 );
 
+Future<SelectedDocument> _readFile(web.File file, int maximumBytes) async {
+  if (file.size > maximumBytes) {
+    throw StateError('文件超过 ${(maximumBytes / 1024 / 1024).floor()} MiB 限制');
+  }
+  final buffer = await file.arrayBuffer().toDart;
+  return SelectedDocument(file.name, buffer.toDart.asUint8List());
+}
+
+void Function() listenForFileDrops({
+  required bool Function(int, int) inside,
+  required bool Function() enabled,
+  required int Function() maximumBytes,
+  required void Function(bool) hover,
+  required void Function(Future<SelectedDocument>) receive,
+}) {
+  final drag = ((web.DragEvent event) {
+    final data = event.dataTransfer;
+    if (data == null ||
+        !data.types.toDart.any((value) => value.toDart == 'Files')) {
+      return;
+    }
+    final hit = inside(event.clientX, event.clientY);
+    hover(hit && enabled());
+    if (!hit) return;
+    event.preventDefault();
+    data.dropEffect = enabled() ? 'copy' : 'none';
+  }).toJS;
+  final leave = ((web.DragEvent event) => hover(false)).toJS;
+  final drop = ((web.DragEvent event) {
+    hover(false);
+    final files = event.dataTransfer?.files;
+    if (files == null ||
+        files.length == 0 ||
+        !inside(event.clientX, event.clientY))
+      return;
+    event.preventDefault();
+    if (!enabled()) return;
+    if (files.length != 1) {
+      receive(Future.error(StateError('每次请选择一份资料')));
+      return;
+    }
+    if (files.item(0) case final file?)
+      receive(_readFile(file, maximumBytes()));
+  }).toJS;
+  web.document.addEventListener('dragover', drag);
+  web.document.addEventListener('dragleave', leave);
+  web.document.addEventListener('drop', drop);
+  return () {
+    web.document.removeEventListener('dragover', drag);
+    web.document.removeEventListener('dragleave', leave);
+    web.document.removeEventListener('drop', drop);
+  };
+}
+
 Future<SelectedDocument?> pickDocument(int maximumBytes) async {
   final input = web.HTMLInputElement()
     ..type = 'file'
@@ -28,14 +82,7 @@ Future<SelectedDocument?> pickDocument(int maximumBytes) async {
             result.complete(null);
             return;
           }
-          if (file.size > maximumBytes)
-            throw StateError(
-              '文件超过 ${(maximumBytes / 1024 / 1024).floor()} MiB 限制',
-            );
-          final buffer = await file.arrayBuffer().toDart;
-          result.complete(
-            SelectedDocument(file.name, buffer.toDart.asUint8List()),
-          );
+          result.complete(await _readFile(file, maximumBytes));
         } catch (e, stack) {
           result.completeError(e, stack);
         }

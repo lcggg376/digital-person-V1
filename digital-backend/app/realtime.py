@@ -5,12 +5,22 @@ import json
 import re
 import struct
 from contextlib import suppress
+from dataclasses import dataclass
+from functools import partial
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 
-from app.demo import ChatInput, DemoError, answer_turn, parse_answer_scope, validate_answer_scope
+from app.agent_harness.runtime import Turn, timeout_error
+from app.demo import (
+    ChatInput,
+    DemoError,
+    answer_turn,
+    log_knowledge_delivery,
+    parse_answer_scope,
+    validate_answer_scope,
+)
 from app.speech import render_speech
 
 router = APIRouter()
@@ -23,6 +33,50 @@ def command_uuid(value):
     if not isinstance(value, str):
         raise ValueError("UUID fields must be strings")
     return UUID(value)
+
+
+@dataclass(frozen=True)
+class Dictation:
+    record_id: UUID
+    question_id: UUID
+    revision: int
+
+    @classmethod
+    def parse(cls, data):
+        if (
+            not isinstance(data, dict)
+            or set(data) != {"record_id", "question_id", "revision"}
+            or type(data["revision"]) is not int
+            or data["revision"] < 0
+        ):
+            raise ValueError()
+        return cls(
+            command_uuid(data["record_id"]), command_uuid(data["question_id"]), data["revision"]
+        )
+
+    async def validate(self, socket, scope):
+        from app.learning.api import learning_service_for
+
+        service = await learning_service_for(socket)
+        record = await service.record(self.record_id)
+        if not record["source_available"]:
+            raise DemoError("SCOPE_INVALID", "原资料已失效，请重新选择", 409)
+        documents = scope["documents"] if scope else []
+        if len(documents) != 1 or any(
+            str(documents[0].get(field)) != str(record.get(field))
+            for field in ("document_id", "parse_version", "chapter_id")
+        ):
+            raise DemoError("SCOPE_INVALID", "当前资料与考核记录不一致", 409)
+        state = record["state"]
+        current = (state.get("assessment") or {}).get("current_question") or {}
+        if (
+            record.get("rules_version") != "2.8"
+            or record.get("status") != "active"
+            or record["revision"] != self.revision
+            or state.get("phase") != "question"
+            or str(current.get("id")) != str(self.question_id)
+        ):
+            raise DemoError("LEARNING_CONFLICT", "当前题目已更新，请重新打开题卡", 409, True)
 
 
 @router.websocket("/api/v1/realtime")
@@ -38,18 +92,19 @@ async def realtime(socket: WebSocket):
     input_seq = output_seq = binary_seq = 0
     seen = set()
     output, incoming = asyncio.Queue(maxsize=8), asyncio.Queue(maxsize=64)
-    context = []
-    scope = None
-    retrieval_mode = "hybrid"
+    context = None
     learning = None
+    dictation = None
     scope_token = None
     registry = socket.app.state.qa_registry
     sentence_cues = False
     guided_learning = False
+    assessment_dictation = False
 
-    async def emit(event, payload=None):
+    async def emit(event, payload=None, *, verify=None, deadline=None):
         nonlocal output_seq
         output_seq += 1
+        receipt = asyncio.get_running_loop().create_future() if verify is not None else None
         await asyncio.wait_for(
             output.put(
                 (
@@ -63,21 +118,31 @@ async def realtime(socket: WebSocket):
                         "seq": output_seq,
                         "payload": payload or {},
                     },
+                    verify,
+                    deadline,
+                    receipt,
                 )
             ),
             5,
         )
+        if receipt is not None:
+            await receipt
 
     async def sender():
-        async def send(value):
+        async def send(value, *, scoped_answer=False, deadline=None):
             if isinstance(value, bytes):
                 if UUID(bytes=value[4:20]) == turn:
                     await asyncio.wait_for(socket.send_bytes(value), 5)
             elif value["turn_id"] in (None, str(turn)):
-                await asyncio.wait_for(socket.send_json(value), 5)
+                limit = 5
+                if deadline is not None:
+                    limit = min(limit, deadline - asyncio.get_running_loop().time())
+                await asyncio.wait_for(socket.send_json(value), limit)
+                if scoped_answer and value["event"] == "llm.done":
+                    log_knowledge_delivery(value["turn_id"], "published")
 
         while True:
-            queued_token, value = await output.get()
+            queued_token, value, verify, deadline, receipt = await output.get()
             if queued_token is None or (
                 isinstance(value, dict) and value.get("event") == "turn.error"
             ):
@@ -85,9 +150,26 @@ async def realtime(socket: WebSocket):
             else:
                 try:
                     async with registry.guard(queued_token):
-                        await send(value)
-                except DemoError:
-                    continue
+                        if verify is not None:
+                            if receipt.cancelled():
+                                continue
+                            await verify()
+                            if receipt.cancelled():
+                                continue
+                        await send(
+                            value, scoped_answer=queued_token.learning_id is None, deadline=deadline
+                        )
+                except DemoError as error:
+                    if receipt is not None and not receipt.done():
+                        receipt.set_exception(error)
+                except TimeoutError:
+                    if receipt is None:
+                        raise
+                    if not receipt.done():
+                        receipt.set_exception(timeout_error())
+                else:
+                    if receipt is not None and not receipt.done():
+                        receipt.set_result(None)
 
     async def receiver():
         while True:
@@ -98,6 +180,10 @@ async def realtime(socket: WebSocket):
 
     async def cancel():
         nonlocal worker, detector, phase, scope_token
+        if phase != "idle" and scope_token is not None and scope_token.learning_id is None:
+            log_knowledge_delivery(
+                turn, "SCOPE_INVALID" if scope_token.invalid else "TURN_CANCELLED"
+            )
         if worker:
             worker.cancel()
             with suppress(asyncio.CancelledError):
@@ -123,12 +209,29 @@ async def realtime(socket: WebSocket):
             },
         )
 
-    async def answer(
-        audio, captured_turn, history, captured_scope, captured_learning, captured_mode
-    ):
+    async def answer(audio, captured, captured_learning, captured_dictation):
         nonlocal phase, scope_token
+        captured_turn, captured_scope = captured.turn_id, captured.scope
+        harness = None
         try:
             text = await socket.app.state.mimo.transcribe(audio)
+            if captured_dictation is not None:
+                await emit(
+                    "asr.final",
+                    {"text": text},
+                    verify=partial(captured_dictation.validate, socket, captured_scope),
+                )
+                await emit("turn.completed")
+                phase = "idle"
+                if scope_token is not None:
+                    registry.unregister(scope_token)
+                    scope_token = None
+                return
+            if captured_scope is not None and captured_learning is None:
+                pairs = captured.harness_history or socket.app.state.delivered_proofs.recover(
+                    captured.conversation_id, captured_scope, captured.history
+                )
+                harness = Turn.start(captured_turn, captured.conversation_id, pairs)
             if captured_learning is not None and _LEARNING_EXIT.fullmatch(text.strip()):
                 phase = "idle"
                 await emit("learning.exit_requested", {"text": text})
@@ -150,12 +253,25 @@ async def realtime(socket: WebSocket):
                     scope_token = None
                 return
             await emit("asr.final", {"text": text})
+            verify = None
             if captured_learning is None:
                 result = await answer_turn(
-                    socket.app, socket, text, history, captured_scope, captured_mode
+                    socket.app,
+                    socket,
+                    text,
+                    captured.history,
+                    captured_scope,
+                    captured.retrieval_mode,
+                    harness=harness,
+                    locked_mode=captured.mode_locked,
                 )
+                if harness is not None:
+                    verify = partial(
+                        validate_answer_scope, socket, captured_scope, deadline=harness.deadline
+                    )
             else:
                 from app.learning.api import learning_service_for
+                from app.learning.service import StudyReply
 
                 service = await learning_service_for(socket)
                 learning_result = await service.react_to_text(
@@ -164,7 +280,12 @@ async def realtime(socket: WebSocket):
                     operation_id=captured_turn,
                     text=text,
                     expected_scope=captured_scope,
+                    conversation_id=captured.conversation_id,
+                    harness_history=[pair.model_dump() for pair in captured.harness_history],
                 )
+                if isinstance(learning_result, StudyReply):
+                    harness, verify = learning_result.turn, learning_result.verify
+                    learning_result = learning_result.content
                 result = learning_result["message"]
             answer_text = result["speech_text"]
             payload = {"text": result["assistant_text"]}
@@ -172,7 +293,22 @@ async def realtime(socket: WebSocket):
                 payload.update(result)
             if captured_learning is not None:
                 payload["learning_record"] = jsonable_encoder(learning_result["record"])
-            await emit("llm.done", payload)
+                payload["user_text"] = text
+                payload["turn_id"] = str(captured_turn)
+            if harness is None:
+                await emit("llm.done", payload)
+            else:
+                async with asyncio.timeout_at(harness.deadline):
+                    await emit(
+                        "llm.done",
+                        payload,
+                        deadline=harness.deadline,
+                        verify=verify,
+                    )
+            if captured_scope is not None and captured_learning is None:
+                socket.app.state.delivered_proofs.remember(
+                    captured.conversation_id, captured_scope, text, result
+                )
             if sentence_cues:
                 audio, cues = await render_speech(socket.app.state.mimo, answer_text)
             else:
@@ -191,16 +327,25 @@ async def realtime(socket: WebSocket):
             for index, start in enumerate(range(0, len(audio), 65536)):
                 chunk = audio[start : start + 65536]
                 packet = HEADER.pack(b"DP01", captured_turn.bytes, 1, index, len(chunk)) + chunk
-                await asyncio.wait_for(output.put((scope_token, packet)), 5)
+                await asyncio.wait_for(output.put((scope_token, packet, None, None, None)), 5)
             await emit("tts.segment_end", {"segment_id": 1})
             phase = "playback"
             await emit("tts.done")
         except DemoError as exc:
             phase = "idle"
+            if captured_scope is not None and captured_learning is None:
+                log_knowledge_delivery(captured_turn, exc.code)
             await emit("turn.error", exc.payload())
         except (TimeoutError, OSError):
             phase = "idle"
-            await emit("turn.error", {"code": "TRANSPORT_TIMEOUT", "message": "传输超时，请重试"})
+            if captured_scope is not None and captured_learning is None:
+                log_knowledge_delivery(captured_turn, "TRANSPORT_TIMEOUT")
+            if harness is not None and harness.remaining() <= 0:
+                await emit("turn.error", timeout_error().payload())
+            else:
+                await emit(
+                    "turn.error", {"code": "TRANSPORT_TIMEOUT", "message": "传输超时，请重试"}
+                )
 
     sending, receiving = asyncio.create_task(sender()), asyncio.create_task(receiver())
     try:
@@ -242,9 +387,7 @@ async def realtime(socket: WebSocket):
                         await emit("vad.speech_end", {"valid": True})
                         await emit("turn.input_committed")
                         await emit("capture.pause")
-                        worker = asyncio.create_task(
-                            answer(audio, turn, context, scope, learning, retrieval_mode)
-                        )
+                        worker = asyncio.create_task(answer(audio, context, learning, dictation))
                         if scope_token is not None:
                             scope_token.task = worker
                     continue
@@ -283,6 +426,7 @@ async def realtime(socket: WebSocket):
                         raise ValueError()
                     sentence_cues = "sentence_cues" in capabilities
                     guided_learning = "guided_learning" in capabilities
+                    assessment_dictation = "assessment_dictation" in capabilities
                     conversation = command_uuid(command["conversation_id"])
                     await emit(
                         "session.ready",
@@ -293,7 +437,12 @@ async def realtime(socket: WebSocket):
                             "tail_ms": 300,
                             "capabilities": [
                                 value
-                                for value in ("sentence_cues", "document_qa", "guided_learning")
+                                for value in (
+                                    "sentence_cues",
+                                    "document_qa",
+                                    "guided_learning",
+                                    "assessment_dictation",
+                                )
                                 if value in capabilities
                             ],
                         },
@@ -312,6 +461,11 @@ async def realtime(socket: WebSocket):
                     # Initialization errors belong to this requested turn, not its predecessor.
                     turn = requested_turn
                     learning = payload.get("learning")
+                    dictation = None
+                    if payload.get("dictation") is not None:
+                        if not assessment_dictation or learning is not None:
+                            raise ValueError()
+                        dictation = Dictation.parse(payload["dictation"])
                     if learning is not None:
                         if (
                             not isinstance(learning, dict)
@@ -330,13 +484,27 @@ async def realtime(socket: WebSocket):
                         user_text="语音输入",
                         history=payload.get("history", []),
                         scope=payload.get("scope"),
-                        retrieval_mode=payload.get("retrieval_mode", "hybrid"),
+                        **{
+                            key: payload[key]
+                            for key in (
+                                "retrieval_mode",
+                                "retrieval_mode_explicit",
+                                "harness_history",
+                            )
+                            if key in payload
+                        },
                     )
                     if validated.scope is not None:
                         validated.scope = parse_answer_scope(validated.scope)
                         scope_token = registry.register(
                             validated.scope,
-                            learning_id=learning["record_id"] if learning else None,
+                            learning_id=(
+                                dictation.record_id
+                                if dictation is not None
+                                else learning["record_id"]
+                                if learning
+                                else None
+                            ),
                         )
                         captured_token = scope_token
                         scope_token.on_invalidate = lambda token=captured_token: (
@@ -345,10 +513,10 @@ async def realtime(socket: WebSocket):
                         _, validated.scope = await validate_answer_scope(socket, validated.scope)
                         if scope_token is not captured_token or captured_token.invalid:
                             continue
+                    if dictation is not None:
+                        await dictation.validate(socket, validated.scope)
                     detector = socket.app.state.voice_factory()
-                    context = validated.history
-                    scope = validated.scope
-                    retrieval_mode = validated.retrieval_mode
+                    context = validated
                     phase, binary_seq = "capture", 0
                     await emit("capture.resume")
                 elif requested_turn != turn:

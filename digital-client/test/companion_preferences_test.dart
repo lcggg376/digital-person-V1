@@ -89,7 +89,7 @@ void main() {
       write: (value) => stored = value,
     );
     final first = CompanionPreferences(storage: storage);
-    expect(first.theme, CompanionTheme.neutral);
+    expect(first.theme, CompanionTheme.blue);
     expect(first.textAutoSpeak, isFalse);
     first.setTheme(CompanionTheme.warm);
     first.setTextAutoSpeak(true);
@@ -127,12 +127,12 @@ void main() {
           write: (_) {},
         ),
       );
-      expect(preferences.theme, CompanionTheme.neutral);
+      expect(preferences.theme, CompanionTheme.blue);
       expect(preferences.textAutoSpeak, isTrue);
       final corrupt = CompanionPreferences(
         storage: PreferenceStorage(read: () => '{broken', write: (_) {}),
       );
-      expect(corrupt.theme, CompanionTheme.neutral);
+      expect(corrupt.theme, CompanionTheme.blue);
       expect(corrupt.textAutoSpeak, isFalse);
       expect(corrupt.error, isNotEmpty);
     },

@@ -1,0 +1,520 @@
+<!doctype html>
+<html lang="zh-CN" data-mode="wire">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小七 · 前端 V3.3 草图</title>
+<!-- V3.3 在原半身取景基础上微调桌面与移动端的人物比例和上下位置。 -->
+<style>
+:root {
+  color-scheme: light;
+  --canvas:#edf4fc; --paper:#fcfdff; --ink:#172d4d; --muted:#536984; --line:#d7e3f2;
+  --blue:#2958b8; --blue-dark:#1b439a; --wash:#e9f1fd; --faint:#f4f8fd; --blue-soft:#98b6e7;
+  --green:#1b6e59; --green-wash:#e7f5ee; --amber:#835819; --amber-wash:#fbf1df;
+  --red:#a24049; --red-wash:#fae9ec; --shadow:0 8px 28px rgb(33 62 107 / .06);
+}
+* { box-sizing:border-box; }
+body { margin:0; background:var(--canvas); color:var(--ink); font:14px/1.5 "Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif; }
+button, input, select { font:inherit; color:inherit; }
+button, select { cursor:pointer; }
+button, input, select, a { -webkit-tap-highlight-color:transparent; }
+button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline:3px solid var(--blue-soft); outline-offset:3px; }
+button { border:1px solid var(--line); background:var(--paper); border-radius:9px; min-height:38px; padding:0 12px; white-space:nowrap; }
+button:hover { background:var(--faint); }
+button.primary { background:var(--blue); color:white; border-color:var(--blue); font-weight:650; }
+button.primary:hover { background:var(--blue-dark); }
+button.soft { background:var(--wash); border-color:var(--wash); color:var(--blue-dark); font-weight:650; }
+button.link { padding:0; border:0; background:transparent; min-height:36px; text-align:left; color:var(--blue-dark); font-weight:650; }
+button.quiet { border:0; background:transparent; padding:0 7px; min-height:34px; }
+[hidden] { display:none !important; }
+.top { border-bottom:1px solid var(--line); background:var(--paper); }
+.top-inner, .page, .prototype { width:min(100%, 1500px); margin:auto; padding-inline:26px; }
+.top-inner { display:flex; align-items:center; justify-content:space-between; gap:24px; min-height:65px; }
+.identity, .top-actions, .navigation, .control-row, .status, .badge { display:flex; align-items:center; gap:9px; }
+.mark { display:grid; place-items:center; background:var(--blue); border-radius:12px; width:34px; height:34px; flex:none; color:white; font:700 20px/1 "Microsoft YaHei",sans-serif; }
+.identity-name { font-size:18px; font-weight:750; margin-right:6px; white-space:nowrap; }
+.identity-role,.status,small { color:var(--muted); font-size:12px; }
+.navigation { align-self:stretch; gap:6px; }
+.navigation a { display:grid; place-items:center; text-decoration:none; min-height:44px; padding:0 15px; color:var(--muted); border-bottom:2px solid transparent; }
+.navigation a[aria-current="page"] { font-weight:750; color:var(--blue-dark); border-bottom-color:var(--blue); }
+.top-actions { margin-left:auto; }
+.prototype { display:flex; align-items:center; justify-content:space-between; gap:10px; min-height:51px; color:var(--muted); }
+.mode { display:inline-flex; padding:3px; border-radius:9px; border:1px solid var(--line); background:var(--paper); }
+.mode button { min-height:27px; border:0; background:transparent; font-size:12px; padding:0 9px; border-radius:6px; }
+.mode [aria-pressed="true"] { background:var(--wash); color:var(--blue-dark); font-weight:700; }
+.page { padding-bottom:18px; }
+.stage-grid { display:grid; grid-template-columns:minmax(216px,246px) minmax(0,1fr) minmax(247px,301px); gap:16px; align-items:start; }
+.stack { display:grid; gap:13px; min-width:0; }
+.card { min-width:0; padding:16px; background:var(--paper); border:1px solid var(--line); border-radius:16px; box-shadow:var(--shadow); }
+.box-title { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:13px; }
+h1,h2,h3,p { margin:0; }
+h1 { font-size:26px; font-weight:750; letter-spacing:-.02em; }
+h2 { font-size:16px; font-weight:750; }
+h3 { font-size:14px; font-weight:730; }
+.badge { gap:6px; display:inline-flex; padding:3px 8px; border-radius:7px; background:var(--wash); color:var(--blue-dark); white-space:nowrap; font-size:11px; font-weight:650; }
+.badge.good { color:var(--green); background:var(--green-wash); }
+.badge.wait { color:var(--amber); background:var(--amber-wash); }
+.badge.bad { color:var(--red); background:var(--red-wash); }
+.badge.neutral { color:var(--muted); background:var(--faint); border:1px solid var(--line); }
+.dot { display:inline-block; background:var(--blue); border-radius:50%; width:7px; height:7px; flex:none; }
+.dot.good { background:#27866d; }
+.dot.wait { background:#a7782e; }
+.dot.idle { background:transparent; outline:1px solid var(--blue-soft); }
+.data { font-variant-numeric:tabular-nums; }
+.today-lead { display:grid; grid-template-columns:auto 1fr; gap:12px; align-items:center; margin:19px 0 16px; }
+.today-lead h3 { font-size:17px; line-height:1.4; }
+.today-lead small { display:block; margin-top:4px; }
+.ring { position:relative; display:grid; place-items:center; width:63px; height:63px; border-radius:50%; background:conic-gradient(var(--blue) 0 39%,var(--line) 39% 100%); }
+.ring::before { content:""; position:absolute; inset:0; border-radius:inherit; background:repeating-conic-gradient(transparent 0 69deg,var(--paper) 69deg 73deg); }
+.ring strong { z-index:1; display:grid; place-items:center; width:49px; height:49px; border-radius:50%; color:var(--blue-dark); background:var(--paper); font-size:18px; }
+.tiles { display:grid; grid-template-columns:1fr 1fr; gap:7px; margin:8px 0; }
+.tile { min-width:0; padding:9px 8px; background:var(--faint); border:1px solid var(--line); border-radius:10px; }
+.tile strong { display:block; margin-bottom:2px; font-size:17px; }
+.tile small { display:block; font-size:11px; }
+.plan { list-style:none; padding:0; margin:0; }
+.plan li { display:grid; grid-template-columns:24px minmax(0,1fr); align-items:start; gap:8px; padding:10px 0; border-top:1px solid var(--line); }
+.plan li.current { background:var(--faint); border-radius:8px; }
+.num { margin-left:2px; display:grid; place-items:center; width:21px; height:21px; border:1px solid var(--line); color:var(--muted); border-radius:50%; font-size:11px; font-weight:650; }
+.current .num { background:var(--blue); border-color:var(--blue); color:white; }
+.plan small { display:block; margin-top:2px; }
+.scene { position:relative; min-width:0; height:clamp(601px, calc(100svh - 170px), 790px); overflow:hidden; border:1px solid var(--line); background:#e3effb; border-radius:20px; isolation:isolate; box-shadow:var(--shadow); }
+.scene-bg,.portrait-frame,.portrait,.wire-art { position:absolute; pointer-events:none; }
+.scene-bg { width:100%; height:100%; inset:0; object-fit:cover; object-position:center 48%; }
+.portrait-frame { inset:37px 0 174px; overflow:hidden; }
+.portrait { display:block; left:50%; top:-12.25%; width:auto; height:115%; transform:translateX(-50%); filter:drop-shadow(0 7px 11px rgb(51 79 118 / .10)); }
+.wire-art { display:none; inset:82px 27px 178px; align-content:center; justify-items:center; gap:8px; border:1px dashed #9aa4af; border-radius:15px; color:var(--muted); background:repeating-linear-gradient(140deg,#eef0f2 0 13px,#f4f5f6 13px 26px); }
+.wire-art strong { color:var(--ink); font-size:20px; }
+.scene-header { position:absolute; inset:16px 16px auto; display:flex; justify-content:space-between; align-items:start; gap:8px; }
+.scene-id { display:flex; align-items:center; gap:8px; border:1px solid var(--line); border-radius:12px; background:var(--paper); padding:8px 11px; box-shadow:var(--shadow); }
+.scene-id b { display:block; line-height:1.3; }
+.scene-id img { object-fit:cover; width:30px; height:30px; border-radius:50%; background:var(--wash); }
+.scene-id small { display:block; margin-top:1px; }
+.scene-header button { box-shadow:var(--shadow); }
+.scene-bottom { position:absolute; inset:auto 16px 16px; display:grid; gap:9px; }
+.caption, .voice { border:1px solid var(--line); border-radius:13px; background:var(--paper); padding:10px 14px; box-shadow:var(--shadow); }
+.caption b { font-size:11px; color:var(--blue-dark); padding-right:5px; }
+.caption p { font-size:14px; margin-top:2px; }
+.voice-main { display:flex; align-items:center; gap:10px; margin-bottom:8px; }
+.mic { width:35px; height:35px; display:grid; place-items:center; border-radius:10px; color:white; background:var(--blue); flex:none; }
+.mic:before { content:""; width:7px; height:11px; border:2px solid currentColor; border-radius:7px; box-shadow:0 3px 0 -1px currentColor; }
+.voice-main span strong,.voice-main span small { display:block; }
+.voice-main button { margin-left:auto; min-height:33px; }
+form { margin:0; }
+form.control-row { align-items:stretch; }
+input[type="search"],input[type="text"],select { border:1px solid var(--line); border-radius:9px; background:var(--faint); padding:9px 11px; min-width:0; }
+input { flex:1; }
+.source-link { display:block; text-decoration:none; color:var(--blue-dark); font-weight:650; margin:5px 0 1px; }
+.source-link:hover { text-decoration:underline; }
+.timeline { margin:10px 0 0; padding:0; list-style:none; }
+.timeline li { position:relative; display:grid; grid-template-columns:11px 1fr; gap:9px; padding:0 0 12px; }
+.timeline li:last-child { padding-bottom:0; }
+.timeline li:not(:last-child)::before { content:""; position:absolute; left:3px; top:10px; bottom:0; width:1px; background:var(--line); }
+.timeline .dot { margin-top:7px; position:relative; }
+.timeline small { display:block; margin-top:1px; }
+.timeline b { font-size:13px; }
+.summary { color:var(--muted); line-height:1.65; }
+.credits { display:block; width:min(100%,1500px); margin:0 auto; padding:0 26px 12px; text-align:right; color:var(--muted); font-size:10px; }
+.heading { display:flex; gap:14px; align-items:center; justify-content:space-between; margin:0 0 17px; }
+.heading p { margin-top:3px; color:var(--muted); }
+.heading .control-row { flex-wrap:wrap; }
+.library-grid { display:grid; grid-template-columns:minmax(0,2fr) minmax(305px,1fr); gap:16px; align-items:start; }
+.drop { text-align:center; display:grid; justify-items:center; gap:6px; padding:13px 12px; margin:4px 0 11px; background:var(--faint); border:1px dashed var(--blue-soft); border-radius:12px; }
+.drop b { font-size:15px; }
+.drop .soft { margin-top:4px; min-height:34px; }
+.list-card { padding:0; }
+.list-head { padding:15px 16px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+.list-head select { padding:6px 8px; font-size:12px; }
+.table-wrap { overflow:auto; max-height:460px; }
+table { width:100%; border-collapse:collapse; text-align:left; }
+th { position:sticky; top:0; z-index:1; color:var(--muted); background:var(--faint); white-space:nowrap; font-size:12px; font-weight:650; }
+th,td { padding:10px 12px; border-bottom:1px solid var(--line); vertical-align:middle; }
+.library-table td, .library-table th { padding-block:8px; }
+tbody tr:last-child td { border-bottom:0; }
+tbody tr:hover { background:var(--faint); }
+td small { display:block; margin-top:2px; overflow-wrap:anywhere; }
+td b { font-weight:650; }
+td button { min-height:31px; }
+.table-title { min-width:173px; }
+.table-title b { overflow-wrap:anywhere; }
+td.data,th.data { text-align:right; white-space:nowrap; }
+.scope { display:flex; flex-wrap:wrap; align-items:center; gap:7px; padding:12px 0 13px; }
+.result { padding:13px 0; border-top:1px solid var(--line); }
+.result p { margin-top:4px; color:var(--muted); font-size:13px; }
+.result h3 { font-size:14px; }
+.result-count { color:var(--muted); font-size:12px; }
+.quote { border-left:2px solid var(--blue-soft); margin:9px 0 6px; padding-left:10px; }
+.health-metrics { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:12px; margin-bottom:12px; }
+.metric { display:flex; flex-direction:column; justify-content:space-between; gap:3px; min-height:107px; padding:13px 14px; }
+.metric h2 { color:var(--muted); font-size:13px; }
+.metric strong { display:block; font-size:clamp(19px,2.05vw,30px); font-weight:750; line-height:1.2; color:var(--ink); white-space:nowrap; letter-spacing:-.025em; }
+.metric strong small { color:inherit; font-size:12px; font-weight:650; }
+.meta-bar { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:7px 13px; margin:0 0 15px; color:var(--muted); font-size:12px; }
+.health-table tbody { font-size:13px; }
+.health-table td,.health-table th { padding-inline:10px; }
+.health-table .outcome { text-align:right; white-space:nowrap; }
+.health-table td:first-child { white-space:nowrap; }
+.detail-dialog { width:min(480px,calc(100vw - 28px)); padding:21px; border:1px solid var(--line); background:var(--paper); color:var(--ink); border-radius:16px; box-shadow:0 15px 80px #152e6050; }
+.detail-dialog::backdrop { background:rgb(25 47 81 / .34); }
+.dialog-head { display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px; }
+.dialog-body { color:var(--muted); white-space:pre-line; }
+dialog form { text-align:right; margin-top:15px; }
+:root[data-mode="wire"] {
+  --canvas:#f1f3f5; --paper:#fff; --ink:#262e37; --muted:#555f6b; --line:#c6cdd4;
+  --blue:#465461; --blue-dark:#2b3845; --wash:#e8ecef; --faint:#f4f6f8; --blue-soft:#8d9aaa;
+  --green:#415663; --green-wash:#ebeff2; --amber:#505c65; --amber-wash:#edf0f2;
+  --red:#4d545d; --red-wash:#ecedef; --shadow:none;
+}
+:root[data-mode="wire"] .scene { background:var(--faint); }
+:root[data-mode="wire"] .dot.good { background:var(--green); }
+:root[data-mode="wire"] .scene-bg,:root[data-mode="wire"] .portrait-frame,:root[data-mode="wire"] .scene-id img { display:none; }
+:root[data-mode="wire"] .wire-art { display:grid; }
+:root[data-export] .mode { display:none; }
+@media (max-width:1199px) {
+  .stage-grid { grid-template-columns:minmax(195px,228px) minmax(0,1fr) minmax(223px,260px); gap:12px; }
+  .top-inner,.prototype,.page { padding-inline:16px; }
+  .identity-role { display:none; }
+  .health-metrics { grid-template-columns:repeat(3,minmax(0,1fr)); }
+}
+@media (max-width:990px) {
+  .stage-grid { grid-template-columns:minmax(0,1fr) minmax(230px,260px); }
+  .study-rail { grid-area:2 / 1 / 3 / 3; grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
+  .library-grid { grid-template-columns:1fr; }
+}
+@media (max-width:650px) {
+  .top-inner,.prototype,.page { padding-inline:12px; }
+  .top-inner { flex-wrap:wrap; gap:0 10px; min-height:48px; }
+  .identity,.top-actions { min-height:48px; }
+  .identity-name { font-size:16px; }
+  .top-actions button { min-height:33px; padding:0 8px; font-size:12px; }
+  .navigation { order:3; width:100%; justify-content:space-between; }
+  .navigation a { min-height:40px; padding:0 5px; flex:1; white-space:nowrap; }
+  .prototype { min-height:47px; font-size:11px; flex-wrap:wrap; }
+  .mode button { font-size:11px; }
+  .stage-grid,.study-rail { display:grid; grid-template-columns:minmax(0,1fr); }
+  .study-rail { grid-area:auto; }
+  .scene { grid-row:1; height:502px; border-radius:15px; }
+  .scene-header { inset:9px 9px auto; }
+  .scene-bottom { inset:auto 9px 9px; }
+  .portrait-frame { inset:41px 0 151px; }
+  .portrait { top:-10%; height:108%; }
+  .box-title { margin-bottom:9px; }
+  .heading { align-items:flex-start; }
+  h1 { font-size:21px; }
+  .heading .control-row { justify-content:flex-end; }
+  .heading button { font-size:12px; min-height:34px; }
+  .health-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+  .metric { min-height:89px; padding:10px; }
+  .metric strong { font-size:22px; }
+  .library-table .desktop-column { display:none; }
+  .table-title { min-width:125px; }
+  .list-head { padding-inline:12px; }
+  th,td { padding-inline:8px; }
+  .health-table { min-width:710px; }
+  .credits { padding-inline:12px; }
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="top-inner">
+    <div class="identity"><span class="mark" aria-hidden="true">七</span><span class="identity-name">小七</span><span class="identity-role">学习伴侣</span></div>
+    <nav class="navigation" aria-label="工作区">
+      <a href="#stage" data-page-link="stage">演播台</a>
+      <a href="#library" data-page-link="library">知识库</a>
+      <a href="#health" data-page-link="health">运行体检</a>
+    </nav>
+    <div class="top-actions">
+      <button type="button" data-dialog="new">新建会话</button>
+      <button type="button" class="primary" data-dialog="start">开始学习</button>
+    </div>
+  </div>
+</header>
+<div class="prototype">
+  <span>前端 V3.3 · 界面样例与演示数据</span>
+  <div class="mode" aria-label="预览模式">
+    <button type="button" data-set-mode="wire">线框草图</button>
+    <button type="button" data-set-mode="render">浅蓝渲染</button>
+  </div>
+</div>
+<main>
+<section class="page stage-grid" data-page="stage" aria-label="演播台">
+  <aside class="stack study-rail" aria-label="学习进度">
+    <section class="card">
+      <div class="box-title"><h2>今日学习</h2><span class="badge">考核中</span></div>
+      <div class="today-lead">
+        <div class="ring" aria-label="已评阅 2 题，共 5 题"><strong class="data">2/5</strong></div>
+        <div><h3>Excel 分类求和</h3><small>已评阅 · SUMIF</small></div>
+      </div>
+      <div class="tiles">
+        <div class="tile"><strong class="data">3 题</strong><small>待评阅</small></div>
+        <div class="tile"><strong class="data">11月25日</strong><small>最近学习</small></div>
+      </div>
+      <button type="button" class="link" data-dialog="resume">继续学习 ›</button>
+    </section>
+    <section class="card">
+      <div class="box-title"><h2>学习计划</h2><small>3 项</small></div>
+      <ol class="plan">
+        <li><span class="num">1</span><div><h3>了解适用场景</h3><small>分类合计与普通求和</small></div></li>
+        <li><span class="num">2</span><div><h3>理解三个参数</h3><small>条件范围、匹配条件、求和范围</small></div></li>
+        <li class="current"><span class="num">3</span><div><h3>完成五题考核</h3><small>当前环节</small></div></li>
+      </ol>
+      <button type="button" class="link" data-dialog="history">会话列表 ›</button>
+    </section>
+  </aside>
+  <section class="scene" aria-label="小七舞台">
+    <img class="scene-bg" src="./小七前端草图_V3.1/舞台背景.png" alt="">
+    <div class="portrait-frame"><img class="portrait" src="./小七前端草图_V3.2/小七半身帧.png" alt="小七上半身，从头部到腰部"></div>
+    <div class="wire-art" aria-hidden="true"><strong>人物舞台</strong><span>日间书房 · 小七上半身</span></div>
+    <div class="scene-header">
+      <div class="scene-id">
+        <img src="../../digital-client/assets/avatar/avatar.png" alt="">
+        <div><b>小七</b><small><span class="dot good"></span> 资料问答</small></div>
+      </div>
+      <button type="button" data-dialog="history">对话记录</button>
+    </div>
+    <div class="scene-bottom">
+      <div class="caption"><b>小七</b><p id="caption-text">想知道每类商品的总销售额，可以用 SUMIF 按类别求和。</p></div>
+      <div class="voice">
+        <div class="voice-main">
+          <span class="mic" aria-hidden="true"></span>
+          <span><strong id="voice-label">连续语音</strong><small id="voice-detail">演示状态 · 正在播报</small></span>
+          <button type="button" id="voice-toggle">停止</button>
+        </div>
+        <form class="control-row" id="message-form">
+          <input type="text" name="message" placeholder="也可以打字和小七聊…" aria-label="给小七发消息" required>
+          <button class="primary" type="submit">发送</button>
+        </form>
+      </div>
+    </div>
+  </section>
+  <aside class="stack" aria-label="本轮信息">
+    <section class="card">
+      <div class="box-title"><h2>材料出处</h2><span class="badge neutral">1 处</span></div>
+      <h3>Excel 分类求和练习</h3>
+      <a class="source-link" href="#library" data-source>第 4 页第 2 段 ›</a>
+    </section>
+    <section class="card">
+      <div class="box-title"><h2>本轮状态</h2><span class="badge" id="turn-badge">播报中</span></div>
+      <ol class="timeline">
+        <li><span class="dot good"></span><div><b>检索材料</b><small class="data">428 毫秒</small></div></li>
+        <li><span class="dot good"></span><div><b>组织回答</b><small class="data">1,112 毫秒</small></div></li>
+        <li><span class="dot good"></span><div><b>出处核验</b><small class="data">64 毫秒</small></div></li>
+        <li><span class="dot good"></span><div><b>合成语音</b><small class="data">1,280 毫秒</small></div></li>
+        <li><span class="dot" id="play-dot"></span><div><b>播放语音</b><small id="play-status">进行中</small></div></li>
+      </ol>
+    </section>
+    <section class="card">
+      <div class="box-title"><h2>本轮摘要</h2></div>
+      <p class="summary">复习时，用同一列类别分别匹配「文具」和「图书」，比较两次合计结果。</p>
+    </section>
+  </aside>
+</section>
+<section class="page" data-page="library" hidden aria-labelledby="library-heading">
+  <div class="heading">
+    <div><h1 id="library-heading">知识库</h1><p>6 份资料 · 4 份可用于问答</p></div>
+    <button type="button" data-open-page="stage">返回对话</button>
+  </div>
+  <div class="library-grid">
+    <div class="stack">
+      <section class="card">
+        <div class="box-title"><h2>导入资料</h2><small>单文件上限 20 MiB</small></div>
+        <div class="drop" id="drop-zone">
+          <b id="drop-copy">点击选择或拖放文件</b>
+          <small>PDF、DOCX、Markdown、HTML</small>
+          <button type="button" class="soft" id="choose-file">选择文件</button>
+          <input type="file" id="file-input" accept=".pdf,.docx,.md,.markdown,.html,.htm" hidden>
+        </div>
+        <small>扫描件需先转成可读取的文本。</small>
+      </section>
+      <section class="card list-card">
+        <div class="list-head"><h2>资料列表</h2><select id="library-filter" aria-label="按课程筛选"><option value="all">全部课程</option><option value="excel">表格技能</option><option value="product">产品与运营</option><option value="agent">Agent 入门</option></select></div>
+        <div class="table-wrap">
+          <table class="library-table">
+            <thead><tr><th scope="col">资料</th><th scope="col" class="desktop-column">格式</th><th scope="col">入库状态</th><th scope="col" class="desktop-column">学习进度</th><th scope="col">操作</th></tr></thead>
+            <tbody>
+              <tr data-course="excel"><td class="table-title"><b>Excel 分类求和练习</b><small>excel-sumif.pdf</small></td><td class="desktop-column"><span class="badge neutral">PDF</span></td><td><span class="badge good">可使用</span></td><td class="desktop-column">已评阅 2/5</td><td><button type="button" class="quiet" data-document="Excel 分类求和练习">查看 ›</button></td></tr>
+              <tr data-course="excel"><td class="table-title"><b>数据透视表实战</b><small>pivot-table.docx</small></td><td class="desktop-column"><span class="badge neutral">DOCX</span></td><td><span class="badge good">可使用</span></td><td class="desktop-column">未开始</td><td><button type="button" class="quiet" data-document="数据透视表实战">查看 ›</button></td></tr>
+              <tr data-course="product"><td class="table-title"><b>会员运营指标说明</b><small>member-metrics.md</small></td><td class="desktop-column"><span class="badge neutral">MD</span></td><td><span class="badge good">可使用</span></td><td class="desktop-column"><span class="badge wait">部分掌握</span></td><td><button type="button" class="quiet" data-document="会员运营指标说明">查看 ›</button></td></tr>
+              <tr data-course="agent"><td class="table-title"><b>Agent 工具调用入门</b><small>agent-tools.html</small></td><td class="desktop-column"><span class="badge neutral">HTML</span></td><td><span class="badge good">可使用</span></td><td class="desktop-column"><span class="badge good">已掌握</span></td><td><button type="button" class="quiet" data-document="Agent 工具调用入门">查看 ›</button></td></tr>
+              <tr data-course="product"><td class="table-title"><b>活动复盘模板</b><small>review-template.docx</small></td><td class="desktop-column"><span class="badge neutral">DOCX</span></td><td><span class="badge wait">处理中</span></td><td class="desktop-column">—</td><td><button type="button" class="quiet" data-document="活动复盘模板">查看 ›</button></td></tr>
+              <tr data-course="product"><td class="table-title"><b>用户访谈记录</b><small>interview-note.pdf</small></td><td class="desktop-column"><span class="badge neutral">PDF</span></td><td><span class="badge bad">解析失败</span></td><td class="desktop-column">—</td><td><button type="button" class="quiet" data-document="用户访谈记录">查看 ›</button></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+    <aside class="card">
+      <div class="box-title"><h2>检索原文</h2><span class="badge neutral">可用资料</span></div>
+      <form class="control-row" id="search-form">
+        <input type="search" id="search-input" value="SUMIF 的条件范围" aria-label="输入检索内容" required>
+        <button type="submit" class="primary">检索</button>
+      </form>
+      <div class="scope"><small>资料范围</small><select aria-label="资料范围" id="query-scope"><option value="excel">Excel 分类求和练习</option><option value="product">会员运营指标说明</option></select></div>
+      <p class="result-count" id="match-count">2 条命中</p>
+      <div id="matches">
+        <section class="result">
+          <h3>Excel 分类求和练习</h3><p class="quote">条件范围用于检查分类字段。只有符合指定类别的行，才会把对应的销售额计入总和。</p>
+          <a class="source-link" href="#library" data-source>第 4 页第 2 段 ›</a>
+        </section>
+        <section class="result">
+          <h3>Excel 分类求和练习</h3><p class="quote">当分类位于 A 列，销售额位于 B 列，先对 A 列匹配类别，再对 B 列统计对应金额。</p>
+          <a class="source-link" href="#library" data-source data-paragraph="第 5 页第 1 段">第 5 页第 1 段 ›</a>
+        </section>
+      </div>
+      <button type="button" class="link" data-open-page="stage">到会话中问资料 ›</button>
+    </aside>
+  </div>
+</section>
+<section class="page" data-page="health" hidden aria-labelledby="health-heading">
+  <div class="heading">
+    <div><h1 id="health-heading">运行体检 <span class="badge neutral">只读</span></h1><p>近 7 天 · 26 日 14:30 · 演示数据</p></div>
+    <div class="control-row"><button type="button" data-dialog="refresh">刷新</button><button type="button" data-open-page="stage">返回对话</button></div>
+  </div>
+  <div class="health-metrics data">
+    <section class="card metric"><h2>回合数</h2><strong>42</strong><small>生成失败 2 / 41</small></section>
+    <section class="card metric"><h2>工具调用</h2><strong>18</strong><small>实际执行</small></section>
+    <section class="card metric"><h2>工具失败率</h2><strong>5.6%</strong><small>失败 1 / 已结束 18</small></section>
+    <section class="card metric"><h2>平均回答耗时</h2><strong>2.36 <small>秒</small></strong><small>文字可见 · 38 个样本</small></section>
+    <section class="card metric"><h2>P95 回答耗时</h2><strong>4.81 <small>秒</small></strong><small>文字可见 · 38 个样本</small></section>
+    <section class="card metric"><h2>Token（输入／输出）</h2><strong>12.8k <small>/</small> 4.1k</strong><small>用量覆盖 46 / 48 次调用</small></section>
+  </div>
+  <div class="meta-bar"><span>来源 · 服务端诊断样例。缺少采集记录的字段以「—」显示。</span><span class="status"><span class="dot good"></span> 本机后端与资料库可用 · 模型配置已检查</span></div>
+  <section class="card list-card">
+    <div class="list-head"><div><h2>回合明细</h2><small>点击查看某一回合的步骤与耗时</small></div><select id="health-filter" aria-label="筛选回合"><option value="all">全部状态</option><option value="issue">仅异常</option></select></div>
+    <div class="table-wrap">
+      <table class="health-table data">
+        <thead><tr><th scope="col">时间</th><th scope="col">会话</th><th scope="col">模式</th><th scope="col" class="data">工具／失败</th><th scope="col" class="data">回答耗时</th><th scope="col" class="data">Token 入／出</th><th scope="col" class="outcome">状态</th><th scope="col">详情</th></tr></thead>
+        <tbody>
+          <tr><td>11-26 14:24</td><td>会话 07</td><td>资料问答</td><td class="data">2 / 0</td><td class="data">1.64 秒</td><td class="data">904 / 163</td><td class="outcome"><span class="badge good">已完成</span></td><td><button type="button" class="quiet" data-record="会话 07" data-time="1.64 秒">查看 ›</button></td></tr>
+          <tr data-issue><td>11-26 14:18</td><td>会话 07</td><td>教学追问</td><td class="data">2 / 1</td><td class="data">4.81 秒</td><td class="data">1,104 / 211</td><td class="outcome"><span class="badge wait">有工具超时</span></td><td><button type="button" class="quiet" data-record="会话 07" data-time="4.81 秒" data-timeout="true">查看 ›</button></td></tr>
+          <tr><td>11-26 14:11</td><td>会话 05</td><td>普通聊天</td><td class="data">0 / 0</td><td class="data">1.03 秒</td><td class="data">296 / 83</td><td class="outcome"><span class="badge good">已完成</span></td><td><button type="button" class="quiet" data-record="会话 05" data-time="1.03 秒">查看 ›</button></td></tr>
+          <tr data-issue><td>11-26 13:54</td><td>会话 04</td><td>资料问答</td><td class="data">0 / 0</td><td class="data">—</td><td class="data">—</td><td class="outcome"><span class="badge bad">生成失败</span></td><td><button type="button" class="quiet" data-record="会话 04" data-time="—">查看 ›</button></td></tr>
+          <tr><td>11-26 13:38</td><td>会话 04</td><td>资料问答</td><td class="data">1 / 0</td><td class="data">1.87 秒</td><td class="data">—</td><td class="outcome"><span class="badge good">已完成</span></td><td><button type="button" class="quiet" data-record="会话 04" data-time="1.87 秒">查看 ›</button></td></tr>
+          <tr><td>11-26 13:16</td><td>会话 03</td><td>普通聊天</td><td class="data">0 / 0</td><td class="data">1.12 秒</td><td class="data">302 / 97</td><td class="outcome"><span class="badge good">已完成</span></td><td><button type="button" class="quiet" data-record="会话 03" data-time="1.12 秒">查看 ›</button></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</section>
+</main>
+<footer class="credits" id="stage-credit">人物素材 · DeepSeek-chan（大肥鱼）｜原画及拆分 神宫凉子 · Live2D 霓虹猫_NeonNeko</footer>
+<dialog class="detail-dialog" aria-labelledby="dialog-title">
+  <div class="dialog-head"><h2 id="dialog-title"></h2></div>
+  <p class="dialog-body" id="dialog-copy"></p>
+  <form method="dialog"><button class="soft">关闭</button></form>
+</dialog>
+<script>
+const query = new URLSearchParams(location.search);
+const modes = ["wire", "render"];
+const pages = ["stage", "library", "health"];
+const root = document.documentElement;
+const element = (id) => document.getElementById(id);
+const showMode = (mode) => {
+  root.dataset.mode = modes.includes(mode) ? mode : "wire";
+  for (const button of document.querySelectorAll("[data-set-mode]")) {
+    button.setAttribute("aria-pressed", button.dataset.setMode === root.dataset.mode);
+  }
+};
+const showPage = (page) => {
+  const active = pages.includes(page) ? page : "stage";
+  for (const view of document.querySelectorAll("[data-page]")) view.hidden = view.dataset.page !== active;
+  for (const link of document.querySelectorAll("[data-page-link]")) {
+    if (link.dataset.pageLink === active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  element("stage-credit").hidden = active !== "stage";
+};
+const changePage = (page) => {
+  location.hash = page;
+  showPage(page);
+  scrollTo(0, 0);
+};
+const dialogs = {
+  new: ["新建会话", "草图中可通过顶部导航切换页面。实际应用会建立独立会话，并可回到原学习记录。"],
+  start: ["今日学习建议", "建议复习「SUMIF 的条件范围」。上次考核这个主题未答完整。"],
+  resume: ["继续学习 · 已评阅 2/5", "回到《Excel 分类求和练习》的当前考核。下一题仍在原学习记录中。"],
+  history: ["对话记录", "你：怎样按商品类别统计销售额？\n小七：可以用 SUMIF 按类别选出匹配的销售行，并汇总这些行的销售额。"],
+  refresh: ["刷新运行体检", "这里显示固定的演示数据。正式页面将读回最新统计和采集时间。"]
+};
+const dialog = document.querySelector("dialog");
+function openDialog(title, copy) {
+  element("dialog-title").textContent = title;
+  element("dialog-copy").textContent = copy;
+  if (!dialog.open) dialog.showModal();
+}
+if (query.has("export")) root.setAttribute("data-export", "");
+showMode(query.get("mode"));
+showPage(location.hash.slice(1) || query.get("page"));
+window.addEventListener("hashchange", () => showPage(location.hash.slice(1)));
+for (const link of document.querySelectorAll("[data-page-link]")) link.addEventListener("click", (event) => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  changePage(link.dataset.pageLink);
+});
+for (const button of document.querySelectorAll("[data-set-mode]")) button.addEventListener("click", () => showMode(button.dataset.setMode));
+for (const button of document.querySelectorAll("[data-open-page]")) button.addEventListener("click", () => changePage(button.dataset.openPage));
+for (const button of document.querySelectorAll("[data-dialog]")) button.addEventListener("click", () => openDialog(...dialogs[button.dataset.dialog]));
+for (const link of document.querySelectorAll("[data-source]")) {
+  link.addEventListener("click", (event) => {
+    event.preventDefault();
+    const context = link.closest(".result");
+    const heading = context?.querySelector("h3")?.textContent || "Excel 分类求和练习";
+    const quote = context?.querySelector(".quote")?.textContent || "条件范围用于检查分类字段。只有符合指定类别的行，才会把对应的销售额计入总和。";
+    openDialog(heading, link.textContent.replace(" ›", "") + "\n\n" + quote);
+  });
+}
+for (const button of document.querySelectorAll("[data-document]")) button.addEventListener("click", () => {
+  openDialog(button.dataset.document, "资料详情示意\n这里可以查看原文、资料状态和学习记录。");
+});
+for (const button of document.querySelectorAll("[data-record]")) button.addEventListener("click", () => {
+  const detail = button.dataset.timeout ? "\n检索材料：一次调用超时，后续调用成功。" : "";
+  openDialog(button.dataset.record, "回答耗时 " + button.dataset.time + detail + "\n\n逐步耗时和结果从本轮实际记录读取。");
+});
+element("voice-toggle").addEventListener("click", (event) => {
+  const stopped = event.target.textContent === "停止";
+  event.target.textContent = stopped ? "模拟播报" : "停止";
+  element("voice-detail").textContent = stopped ? "演示状态 · 已停止" : "演示状态 · 正在播报";
+  element("turn-badge").textContent = stopped ? "已停止" : "播报中";
+  element("play-status").textContent = stopped ? "已停止" : "进行中";
+  element("play-dot").classList.toggle("idle", stopped);
+});
+element("message-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const message = new FormData(event.target).get("message");
+  openDialog("发送消息", "已输入「" + message + "」。这份草图使用示例对话。");
+  event.target.reset();
+});
+element("choose-file").addEventListener("click", () => element("file-input").click());
+function showFile(file) {
+  if (file) element("drop-copy").textContent = "已选文件 · " + file.name;
+}
+element("file-input").addEventListener("change", (event) => showFile(event.target.files[0]));
+element("drop-zone").addEventListener("dragover", (event) => event.preventDefault());
+element("drop-zone").addEventListener("drop", (event) => {
+  event.preventDefault();
+  showFile(event.dataTransfer.files[0]);
+});
+element("library-filter").addEventListener("change", (event) => {
+  for (const row of document.querySelectorAll("[data-course]")) {
+    row.hidden = event.target.value !== "all" && row.dataset.course !== event.target.value;
+  }
+});
+element("health-filter").addEventListener("change", (event) => {
+  for (const row of document.querySelectorAll(".health-table tbody tr")) {
+    row.hidden = event.target.value !== "all" && !row.hasAttribute("data-issue");
+  }
+});
+function updateMatches() {
+  const term = element("search-input").value.trim();
+  const known = element("query-scope").value === "excel" && /sumif|条件|范围|分类|求和|销售额/i.test(term);
+  element("matches").hidden = !known;
+  element("match-count").textContent = known ? "2 条命中" : "当前范围暂无命中";
+}
+element("search-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  updateMatches();
+});
+element("query-scope").addEventListener("change", updateMatches);
+</script>
+</body>
+</html>

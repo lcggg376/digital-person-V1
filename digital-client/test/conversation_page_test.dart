@@ -37,6 +37,76 @@ void main() {
       (_) async => null,
     );
   });
+
+  test('scoped chat persists terminal status and reuses only signed current-scope history', () async {
+    final repository = DriftConversationRepository(NativeDatabase.memory());
+    final requests = <Map<String, dynamic>>[];
+    final client = MockClient((request) async {
+      Object result = {'valid': true};
+      if (request.url.path.endsWith('/chat/respond')) {
+        requests.add(
+          Map<String, dynamic>.from(jsonDecode(request.body) as Map),
+        );
+        result = {
+          'assistant_text': '材料支持第一步，第二步需要核实。',
+          'speech_text': '材料支持第一步，第二步需要核实。',
+          'citations': [],
+          'answer_status': 'partial',
+          'history_proof': 'proof-${requests.length}',
+        };
+      }
+      return http.Response(
+        jsonEncode(result),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    });
+    final manager = ConversationCoordinator(
+      repository,
+      createRuntime: (id, journal) => DemoController(
+        conversationId: id,
+        journal: journal,
+        client: client,
+        recorder: fixture.TestRecorder(),
+      ),
+    );
+    addTearDown(() async {
+      manager.dispose();
+      await repository.close();
+    });
+    await manager.initialize();
+    final demo = manager.current!;
+    await demo.journal!.changeScope({
+      'documents': [
+        {'document_id': 'material', 'parse_version': 'version-a'},
+      ],
+    });
+    await demo.sendText('为什么要先核对？');
+    await demo.sendText('第二步需要什么？');
+    expect(requests.first['retrieval_mode_explicit'], false);
+    expect(requests[1]['harness_history'], [
+      {
+        'question': '为什么要先核对？',
+        'answer': '材料支持第一步，第二步需要核实。',
+        'proof': 'proof-1',
+      },
+    ]);
+    expect(demo.messages.last['answer_status'], 'partial');
+    final saved = await repository.turns(demo.conversation);
+    expect(saved.first.answerStatus, AnswerStatus.partial);
+    expect(saved.first.historyProof, 'proof-1');
+    await demo.journal!.changeScope({
+      'documents': [
+        {'document_id': 'material', 'parse_version': 'version-b'},
+      ],
+    });
+    demo.retrievalMode = 'keyword';
+    await demo.sendText('新版本怎么看？');
+    expect(requests.last['retrieval_mode'], 'keyword');
+    expect(requests.last['retrieval_mode_explicit'], true);
+    expect(requests.last.containsKey('harness_history'), false);
+  });
+
   testWidgets('原聊天与资料已删除后资料库仍能回看失效来源', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
@@ -158,10 +228,15 @@ void main() {
       await tester.runAsync(() => repository.learningReferences(deletedChat)),
       isEmpty,
     );
-    await tester.tap(find.byTooltip('资料库'));
+    await tester.tap(find.byTooltip('知识库'));
     await settle();
     await settle();
+    await tester.ensureVisible(find.text('学习记录'));
+    await tester.pump();
     await tester.tap(find.text('学习记录'));
+    await settle();
+    await settle();
+    await tester.tap(find.text('旧章节与阶段记录'));
     await settle();
     await settle();
     await tester.tap(find.text('保留的学习记录'));
@@ -171,7 +246,9 @@ void main() {
     expect(find.text('保存的考题'), findsNothing);
     expect(find.textContaining('保存的考题'), findsOneWidget);
     final sourceButtons = tester
-        .widgetList<TextButton>(find.widgetWithText(TextButton, '来源已失效'))
+        .widgetList<TextButton>(
+          find.widgetWithText(TextButton, '第 1 段 · 来源已失效'),
+        )
         .toList();
     expect(sourceButtons, isNotEmpty);
     expect(sourceButtons.every((button) => button.onPressed == null), isTrue);
@@ -303,7 +380,12 @@ void main() {
     await settle();
     expect(find.text('原普通聊天问题'), findsNothing);
     expect(find.text('原普通回答'), findsNothing);
-    await tester.tap(find.text('带我学习'));
+    await tester.tap(find.byTooltip('更多'));
+    await tester.pump();
+    await settle();
+    await tester.ensureVisible(find.text('旧版教学'));
+    await tester.pump();
+    await tester.tap(find.text('旧版教学'));
     await settle();
     await settle();
     await tester.tap(find.text('继续上次学习'));
@@ -416,13 +498,20 @@ void main() {
     );
     await settle();
     await settle();
-    await tester.tap(find.byTooltip('查看对话'));
+    await tester.tap(find.byTooltip('学习与会话'));
     await settle();
     expect(find.text('查看学习记录'), findsNWidgets(2));
-    await tester.tap(find.byTooltip('资料库'));
+    Navigator.of(tester.element(find.text('查看学习记录').first)).pop();
+    await settle();
+    await tester.tap(find.byTooltip('知识库'));
     await settle();
     await settle();
+    await tester.ensureVisible(find.text('学习记录'));
+    await tester.pump();
     await tester.tap(find.text('学习记录'));
+    await settle();
+    await settle();
+    await tester.tap(find.text('旧章节与阶段记录'));
     await settle();
     await settle();
     expect(
@@ -441,11 +530,16 @@ void main() {
     await tester.tap(find.text('确认删除'));
     await settle();
     expect(records.keys, ['second']);
-    await tester.pageBack();
+    Navigator.of(tester.element(find.byTooltip('删除本次记录'))).pop();
+    await settle();
+    await settle();
+    Navigator.of(tester.element(find.text('旧章节与阶段记录'))).pop();
     await settle();
     await settle();
     await tester.tap(find.byTooltip('返回聊天'));
     await settle();
+    await settle();
+    await tester.tap(find.byTooltip('学习与会话'));
     await settle();
     expect(find.text('查看学习记录'), findsOneWidget);
     expect(
@@ -575,6 +669,25 @@ void main() {
         await tester.pump(const Duration(milliseconds: 300));
       }
 
+      Future<void> openList() async {
+        final trigger = find.byTooltip('学习与会话');
+        if (trigger.evaluate().isNotEmpty) {
+          await tester.tap(trigger);
+          await tester.pump();
+          await settle();
+        }
+        final list = find.byKey(const ValueKey('open-conversation-list'));
+        final railScroll = find
+            .descendant(
+              of: find.byKey(const ValueKey('workspace-learning')),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+        await tester.scrollUntilVisible(list, 48, scrollable: railScroll);
+        await tester.tap(list);
+        await settle();
+      }
+
       await tester.pumpWidget(
         MaterialApp(
           home: DemoPage(coordinator: manager, preferences: preferences),
@@ -587,9 +700,13 @@ void main() {
       await tester.enterText(find.byType(TextField), '物理草稿');
       await settle();
       expect(manager.drafts[first], '物理草稿');
-      await tester.tap(find.byTooltip('管理会话'));
-      await settle();
-      await tester.tap(find.text('新建会话'));
+      await openList();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('新建会话'),
+        ),
+      );
       await settle();
       await settle();
       final second = manager.current!.conversation;
@@ -598,8 +715,7 @@ void main() {
         tester.widget<TextField>(find.byType(TextField)).controller!.text,
         isEmpty,
       );
-      await tester.tap(find.byTooltip('管理会话'));
-      await settle();
+      await openList();
       await tester.scrollUntilVisible(
         find.text('物理课'),
         60,
@@ -610,7 +726,8 @@ void main() {
             )
             .first,
       );
-      await tester.tap(find.text('物理课'));
+      await tester.pump();
+      await tester.tap(find.widgetWithText(ListTile, '物理课').hitTestable());
       await settle();
       await settle();
       expect(manager.current!.conversation, first);
@@ -619,8 +736,7 @@ void main() {
         '物理草稿',
       );
       final active = manager.current;
-      await tester.tap(find.byTooltip('管理会话'));
-      await settle();
+      await openList();
       await tester.tap(find.byTooltip('删除会话').first);
       await settle();
       await tester.tap(find.text('取消'));

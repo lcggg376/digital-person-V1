@@ -44,10 +44,12 @@ def main():
         else:
             raise ValueError("Unknown processing stage")
     except Exception as error:
+        from app.knowledge.parsing import ParseError
+
         # Parser errors are safe messages; other exceptions can contain file paths.
         message = (
             str(error)
-            if isinstance(error, ValueError)
+            if isinstance(error, ParseError) or type(error) is ValueError
             else "处理失败：文件损坏、资源受限或本机组件不可用"
         )
         (target / "error.json").write_text(

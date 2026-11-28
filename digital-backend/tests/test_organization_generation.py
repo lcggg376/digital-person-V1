@@ -28,7 +28,7 @@ from app.knowledge.repository import KnowledgeError
 
 
 class Mimo:
-    settings = SimpleNamespace(mimo_chat_model="test")
+    settings = SimpleNamespace(deepseek_model="test")
 
     def __init__(self, **overrides):
         self.calls = []
@@ -251,7 +251,7 @@ def test_full_document_continues_after_timeout_and_invalid_verdict_without_retry
     results, reports = run_full(mimo, full_data(rows, *(row["chapter_id"] for row in rows)))
     assert [item["status"] for item in reports] == ["incomplete", "incomplete", "completed"]
     assert [item.get("stage") for item in reports] == ["抽取事实", "核对建议", None]
-    assert reports[0]["reason"] == "MiMo 请求超时"
+    assert reports[0]["reason"] == "DeepSeek 请求超时"
     assert reports[0]["sources"][0]["block_id"] == str(rows[0]["id"])
     assert all(item["verification_status"] == "unverified" for item in results)
     assert len(results) == 3

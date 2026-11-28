@@ -305,14 +305,37 @@ def pdf(path: Path, out: Builder):
                 )
                 continue
             block = 0
-            for title, level in headings.get(number, []):
+            page_headings = headings.get(number, [])
+            for title, level in page_headings:
                 block += 1
                 out.add(title, "heading", level, page=number + 1, block=block)
-            for paragraph in re.split(r"\n\s*\n", text):
-                block += 1
-                out.add(paragraph, page=number + 1, block=block)
             resources = page.get("/Resources", {})
-            if resources and resources.get("/XObject"):
+            has_objects = bool(resources and resources.get("/XObject"))
+            paragraphs = re.split(r"\n\s*\n", text)
+            positions = {}
+            if not has_objects and not page.rotation:
+                outline_titles = {title.strip() for title, _ in page_headings}
+                body = [
+                    (index, part.strip())
+                    for index, part in enumerate(paragraphs)
+                    if part.strip() and part.strip() not in outline_titles
+                ]
+                # Physical gaps alone are not paragraph boundaries. Only the explicit
+                # blank-line splits in readable text qualify, without reusing block indices.
+                if len(body) > 1 and all(
+                    any(c.isalnum() for c in part)
+                    and not any(
+                        c == "\ufffd" or unicodedata.category(c) in ("Co", "Cs") for c in part
+                    )
+                    for _, part in body
+                ):
+                    positions = {index: order for order, (index, _) in enumerate(body, 1)}
+            for index, paragraph in enumerate(paragraphs):
+                block += 1
+                out.add(
+                    paragraph, page=number + 1, block=block, page_paragraph=positions.get(index)
+                )
+            if has_objects:
                 out.warnings.append(f"PDF 第 {number + 1} 页包含图像或复杂对象，仅保留可读取文字")
             if page.rotation:
                 out.warnings.append(f"PDF 第 {number + 1} 页包含旋转排版，请核对文字阅读顺序")

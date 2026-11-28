@@ -95,6 +95,13 @@ def _mock_app(repository, monkeypatch, *, fail_first_grade=False):
         return "下次练习按指定类别求和，并手工筛选核对结果。"
 
     monkeypatch.setattr(generation, "planning", planning)
+
+    async def followup(provider, key, repository, question, scope, turn, *, mode, locked):
+        assert turn.study_context["intro"] and turn.title
+        calls.append(("agent_followup", question, turn.study_context))
+        return {"assistant_text": "举个例子。", "speech_text": "举个例子。", "citations": []}
+
+    monkeypatch.setattr("app.agent_harness.runtime.answer", followup)
     monkeypatch.setattr(generation, "narrative", narrative)
     monkeypatch.setattr(generation, "assessment", assessment)
     monkeypatch.setattr(generation, "feedback", feedback)
@@ -157,6 +164,7 @@ def test_full_learning_flow_and_early_summary(repository, monkeypatch):
         assert "屏幕上的公式" in started["message"]["speech_text"]
         ask = _action(client, started["record"], "text", text="请举例子")
         assert ask["record"]["state"]["phase"] == "study"
+        assert calls[-1][:2] == ("agent_followup", "请举例子")
         jump = _action(client, ask["record"], "text", text="考第 2 阶段")
         assert "第 1 阶段" in jump["notice"]
         assert jump["record"]["state"]["stages"][0].get("assessment") is None

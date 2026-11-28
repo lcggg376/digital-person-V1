@@ -1,9 +1,10 @@
-"""MiMo HTTP boundary shared by the demo and realtime orchestration."""
+"""Text and voice model transports shared by HTTP and realtime conversations."""
 
 import asyncio
 import base64
 import binascii
 import io
+import logging
 import wave
 from contextlib import suppress
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.agent_harness.history import HistoryPair
 from app.core.config import Settings
 
 MAX_INPUT_AUDIO = 1024 * 1024
@@ -66,32 +68,95 @@ class HttpTurn:
     scoped: bool = False
 
 
-class ScopedChatResponse(JSONResponse):
-    def __init__(self, content, registry, token, current, active, conversation_id):
+class ScopedResponse(JSONResponse):
+    def __init__(
+        self,
+        content,
+        lock,
+        publisher,
+        *,
+        deadline=None,
+        complete=None,
+    ):
         super().__init__(content)
-        self.registry, self.token, self.current = registry, token, current
-        self.active, self.conversation_id = active, conversation_id
+        self.lock, self.publisher, self.deadline = lock, publisher, deadline
+        self.complete = complete
 
     async def __call__(self, scope, receive, send):
+        delivery = "delivery_failed"
+        started = False
+
+        async def track(message):
+            nonlocal started
+            started = True
+            await send(message)
+
         try:
-            async with self.registry.lock:
-                if self.token.invalid:
-                    error = DemoError("SCOPE_INVALID", "所选资料已删除，请重新选择", 409)
-                    response = JSONResponse({"error": error.payload()}, status_code=error.status)
-                elif self.current.cancelled:
-                    error = DemoError("TURN_CANCELLED", "本次文字请求已取消", 409)
-                    response = JSONResponse({"error": error.payload()}, status_code=error.status)
+            async with asyncio.timeout_at(self.deadline), self.lock:
+                try:
+                    await self.publisher()
+                except DemoError as error:
+                    delivery = error.code
+                    async with asyncio.timeout(5):
+                        await _chat_error_response(error)(scope, receive, track)
                 else:
-                    response = self
-                async with asyncio.timeout(5):
-                    if response is self:
-                        await super().__call__(scope, receive, send)
-                    else:
-                        await response(scope, receive, send)
+                    async with asyncio.timeout(5):
+                        await super().__call__(scope, receive, track)
+                    delivery = "published"
+        except TimeoutError:
+            if started or self.deadline is None:
+                raise
+            from app.agent_harness.runtime import timeout_error
+
+            error = timeout_error()
+            delivery = error.code
+            await _chat_error_response(error)(scope, receive, send)
         finally:
-            self.registry.unregister(self.token)
-            if self.active.get(self.conversation_id) is self.current:
-                del self.active[self.conversation_id]
+            if self.complete is not None:
+                self.complete(delivery)
+
+
+class ScopedChatResponse(ScopedResponse):
+    def __init__(
+        self,
+        content,
+        registry,
+        token,
+        current,
+        active,
+        conversation_id,
+        *,
+        revalidate=None,
+        deadline=None,
+        on_published=None,
+    ):
+        async def verify():
+            if revalidate is not None and not token.invalid and not current.cancelled:
+                await revalidate()
+            if token.invalid:
+                raise DemoError("SCOPE_INVALID", "所选资料已删除，请重新选择", 409)
+            if current.cancelled:
+                raise DemoError("TURN_CANCELLED", "本次文字请求已取消", 409)
+
+        def complete(delivery):
+            if delivery == "published" and on_published is not None:
+                on_published()
+            log_knowledge_delivery(current.turn_id, delivery)
+            registry.unregister(token)
+            if active.get(conversation_id) is current:
+                del active[conversation_id]
+
+        super().__init__(content, registry.lock, verify, deadline=deadline, complete=complete)
+
+
+def _chat_error_response(error):
+    return JSONResponse({"error": error.payload()}, status_code=error.status)
+
+
+def log_knowledge_delivery(turn_id, status):
+    logging.getLogger("uvicorn.error.knowledge").info(
+        "knowledge_delivery turn_id=%s state=%s", turn_id, status
+    )
 
 
 class ChatInput(BaseModel):
@@ -101,6 +166,14 @@ class ChatInput(BaseModel):
     history: list[Message] = Field(default_factory=list, max_length=20)
     scope: dict | None = None
     retrieval_mode: Literal["vector", "keyword", "hybrid"] = "hybrid"
+    retrieval_mode_explicit: bool | None = None
+    harness_history: list[HistoryPair] = Field(default_factory=list, max_length=3)
+
+    @property
+    def mode_locked(self):
+        if self.retrieval_mode_explicit is not None:
+            return self.retrieval_mode_explicit or self.retrieval_mode != "hybrid"
+        return "retrieval_mode" in self.model_fields_set
 
     @model_validator(mode="after")
     def valid_context(self):
@@ -128,14 +201,16 @@ def validate_wav(data: bytes, *, input_audio: bool = True):
         ) from exc
 
 
-class MiMo:
-    def __init__(self, settings: Settings, transport=None):
+class _ChatCompletions:
+    def __init__(self, settings, transport, provider, key_name, secret, url):
         self.settings, self.transport = settings, transport
+        self.provider, self.key_name = provider, key_name
+        self.secret, self.url = secret, url
 
     async def call(self, body):
-        key = self.settings.mimo_api_key.get_secret_value().strip()
+        key = self.secret.get_secret_value().strip()
         if not key:
-            raise DemoError("CONFIG_MISSING", "请在服务端 .env 填写 DIGITAL_MIMO_API_KEY", 503)
+            raise DemoError("CONFIG_MISSING", f"请在服务端 .env 填写 {self.key_name}", 503)
         try:
             async with (
                 asyncio.timeout(60),
@@ -143,30 +218,38 @@ class MiMo:
             ):
                 async with client.stream(
                     "POST",
-                    self.settings.mimo_base_url.rstrip("/") + "/chat/completions",
+                    self.url.rstrip("/") + "/chat/completions",
                     headers={"Authorization": f"Bearer {key}"},
                     json={**body, "stream": False},
                 ) as response:
                     if response.status_code == 429:
-                        raise DemoError("RATE_LIMITED", "MiMo 额度不足或请求受限", 429, True)
+                        raise DemoError(
+                            "RATE_LIMITED", f"{self.provider} 额度不足或请求受限", 429, True
+                        )
                     if response.status_code in (401, 403):
-                        raise DemoError("UPSTREAM_AUTH", "MiMo Key 无效或无模型权限")
+                        raise DemoError("UPSTREAM_AUTH", f"{self.provider} Key 无效或无模型权限")
                     if response.status_code >= 400:
-                        raise DemoError("UPSTREAM_ERROR", "MiMo 请求失败", retryable=True)
+                        raise DemoError(
+                            "UPSTREAM_ERROR", f"{self.provider} 请求失败", retryable=True
+                        )
                     result = bytearray()
                     async for chunk in response.aiter_bytes():
                         result.extend(chunk)
                         if len(result) > 24 * 1024 * 1024:
-                            raise DemoError("UPSTREAM_INVALID", "MiMo 返回内容过大")
+                            raise DemoError("UPSTREAM_INVALID", f"{self.provider} 返回内容过大")
                     import json
 
                     return json.loads(result)
         except (httpx.TimeoutException, TimeoutError) as exc:
-            raise DemoError("UPSTREAM_TIMEOUT", "MiMo 请求超时，请手动重试", 504, True) from exc
+            raise DemoError(
+                "UPSTREAM_TIMEOUT", f"{self.provider} 请求超时，请手动重试", 504, True
+            ) from exc
         except httpx.HTTPError as exc:
-            raise DemoError("UPSTREAM_NETWORK", "无法连接 MiMo，请检查网络", 502, True) from exc
+            raise DemoError(
+                "UPSTREAM_NETWORK", f"无法连接 {self.provider}，请检查网络", 502, True
+            ) from exc
         except (ValueError, TypeError) as exc:
-            raise DemoError("UPSTREAM_INVALID", "MiMo 返回格式无效") from exc
+            raise DemoError("UPSTREAM_INVALID", f"{self.provider} 返回格式无效") from exc
 
     @staticmethod
     def message(result):
@@ -176,7 +259,19 @@ class MiMo:
                 raise TypeError()
             return message
         except (KeyError, IndexError, TypeError) as exc:
-            raise DemoError("UPSTREAM_INVALID", "MiMo 返回格式无效") from exc
+            raise DemoError("UPSTREAM_INVALID", "模型返回格式无效") from exc
+
+
+class DeepSeekText(_ChatCompletions):
+    def __init__(self, settings: Settings, transport=None):
+        super().__init__(
+            settings,
+            transport,
+            "DeepSeek",
+            "DIGITAL_DEEPSEEK_API_KEY",
+            settings.deepseek_api_key,
+            settings.deepseek_base_url,
+        )
 
     async def chat(self, question: str, history: list[Message]):
         persona = PERSONA
@@ -186,11 +281,12 @@ class MiMo:
             )
         result = await self.call(
             {
-                "model": self.settings.mimo_chat_model,
+                "model": self.settings.deepseek_model,
                 "messages": [{"role": "system", "content": persona}]
                 + [m.model_dump() for m in history]
                 + [{"role": "user", "content": question}],
-                "max_completion_tokens": 4096,
+                "max_tokens": 4096,
+                "thinking": {"type": "disabled"},
             }
         )
         text = self.message(result).get("content")
@@ -200,8 +296,20 @@ class MiMo:
                 "ANSWER_INCOMPLETE", "回答未完整完成，请缩小问题范围或分步提问", 502, True
             )
         if not isinstance(text, str) or not text.strip():
-            raise DemoError("UPSTREAM_INVALID", "MiMo 回答为空")
+            raise DemoError("UPSTREAM_INVALID", "DeepSeek 回答为空")
         return text
+
+
+class MiMo(_ChatCompletions):
+    def __init__(self, settings: Settings, transport=None):
+        super().__init__(
+            settings,
+            transport,
+            "MiMo",
+            "DIGITAL_MIMO_API_KEY",
+            settings.mimo_api_key,
+            settings.mimo_base_url,
+        )
 
     async def transcribe(self, audio: bytes):
         validate_wav(audio)
@@ -261,25 +369,50 @@ def parse_answer_scope(scope):
     return scope
 
 
-async def validate_answer_scope(request, scope):
+async def validate_answer_scope(request, scope, *, deadline=None):
     from app.knowledge.answer import _run_local
     from app.knowledge.api import service
 
-    scope = parse_answer_scope(scope)
-    current = await _run_local(service, request)
-    await _run_local(current.repository.validate_scope, scope)
+    try:
+        async with asyncio.timeout_at(deadline):
+            scope = parse_answer_scope(scope)
+            current = await _run_local(service, request)
+            await _run_local(current.repository.validate_scope, scope)
+    except TimeoutError:
+        from app.agent_harness.runtime import timeout_error
+
+        raise timeout_error() from None
     return current.repository, scope
 
 
-async def answer_turn(app, request, question, history, scope, retrieval_mode="hybrid"):
+async def answer_turn(
+    app,
+    request,
+    question,
+    history,
+    scope,
+    retrieval_mode="hybrid",
+    *,
+    harness,
+    locked_mode=False,
+):
     if scope is None:
-        text = await app.state.mimo.chat(question, history)
+        text = await app.state.text_model.chat(question, history)
         return {"assistant_text": text, "speech_text": text}
-    from app.knowledge.answer import answer
+    from app.agent_harness.runtime import answer
 
-    current_repository, scope = await validate_answer_scope(request, scope)
+    current_repository, scope = await validate_answer_scope(
+        request, scope, deadline=harness.deadline
+    )
     return await answer(
-        app.state.mimo, current_repository, question, history, scope, retrieval_mode
+        app.state.harness_provider,
+        app.state.harness_key,
+        current_repository,
+        question.strip(),
+        scope,
+        harness,
+        mode=retrieval_mode,
+        locked=locked_mode,
     )
 
 
@@ -287,6 +420,9 @@ async def answer_turn(app, request, question, history, scope, retrieval_mode="hy
 def health(request: Request):
     return {
         "status": "ok",
+        "deepseek_configured": bool(
+            request.app.state.settings.deepseek_api_key.get_secret_value().strip()
+        ),
         "mimo_configured": bool(
             request.app.state.mimo.settings.mimo_api_key.get_secret_value().strip()
         ),
@@ -295,6 +431,8 @@ def health(request: Request):
 
 @router.post("/chat/respond")
 async def respond(body: ChatInput, request: Request):
+    from app.agent_harness.runtime import Turn
+
     active = request.app.state.http_turns
     if (body.conversation_id, body.turn_id) in request.app.state.cancelled_http_turns:
         raise DemoError("TURN_CANCELLED", "本次文字请求已取消", 409)
@@ -303,12 +441,24 @@ async def respond(body: ChatInput, request: Request):
         raise DemoError("TURN_BUSY", "当前会话已有请求，请等待或取消", 409)
     scope = parse_answer_scope(body.scope) if body.scope is not None else None
     registry = request.app.state.qa_registry
+    harness = None
+    proofs = request.app.state.delivered_proofs
+    if scope is not None:
+        history = body.harness_history or proofs.recover(body.conversation_id, scope, body.history)
+        harness = Turn.start(body.turn_id, body.conversation_id, history)
     token = registry.register(scope) if scope is not None else None
     current = HttpTurn(
         body.turn_id,
         asyncio.create_task(
             answer_turn(
-                request.app, request, body.user_text, body.history, scope, body.retrieval_mode
+                request.app,
+                request,
+                body.user_text,
+                body.history,
+                scope,
+                body.retrieval_mode,
+                harness=harness,
+                locked_mode=body.mode_locked,
             )
         ),
         scoped=token is not None,
@@ -328,17 +478,39 @@ async def respond(body: ChatInput, request: Request):
         }
         if token is not None:
             response.update(result)
+            deadline = harness.deadline
+
+            async def revalidate():
+                await validate_answer_scope(request, scope, deadline=deadline)
+
             scoped_response = ScopedChatResponse(
-                response, registry, token, current, active, body.conversation_id
+                response,
+                registry,
+                token,
+                current,
+                active,
+                body.conversation_id,
+                revalidate=revalidate,
+                deadline=deadline,
+                on_published=lambda: proofs.remember(
+                    body.conversation_id, scope, body.user_text, result
+                ),
             )
             response_owns_cleanup = True
             return scoped_response
         return response
     except asyncio.CancelledError:
         if token is not None and token.invalid:
+            log_knowledge_delivery(body.turn_id, "SCOPE_INVALID")
             raise DemoError("SCOPE_INVALID", "所选资料已删除，请重新选择", 409) from None
         if current.cancelled:
+            if token is not None:
+                log_knowledge_delivery(body.turn_id, "TURN_CANCELLED")
             raise DemoError("TURN_CANCELLED", "本次文字请求已取消", 409) from None
+        raise
+    except DemoError as error:
+        if token is not None:
+            log_knowledge_delivery(body.turn_id, error.code)
         raise
     finally:
         if token is not None and not response_owns_cleanup:

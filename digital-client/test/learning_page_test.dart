@@ -183,6 +183,7 @@ void main() {
     addTearDown(tester.view.reset);
     final source = {
       'document_id': 'document',
+      'parse_version': 'version',
       'block_id': 'block',
       'locator': {'kind': 'markdown', 'paragraph': 1},
     };
@@ -223,10 +224,19 @@ void main() {
       } else if (request.url.path.endsWith('/confirm') ||
           request.url.path.endsWith('/records/record')) {
         result = record;
-      } else if (request.url.path.endsWith('/content')) {
+      } else if (request.url.path.endsWith('/sources/status')) {
+        final sources = jsonDecode(request.body)['sources'] as List;
         result = {
           'items': [
-            {'id': 'block', 'text': '原文：使用分类条件求和。'},
+            for (final source in sources)
+              {...source as Map, 'status': 'available'},
+          ],
+        };
+      } else if (request.url.path.endsWith('/content')) {
+        expect(request.url.queryParameters['parseVersion'], 'version');
+        result = {
+          'items': [
+            {'id': 'block', 'parse_version': 'version', 'text': '原文：使用分类条件求和。'},
           ],
         };
       } else if (request.url.path.endsWith('/actions')) {

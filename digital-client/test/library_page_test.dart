@@ -12,7 +12,7 @@ void main() {
     (const Size(1280, 720), true),
     (const Size(390, 844), false),
   ]) {
-    testWidgets('library organizes import, documents and search at $size', (
+    testWidgets('library organizes import, documents and asking at $size', (
       tester,
     ) async {
       tester.view.physicalSize = size;
@@ -37,33 +37,316 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
-            body: LibraryPane(controller: controller, onClose: () {}),
+            body: LibraryPane(
+              controller: controller,
+              onClose: () {},
+              onAskAboutScope: (_) async {},
+            ),
           ),
         ),
       );
 
       final import = tester.getCenter(find.text('上传资料'));
       final document = tester.getCenter(find.text('桌面与移动共用资料'));
-      final search = tester.getCenter(find.text('检索资料'));
+      final ask = find.widgetWithText(FilledButton, '到会话中问资料');
       if (wide) {
-        expect(search.dx, greaterThan(document.dx));
-        expect(search.dy, closeTo(import.dy, 8));
+        expect(tester.widget<FilledButton>(ask).onPressed, isNotNull);
+        expect(tester.getCenter(ask).dx, greaterThan(document.dx));
         expect(find.text('处理状态'), findsOneWidget);
         expect(find.text('DOCX'), findsOneWidget);
       } else {
-        expect(search.dy, greaterThan(document.dy));
+        expect(ask, findsNothing);
         expect(find.text('处理状态'), findsNothing);
         expect(find.text('DOCX · 未分类'), findsOneWidget);
       }
       expect(find.text('可使用'), findsOneWidget);
-      expect(tester.widget<TextField>(find.byType(TextField)).enabled, isFalse);
+      expect(find.byType(TextField), wide ? findsOneWidget : findsNothing);
       expect(document.dy, greaterThan(import.dy));
       expect(find.text('导入资料'), findsOneWidget);
       expect(find.text('知识整理'), findsOneWidget);
       expect(find.text('学习记录'), findsOneWidget);
+      if (!wide) {
+        await tester.tap(find.text('检索原文'));
+        await tester.pump();
+        expect(find.byType(TextField), findsOneWidget);
+        expect(find.text('桌面与移动共用资料'), findsNothing);
+        expect(tester.widget<FilledButton>(ask).onPressed, isNotNull);
+      }
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('opening the library from learning results shows progress', (
+    tester,
+  ) async {
+    final client = MockClient((request) async {
+      expect(request.url.path, '/api/v1/learning/progress');
+      return http.Response('{"items": [], "total": 0}', 200);
+    });
+    addTearDown(client.close);
+    final library = LibraryController(api: 'http://local', client: client);
+    addTearDown(library.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: LibraryPane(
+            controller: library,
+            onClose: () {},
+            showProgress: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '学习进度'))
+          .selected,
+      isTrue,
+    );
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('知识库'), findsOneWidget);
+  });
+
+  testWidgets('original search keeps its query and checks the source version', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final document = {
+      'id': 'search-document',
+      'display_name': '检索笔记',
+      'status': 'ready',
+      'format': 'markdown',
+      'active_parse_version': 'version-2',
+    };
+    final scope = {
+      'documents': [
+        {
+          'document_id': 'search-document',
+          'parse_version': 'version-2',
+          'chapter_id': null,
+        },
+      ],
+    };
+    final hit = {
+      'display_name': '检索笔记',
+      'document_id': 'search-document',
+      'parse_version': 'version-2',
+      'block_id': 'block-1',
+      'quote': '相关原文片段',
+      'locator': {'kind': 'markdown', 'paragraph': 2},
+      'start_offset': 1,
+      'end_offset': 7,
+    };
+    final sent = <Map<String, dynamic>>[];
+    var stale = false;
+    final client = MockClient((request) async {
+      http.Response reply(Map value, [int status = 200]) => http.Response(
+        jsonEncode(value),
+        status,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+      if (request.url.path.endsWith('/documents')) {
+        return reply({
+          'items': [document],
+          'total': 1,
+        });
+      }
+      if (request.url.path.endsWith('/scopes/validate')) {
+        expect(jsonDecode(request.body), scope);
+        return reply({
+          'documents': [document],
+        });
+      }
+      if (request.url.path.endsWith('/sources/status')) {
+        expect(jsonDecode(request.body)['sources'].single['quote'], '相关原文片段');
+        return reply({
+          'items': [
+            {...hit, 'status': 'available'},
+          ],
+        });
+      }
+      if (request.url.path.endsWith('/content')) {
+        expect(request.url.queryParameters['blockId'], 'block-1');
+        expect(request.url.queryParameters['parseVersion'], 'version-2');
+        return reply({
+          'items': [
+            {
+              'id': 'block-1',
+              'parse_version': 'version-2',
+              'text': '中相关原文片段及其上下文',
+            },
+          ],
+        });
+      }
+      expect(request.url.path, endsWith('/knowledge/search'));
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      expect(body['scope'], scope);
+      sent.add(body);
+      if (stale)
+        return reply({
+          'error': {'message': '资料已失效'},
+        }, 409);
+      return reply({
+        'items': body['query'] == '命中' ? [hit] : [],
+      });
+    });
+    addTearDown(client.close);
+    final library = LibraryController(api: 'http://local', client: client)
+      ..documents = [document]
+      ..total = 1;
+    addTearDown(library.dispose);
+    final continued = <Map<String, dynamic>>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: LibraryPane(
+            controller: library,
+            onClose: () {},
+            onAskAboutScope: (scope) async => continued.add(scope),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('检索原文'));
+    await tester.pumpAndSettle();
+    final search = find.widgetWithText(FilledButton, '检索');
+    expect(tester.widget<FilledButton>(search).onPressed, isNull);
+    await tester.tap(find.text('选择资料范围'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(CheckboxListTile, '检索笔记'));
+    await tester.tap(find.text('确认范围'));
+    await tester.pumpAndSettle();
+    final input = find.byType(TextField);
+    await tester.enterText(input, '命中');
+    await tester.pumpAndSettle();
+    await tester.tap(search);
+    await tester.pumpAndSettle();
+    expect(find.text('1 条命中'), findsOneWidget);
+    expect(find.text('相关原文片段'), findsOneWidget);
+    await tester.tap(find.textContaining('查看原文'));
+    await tester.pumpAndSettle();
+    expect(find.text('资料原文'), findsOneWidget);
+    expect(find.text('中相关原文片段及其上下文', findRichText: true), findsOneWidget);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(input).controller?.text, '命中');
+    expect(find.text('1 条命中'), findsOneWidget);
+    await tester.tap(find.text('到会话中问资料'));
+    await tester.pumpAndSettle();
+    expect(continued, isEmpty);
+    await tester.tap(find.text('确认范围'));
+    await tester.pumpAndSettle();
+    expect(continued, [scope]);
+    await tester.enterText(input, 'miss');
+    await tester.pumpAndSettle();
+    await tester.tap(search);
+    await tester.pumpAndSettle();
+    expect(find.text('没有找到匹配的原文'), findsOneWidget);
+    stale = true;
+    await tester.tap(search);
+    await tester.pumpAndSettle();
+    expect(find.text('资料范围已失效，请重新选择'), findsOneWidget);
+    expect(tester.widget<FilledButton>(search).onPressed, isNull);
+    expect(sent.map((body) => body['query']), ['命中', 'miss', 'miss']);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'document detail confirms before applying a versioned scope or studying',
+    (tester) async {
+      final document = {
+        'id': 'document-1',
+        'display_name': '细胞结构',
+        'status': 'ready',
+        'active_parse_version': 'version-2',
+      };
+      final validated = <dynamic>[];
+      final asked = <Map<String, dynamic>>[];
+      final studied = <(String, String)>[];
+      final client = MockClient((request) async {
+        if (request.url.path.endsWith('/chapters')) {
+          return http.Response(
+            jsonEncode({
+              'items': [
+                {'id': 'chapter-1', 'title': '细胞膜', 'available': true},
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        expect(request.url.path, endsWith('/scopes/validate'));
+        validated.add(jsonDecode(request.body));
+        return http.Response('{}', 200);
+      });
+      addTearDown(client.close);
+      final library = LibraryController(
+        api: 'http://local',
+        storage: LibraryPendingStorage(read: () => null, write: (_) {}),
+        client: client,
+      )..selected = document;
+      addTearDown(library.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: LibraryPane(
+              controller: library,
+              onClose: () {},
+              onAskAboutScope: (scope) async => asked.add(scope),
+              onStartWholeDocument: (id, version) async =>
+                  studied.add((id, version)),
+            ),
+          ),
+        ),
+      );
+
+      final ask = find.text('到会话中问资料');
+      await tester.tap(ask);
+      await tester.pumpAndSettle();
+      expect(find.text('确认提问范围'), findsOneWidget);
+      expect(asked, isEmpty);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(validated, isEmpty);
+
+      await tester.tap(ask);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(DropdownButton<String>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('章节').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('细胞膜'));
+      await tester.pumpAndSettle();
+      expect(asked, isEmpty);
+      await tester.tap(find.text('确认范围'));
+      await tester.pumpAndSettle();
+      final scope = {
+        'documents': [
+          {
+            'document_id': 'document-1',
+            'parse_version': 'version-2',
+            'chapter_id': 'chapter-1',
+          },
+        ],
+      };
+      expect(validated, [scope]);
+      expect(asked, [scope]);
+
+      await tester.tap(find.text('带我学习'));
+      await tester.pumpAndSettle();
+      expect(find.text('开始整份资料学习？'), findsOneWidget);
+      expect(studied, isEmpty);
+      await tester.tap(find.text('确认学习'));
+      await tester.pumpAndSettle();
+      expect(studied, [('document-1', 'version-2')]);
+    },
+  );
 
   testWidgets('the import entry shows limits published by the server', (
     tester,

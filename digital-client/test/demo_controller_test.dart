@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:digital_companion_demo/demo_controller.dart';
+import 'package:digital_companion_demo/runtime_health/turn_activity.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -292,6 +293,49 @@ void main() {
   );
 
   test(
+    'turn activity separates text processing, synthesis and confirmed playback',
+    () async {
+      final response = Completer<http.Response>();
+      final synthesis = Completer<void>();
+      player.startGate = Completer<void>();
+      demo = DemoController(
+        recorder: recorder,
+        createPlayer: player.create,
+        client: MockClient((request) async {
+          if (request.url.path.endsWith('/chat/respond'))
+            return response.future;
+          await synthesis.future;
+          return speechResponse(request);
+        }),
+      )..textAutoSpeak = true;
+      final pending = demo.sendText('问题');
+      await flush();
+      final activity = demo.turnActivity!;
+      expect(activity.turnId, demo.messages.single['turn_id']);
+      expect(activity.steps.single.stage, TurnActivityStage.response);
+      expect(activity.steps.single.state, TurnActivityState.running);
+      response.complete(http.Response('{"assistant_text":"Answer"}', 200));
+      await flush();
+      expect(activity.steps.last.stage, TurnActivityStage.synthesis);
+      expect(activity.steps.last.state, TurnActivityState.running);
+      synthesis.complete();
+      await flush();
+      expect(activity.steps.last.state, TurnActivityState.completed);
+      expect(activity.steps.last.elapsedMilliseconds, isNotNull);
+      expect(activity.steps, hasLength(2));
+      expect(demo.playing, isFalse);
+      player.startGate!.complete();
+      await pending;
+      expect(activity.steps.last.stage, TurnActivityStage.playback);
+      expect(activity.steps.last.state, TurnActivityState.running);
+      player.complete.add(null);
+      await flush();
+      expect(activity.steps.last.state, TurnActivityState.completed);
+      expect(activity.steps.last.elapsedMilliseconds, isNotNull);
+    },
+  );
+
+  test(
     'busy sends one request and cancel suppresses a late HTTP answer',
     () async {
       final response = Completer<http.Response>();
@@ -318,6 +362,10 @@ void main() {
       response.complete(http.Response('{"assistant_text":"late"}', 200));
       await pending;
       expect(demo.messages, hasLength(1));
+      expect(
+        demo.turnActivity!.steps.single.state,
+        TurnActivityState.cancelled,
+      );
       expect(demo.busy, isFalse);
     },
   );
@@ -458,9 +506,22 @@ void main() {
         await flush();
         final frames = socket.sink.sent.whereType<Uint8List>().toList();
         expect(frames.last.length, 1056);
+        final turnId = demo.turn;
         answer(socket, demo);
         await flush();
         expect(demo.playing, isTrue);
+        final activity = demo.turnActivity!;
+        expect(activity.turnId, turnId);
+        expect(
+          activity.steps.map((step) => step.stage),
+          TurnActivityStage.values,
+        );
+        expect(
+          activity.steps
+              .singleWhere((step) => step.stage == TurnActivityStage.synthesis)
+              .elapsedMilliseconds,
+          isNull,
+        );
         expect(demo.gated, isTrue);
         await Future<void>.delayed(const Duration(milliseconds: 330));
         expect(recorder.starts, round + 1);
@@ -470,6 +531,7 @@ void main() {
         player.complete.add(null);
         await flush();
         expect(demo.mouth, 0);
+        expect(activity.steps.last.state, TurnActivityState.completed);
         expect(socket.commands.last['event'], 'playback.finished');
         socket.event(demo, 'turn.completed');
         await flush();

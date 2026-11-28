@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../conversations/models.dart';
 import '../conversations/repository.dart';
+import 'diagnostics.dart';
 
 class RuntimeHealthPage extends StatefulWidget {
   const RuntimeHealthPage({
@@ -25,10 +26,16 @@ class RuntimeHealthPage extends StatefulWidget {
 
 class _RuntimeHealthPageState extends State<RuntimeHealthPage> {
   late final _client = widget.client ?? http.Client();
+  late final _diagnostics = RuntimeDiagnostics(widget.api, _client);
   bool _loading = true;
+  bool _serverView = false;
+  bool _servicesOpen = false;
+  String? _serverMode, _outcome;
+  TurnSource? _localSource;
   DateTime? _checkedAt;
   List<_ServiceCheck>? _services;
   List<ConversationTurnMetric>? _turns;
+  DiagnosticWindow? _serverWindow;
 
   @override
   void initState() {
@@ -44,14 +51,44 @@ class _RuntimeHealthPageState extends State<RuntimeHealthPage> {
 
   Future<void> _read() async {
     final now = DateTime.now();
-    final (services, turns) = await (_readServices(), _readTurns(now)).wait;
+    final (services, turns, server) = await (
+      _readServices(),
+      _readTurns(now),
+      _diagnostics.read(
+        mode: _serverMode,
+        outcome: _serverView ? _outcome : null,
+      ),
+    ).wait;
     if (!mounted) return;
     setState(() {
+      if (_checkedAt == null && (server?.number('turn_count') ?? 0) > 0) {
+        _serverView = true;
+      }
       _services = services;
       _turns = turns;
+      _serverWindow = server;
       _checkedAt = DateTime.now();
       _loading = false;
     });
+  }
+
+  void _switchSource(bool server) {
+    if (_loading || _serverView == server) return;
+    setState(() {
+      _serverView = server;
+      _outcome = null;
+    });
+    if (server) _refresh();
+  }
+
+  void _filterOutcome(String? outcome) {
+    setState(() => _outcome = outcome);
+    if (_serverView) _refresh();
+  }
+
+  void _filterMode(String? mode) {
+    setState(() => _serverMode = mode);
+    _refresh();
   }
 
   Future<void> _refresh() async {
@@ -103,12 +140,34 @@ class _RuntimeHealthPageState extends State<RuntimeHealthPage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final turns = _turns;
+    final turns = _turns
+        ?.where(
+          (turn) =>
+              (_localSource == null || turn.source == _localSource) &&
+              (_outcome == null || turn.status.name == _outcome),
+        )
+        .toList();
     final services = _services;
     final wide = MediaQuery.sizeOf(context).width >= 740;
+    final section = _serverView ? _serverWindow?.turns.length : turns?.length;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('运行体检'),
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back),
+          tooltip: '返回对话',
+          onPressed: Navigator.canPop(context)
+              ? () => Navigator.pop(context)
+              : null,
+        ),
+        title: Row(
+          children: [
+            const Flexible(
+              child: Text('运行体检', overflow: TextOverflow.ellipsis),
+            ),
+            const SizedBox(width: 12),
+            _StatusMark('只读', colors.primary),
+          ],
+        ),
         titleTextStyle: theme.textTheme.titleLarge?.copyWith(
           fontWeight: FontWeight.w700,
         ),
@@ -151,53 +210,163 @@ class _RuntimeHealthPageState extends State<RuntimeHealthPage> {
                   child: SingleChildScrollView(
                     physics: const AlwaysScrollableScrollPhysics(),
                     padding: EdgeInsets.fromLTRB(
-                      wide ? 40 : 16,
-                      wide ? 30 : 20,
-                      wide ? 40 : 16,
+                      wide ? 24 : 16,
+                      20,
+                      wide ? 24 : 16,
                       36,
                     ),
                     child: Align(
                       alignment: Alignment.topCenter,
                       child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 1120),
+                        constraints: const BoxConstraints(maxWidth: 1440),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            _SectionTitle('运行状态', _time(_checkedAt!)),
-                            const SizedBox(height: 12),
+                            _SectionTitle(
+                              '最近 7 天',
+                              '更新于 ${_time(_checkedAt!)}',
+                            ),
+                            const SizedBox(height: 10),
+                            SegmentedButton<bool>(
+                              showSelectedIcon: false,
+                              segments: const [
+                                ButtonSegment(
+                                  value: false,
+                                  label: Text('本浏览器回合'),
+                                ),
+                                ButtonSegment(
+                                  value: true,
+                                  label: Text('服务端诊断'),
+                                ),
+                              ],
+                              selected: {_serverView},
+                              onSelectionChanged: _loading
+                                  ? null
+                                  : (value) => _switchSource(value.single),
+                            ),
+                            const SizedBox(height: 16),
+                            if (_serverView)
+                              _ServerOverview(_serverWindow)
+                            else
+                              _MetricGrid(turns),
+                            const SizedBox(height: 8),
+                            Text(
+                              _serverView
+                                  ? '统计资料问答、教学追问，以及读取资料生成摘要、计划和考题的回合'
+                                  : '覆盖本浏览器已保存的会话回合',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: colors.onSurfaceVariant,
+                              ),
+                            ),
+                            const SizedBox(height: 16),
                             _HealthPanel(
-                              child: _ServiceList([
-                                ...?services,
-                                if (turns != null)
-                                  const _ServiceCheck(
-                                    '本地会话库',
-                                    'ok',
-                                    '已读取回合记录。',
-                                    id: 'conversation_database',
+                              child: ExpansionTile(
+                                initiallyExpanded: _servicesOpen,
+                                onExpansionChanged: (value) =>
+                                    _servicesOpen = value,
+                                title: Wrap(
+                                  spacing: 12,
+                                  runSpacing: 4,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    Text(_serverView ? '服务端诊断' : '本浏览器记录'),
+                                    Text(
+                                      services?.every(
+                                                (item) => item.status == 'ok',
+                                              ) ==
+                                              true
+                                          ? '服务检查正常'
+                                          : '服务有待检查项',
+                                      style: theme.textTheme.bodySmall,
+                                    ),
+                                  ],
+                                ),
+                                children: [
+                                  _ServiceList([
+                                    ...?services,
+                                    if (_turns != null)
+                                      const _ServiceCheck(
+                                        '本地会话库',
+                                        'ok',
+                                        '已读取回合记录。',
+                                        id: 'conversation_database',
+                                      )
+                                    else
+                                      const _ServiceCheck(
+                                        '本地会话库',
+                                        'unavailable',
+                                        '暂时无法读取回合记录。',
+                                        id: 'conversation_database',
+                                      ),
+                                  ]),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 24),
+                            _SectionTitle(
+                              '回合明细',
+                              section == null
+                                  ? null
+                                  : '最新 ${math.min(section, 50)} 条',
+                            ),
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 8,
+                              children: [
+                                if (_serverView)
+                                  _FilterChoice(
+                                    label: '模式',
+                                    value: _serverMode,
+                                    choices: const {
+                                      'material': '资料问答',
+                                      'study': '资料学习',
+                                    },
+                                    onChanged: _loading ? null : _filterMode,
                                   )
                                 else
-                                  const _ServiceCheck(
-                                    '本地会话库',
-                                    'unavailable',
-                                    '暂时无法读取回合记录。',
-                                    id: 'conversation_database',
+                                  _FilterChoice(
+                                    label: '输入',
+                                    value: _localSource?.name,
+                                    choices: const {
+                                      'text': '文字',
+                                      'voice': '语音',
+                                    },
+                                    onChanged: (source) => setState(() {
+                                      _localSource = source == null
+                                          ? null
+                                          : TurnSource.values.byName(source);
+                                    }),
                                   ),
-                              ]),
-                            ),
-                            const SizedBox(height: 30),
-                            const _SectionTitle('本地回合统计', '最近 7 天'),
-                            const SizedBox(height: 12),
-                            _MetricGrid(turns),
-                            const SizedBox(height: 30),
-                            _SectionTitle(
-                              '回合记录',
-                              turns == null
-                                  ? null
-                                  : '最新 ${math.min(turns.length, 50)} 条',
+                                _FilterChoice(
+                                  label: '结果',
+                                  value: _outcome,
+                                  choices: const {
+                                    'completed': '已完成',
+                                    'failed': '失败',
+                                    'cancelled': '已取消',
+                                  },
+                                  onChanged: _loading ? null : _filterOutcome,
+                                ),
+                              ],
                             ),
                             const SizedBox(height: 12),
                             _HealthPanel(
-                              child: _TurnList(turns?.take(50).toList()),
+                              child: _serverView
+                                  ? _ServerTable(
+                                      _serverWindow?.turns,
+                                      onOpen: (turn) => _openDetail(
+                                        id: turn.value('turn_id'),
+                                        server: turn,
+                                      ),
+                                    )
+                                  : _TurnList(
+                                      turns?.take(50).toList(),
+                                      onOpen: (turn) => _openDetail(
+                                        id: turn.turnId,
+                                        local: turn,
+                                      ),
+                                    ),
                             ),
                           ],
                         ),
@@ -208,6 +377,36 @@ class _RuntimeHealthPageState extends State<RuntimeHealthPage> {
               ),
           ],
         ),
+      ),
+    );
+  }
+
+  Future<void> _openDetail({
+    required String? id,
+    ConversationTurnMetric? local,
+    DiagnosticTurn? server,
+  }) async {
+    final detail = id == null ? null : _diagnostics.detail(id);
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        scrollable: true,
+        title: const Text('本轮详情'),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 580),
+          child: _TurnDetail(
+            id: id,
+            local: local,
+            server: server,
+            detail: detail,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('关闭'),
+          ),
+        ],
       ),
     );
   }
@@ -257,16 +456,16 @@ class _HealthPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    return Container(
+    return Material(
       clipBehavior: Clip.antiAlias,
-      decoration: BoxDecoration(
-        color: highlighted
-            ? Color.alphaBlend(
-                colors.primary.withValues(alpha: 0.055),
-                colors.surface,
-              )
-            : colors.surface,
-        border: Border.all(color: colors.outlineVariant.withValues(alpha: 0.8)),
+      color: highlighted
+          ? Color.alphaBlend(
+              colors.primary.withValues(alpha: 0.055),
+              colors.surface,
+            )
+          : colors.surface,
+      shape: RoundedRectangleBorder(
+        side: BorderSide(color: colors.outlineVariant),
         borderRadius: BorderRadius.circular(14),
       ),
       child: child,
@@ -325,6 +524,7 @@ class _ServiceList extends StatelessWidget {
                             'api' => Icons.monitor_heart_outlined,
                             'knowledge_database' => Icons.storage_outlined,
                             'model_configuration' => Icons.tune_outlined,
+                            'voice_configuration' => Icons.mic_outlined,
                             'conversation_database' => Icons.chat_outlined,
                             _ => Icons.checklist_outlined,
                           },
@@ -580,9 +780,10 @@ class _EmptyState extends StatelessWidget {
 }
 
 class _TurnList extends StatelessWidget {
-  const _TurnList(this.turns);
+  const _TurnList(this.turns, {required this.onOpen});
 
   final List<ConversationTurnMetric>? turns;
+  final ValueChanged<ConversationTurnMetric> onOpen;
 
   @override
   Widget build(BuildContext context) {
@@ -603,41 +804,44 @@ class _TurnList extends StatelessWidget {
                 children: [
                   for (final (index, turn) in rows.indexed) ...[
                     if (index > 0) const Divider(height: 1),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Wrap(
-                            alignment: WrapAlignment.spaceBetween,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            spacing: 12,
-                            runSpacing: 6,
-                            children: [
-                              Text(
-                                '${_time(_started(turn))} · ${_source(turn)}',
-                                style: theme.textTheme.titleSmall,
-                              ),
-                              _TurnStatus(turn),
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          DefaultTextStyle(
-                            style: theme.textTheme.bodySmall!.copyWith(
-                              color: colors.onSurfaceVariant,
-                            ),
-                            child: Wrap(
-                              spacing: 10,
-                              runSpacing: 4,
+                    InkWell(
+                      onTap: () => onOpen(turn),
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Wrap(
+                              alignment: WrapAlignment.spaceBetween,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 12,
+                              runSpacing: 6,
                               children: [
-                                Text('会话 ${_session(turn)}'),
-                                Text('生成 ${_elapsed(turn)}'),
-                                Text('输出 ${turn.outputCharacters} 字'),
-                                Text('引用 ${turn.citations}'),
+                                Text(
+                                  '${_time(_started(turn))} · ${_source(turn)}',
+                                  style: theme.textTheme.titleSmall,
+                                ),
+                                _TurnStatus(turn),
                               ],
                             ),
-                          ),
-                        ],
+                            const SizedBox(height: 6),
+                            DefaultTextStyle(
+                              style: theme.textTheme.bodySmall!.copyWith(
+                                color: colors.onSurfaceVariant,
+                              ),
+                              child: Wrap(
+                                spacing: 10,
+                                runSpacing: 4,
+                                children: [
+                                  Text('会话 ${_session(turn)}'),
+                                  Text('生成 ${_elapsed(turn)}'),
+                                  Text('输出 ${turn.outputCharacters} 字'),
+                                  Text('引用 ${turn.citations}'),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ],
@@ -675,6 +879,7 @@ class _TurnList extends StatelessWidget {
               rows: [
                 for (final turn in rows)
                   DataRow(
+                    onSelectChanged: (_) => onOpen(turn),
                     cells: [
                       DataCell(Text(_time(_started(turn)))),
                       DataCell(
@@ -691,6 +896,7 @@ class _TurnList extends StatelessWidget {
                     ],
                   ),
               ],
+              showCheckboxColumn: false,
             ),
             if (empty != null) empty,
           ],
@@ -716,6 +922,380 @@ class _TurnStatus extends StatelessWidget {
     };
     return _StatusMark(_status(turn), color);
   }
+}
+
+class _FilterChoice extends StatelessWidget {
+  const _FilterChoice({
+    required this.label,
+    required this.value,
+    required this.choices,
+    required this.onChanged,
+  });
+
+  final String label;
+  final String? value;
+  final Map<String, String> choices;
+  final ValueChanged<String?>? onChanged;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    width: 155,
+    child: InputDecorator(
+      decoration: InputDecoration(
+        labelText: label,
+        border: const OutlineInputBorder(),
+        contentPadding: const EdgeInsets.fromLTRB(12, 1, 10, 1),
+      ),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<String>(
+          value: value ?? '',
+          isExpanded: true,
+          onChanged: onChanged == null
+              ? null
+              : (item) => onChanged!(item == '' ? null : item),
+          items: [
+            const DropdownMenuItem(value: '', child: Text('全部')),
+            for (final item in choices.entries)
+              DropdownMenuItem(value: item.key, child: Text(item.value)),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+class _ServerOverview extends StatelessWidget {
+  const _ServerOverview(this.window);
+  final DiagnosticWindow? window;
+
+  @override
+  Widget build(BuildContext context) {
+    final report = window;
+    if (report == null) {
+      return const _HealthPanel(
+        child: _EmptyState('服务端诊断暂不可用，可以刷新重试。', unavailable: true),
+      );
+    }
+    final calls = report.number('tool_calls');
+    final toolFailures = report.number('tool_failures') ?? 0;
+    final toolFinished = report.number('tool_finished') ?? 0;
+    final completed = report.number('completed_count') ?? 0;
+    final failed = report.number('failed_count') ?? 0;
+    final knownUsage = report.number('usage_calls') ?? 0;
+    final modelCalls = report.number('model_calls') ?? 0;
+    final measures = [
+      (
+        '回合数',
+        _number(report.number('turn_count')),
+        '生成失败 ${_rate(failed, completed + failed)} · $failed / ${completed + failed}',
+      ),
+      ('工具调用', _number(calls), '实际执行次数'),
+      (
+        '工具失败率',
+        _rate(toolFailures, toolFinished),
+        '失败 $toolFailures / 结束 $toolFinished',
+      ),
+      ('平均查证耗时', _timeValue(report.number('avg_ms')), '完成回合 · $completed 条'),
+      ('P95 查证耗时', _timeValue(report.number('p95_ms')), '完成回合 · $completed 条'),
+      (
+        'Token 输入／输出',
+        knownUsage == 0
+            ? '未采集'
+            : '${_number(report.number('input_tokens'))} / ${_number(report.number('output_tokens'))}',
+        '已回传用量 $knownUsage / $modelCalls 次',
+      ),
+    ];
+    return LayoutBuilder(
+      builder: (context, space) {
+        const gap = 12.0;
+        final columns = space.maxWidth >= 1080
+            ? 6
+            : space.maxWidth >= 600
+            ? 3
+            : 2;
+        final width = (space.maxWidth - (columns - 1) * gap) / columns;
+        return Column(
+          children: [
+            for (var start = 0; start < measures.length; start += columns) ...[
+              if (start > 0) const SizedBox(height: gap),
+              IntrinsicHeight(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (
+                      var i = start;
+                      i < math.min(start + columns, measures.length);
+                      i++
+                    ) ...[
+                      if (i > start) const SizedBox(width: gap),
+                      SizedBox(
+                        width: width,
+                        child: _HealthPanel(child: _Measure(measures[i])),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+            if (report.models.isNotEmpty)
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton.icon(
+                  icon: const Icon(Icons.analytics_outlined, size: 18),
+                  label: const Text('按模型查看 Token'),
+                  onPressed: () => showDialog<void>(
+                    context: context,
+                    builder: (context) => AlertDialog(
+                      scrollable: true,
+                      title: const Text('模型 Token 用量'),
+                      content: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          for (final model in report.models) ...[
+                            Text(
+                              model['model'] == '-'
+                                  ? '模型名未采集'
+                                  : '${model['model']}',
+                            ),
+                            Text(
+                              model['usage_calls'] == 0
+                                  ? 'Token 未采集'
+                                  : '输入 ${model['input_tokens']} · 输出 ${model['output_tokens']}',
+                            ),
+                            Text(
+                              '已回传用量 ${model['usage_calls']} / ${model['model_calls']} 次',
+                            ),
+                            const Divider(),
+                          ],
+                        ],
+                      ),
+                      actions: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(context),
+                          child: const Text('关闭'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _ServerTable extends StatelessWidget {
+  const _ServerTable(this.turns, {required this.onOpen});
+  final List<DiagnosticTurn>? turns;
+  final ValueChanged<DiagnosticTurn> onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final items = turns ?? [];
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return LayoutBuilder(
+      builder: (context, space) {
+        final wide = space.maxWidth >= 850;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (wide)
+              ColoredBox(
+                color: colors.primary.withValues(alpha: .06),
+                child: _serverColumns(const [
+                  '时间',
+                  '模式',
+                  '会话',
+                  '状态',
+                  '工具／失败',
+                  '耗时',
+                  'Token 入／出',
+                  '错误码',
+                ], style: theme.textTheme.labelLarge),
+              ),
+            if (items.isEmpty)
+              _EmptyState(
+                turns == null ? '无法读取服务端回合记录' : '最近 7 天暂无符合条件的回合',
+                unavailable: turns == null,
+              )
+            else if (wide)
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 430),
+                child: ListView.separated(
+                  primary: false,
+                  shrinkWrap: true,
+                  padding: EdgeInsets.zero,
+                  itemCount: items.length,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (_, index) {
+                    final turn = items[index];
+                    return InkWell(
+                      onTap: () => onOpen(turn),
+                      child: _serverColumns([
+                        _serverTime(turn),
+                        turn.mode,
+                        _short(turn.value('conversation_id')),
+                        turn.status,
+                        '${_number(turn.number('tool_calls'))} / ${_number(turn.number('tool_failures'))}',
+                        _timeValue(turn.number('elapsed_ms')),
+                        _turnTokens(turn),
+                        turn.value('outcome') == 'failed'
+                            ? turn.value('status') ?? '—'
+                            : '—',
+                      ], style: theme.textTheme.bodySmall),
+                    );
+                  },
+                ),
+              )
+            else
+              for (final (index, turn) in items.indexed) ...[
+                if (index > 0) const Divider(height: 1),
+                ListTile(
+                  onTap: () => onOpen(turn),
+                  title: Text('${turn.mode} · ${turn.status}'),
+                  subtitle: Text(
+                    '${_serverTime(turn)} · ${_timeValue(turn.number('elapsed_ms'))}',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                ),
+              ],
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _serverColumns(List<String> fields, {required TextStyle? style}) =>
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+        child: Row(
+          children: [
+            for (final (index, field) in fields.indexed)
+              Expanded(
+                flex: index == 0 || index == 7 ? 3 : 2,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: Text(
+                    field,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: {4, 5, 6}.contains(index)
+                        ? TextAlign.right
+                        : TextAlign.start,
+                    style: style?.copyWith(
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      );
+}
+
+class _TurnDetail extends StatelessWidget {
+  const _TurnDetail({required this.id, this.local, this.server, this.detail});
+  final String? id;
+  final ConversationTurnMetric? local;
+  final DiagnosticTurn? server;
+  final Future<DiagnosticTurn?>? detail;
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<DiagnosticTurn?>(
+    future: detail,
+    builder: (context, snapshot) {
+      final observed = snapshot.data ?? server;
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (id != null) SelectableText('回合 ID $id'),
+          if (local case final turn?)
+            Text(
+              '本浏览器 · ${_source(turn)} · ${_status(turn)} · 生成 ${_elapsed(turn)}',
+            ),
+          const SizedBox(height: 8),
+          if (observed case final turn?) ...[
+            Text('服务端 · ${turn.mode} · ${turn.status}'),
+            if (turn.status == '失败') Text('错误码 ${turn.value('status') ?? '—'}'),
+            if (turn.value('operation_id') case final operation?)
+              SelectableText('学习操作 ID $operation'),
+            Text('查证总耗时 ${_timeValue(turn.number('elapsed_ms'))}'),
+            Text(
+              '工具调用 ${_number(turn.number('tool_calls'))} · 失败 ${_number(turn.number('tool_failures'))}',
+            ),
+            Text('Token 输入／输出 ${_turnTokens(turn)}'),
+            if (turn.steps.isNotEmpty) const SizedBox(height: 8),
+            for (final step in turn.steps) ...[
+              const Divider(height: 14),
+              Text(_stepLabel(step)),
+              Text(
+                _stepInfo(step),
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+          ],
+          if (snapshot.connectionState == ConnectionState.waiting)
+            const LinearProgressIndicator()
+          else if (snapshot.data == null)
+            Text(server == null ? '本轮服务端诊断未采集或暂不可用。' : '步骤明细暂不可用。'),
+        ],
+      );
+    },
+  );
+}
+
+String _short(String? value) => value?.split('-').first ?? '—';
+String _number(int? value) => value?.toString() ?? '—';
+String _rate(int failure, int finished) =>
+    finished == 0 ? '—' : '${(100 * failure / finished).toStringAsFixed(1)}%';
+String _timeValue(int? value) => value == null ? '—' : _duration(value);
+String _serverTime(DiagnosticTurn turn) {
+  final value = DateTime.tryParse(turn.value('started_at') ?? '');
+  return value == null ? '—' : _time(value.toLocal());
+}
+
+String _turnTokens(DiagnosticTurn turn) =>
+    (turn.number('usage_calls') ?? 0) == 0
+    ? '未采集'
+    : '${_number(turn.number('input_tokens'))} / ${_number(turn.number('output_tokens'))}';
+
+String _stepLabel(Map<String, dynamic> step) =>
+    switch ((step['stage'], step['name'])) {
+      ('work_order', _) => '准备本轮资料范围',
+      ('tool', 'search_material') => '检索资料',
+      ('tool', 'read_source') => '读取原文',
+      ('tool', 'read_learning_material') => '读取学习资料',
+      ('tool', _) => '工具请求',
+      ('model', _) => '组织回答',
+      ('verify', _) => '出处核验',
+      _ => '记录步骤',
+    };
+
+String _stepInfo(Map<String, dynamic> step) {
+  final status = switch ((step['disposition'], step['status'])) {
+    ('cached', _) => '复用结果',
+    ('rejected', _) => '请求被拒绝',
+    ('limited' || 'retry_limited', _) => '已达到调用上限',
+    (_, 'ok' || 'ready') => '完成',
+    (_, 'empty') => '无命中',
+    (_, 'cancelled') => '已取消',
+    (_, final value) => '异常 ${value ?? '—'}',
+  };
+  final elapsed = step['elapsed_ms'];
+  final name = step['name'];
+  final input = step['input_tokens'];
+  final output = step['output_tokens'];
+  return [
+    status,
+    if (elapsed is int) _duration(elapsed),
+    if (name is String && name != '-' && step['stage'] != 'tool') name,
+    if (input is int && output is int) 'Token $input / $output',
+  ].join(' · ');
 }
 
 DateTime _started(ConversationTurnMetric turn) =>

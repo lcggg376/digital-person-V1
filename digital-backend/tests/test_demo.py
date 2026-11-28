@@ -20,9 +20,16 @@ def wav_bytes():
 
 
 def client_with(handler=None):
-    app = create_app(Settings(_env_file=None, mimo_api_key="test-only" if handler else ""))
+    app = create_app(
+        Settings(
+            _env_file=None,
+            mimo_api_key="test-only" if handler else "",
+            deepseek_api_key="fake-text" if handler else "",
+        )
+    )
     if handler:
         app.state.mimo.transport = httpx.MockTransport(handler)
+        app.state.text_model.transport = httpx.MockTransport(handler)
     return TestClient(app)
 
 
@@ -51,7 +58,10 @@ def test_chat_forwards_only_given_context_and_preserves_ids():
     def upstream(request):
         import json
 
+        assert request.url.host == "api.deepseek.com"
+        assert request.headers["authorization"] == "Bearer fake-text"
         requests.append(json.loads(request.content))
+        assert requests[-1]["model"] == "deepseek-flash"
         return httpx.Response(200, json={"choices": [{"message": {"content": "你叫小林"}}]})
 
     with client_with(upstream) as client:

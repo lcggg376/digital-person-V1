@@ -156,6 +156,58 @@ def test_source_deletion_retains_history_and_record_deletion_cannot_resurrect(re
     assert deleted == {"state": {}, "document_id": None, "document_name": None}
 
 
+def test_recent_learning_record_follows_saved_activity(repository):
+    store = LearningStore(repository)
+    first_scope, _ = _scope(repository)
+    second_scope, _ = _scope(repository)
+    first = store.open_whole_document(first_scope, rules_version="2.8")
+    second = store.open_whole_document(second_scope, rules_version="2.8")
+    store.mutate(first["id"], first["revision"], uuid4(), lambda state: None)
+    legacy = store.open_whole_document(first_scope)
+
+    default = store.list_records(workflow="whole_document", rules_version="2.8", limit=1)
+    recent = store.list_records(
+        workflow="whole_document", rules_version="2.8", limit=1, recent=True
+    )
+    unfiltered = store.list_records(workflow="whole_document", limit=1, recent=True)
+    assert default["items"][0]["id"] == second["id"]
+    assert recent["items"][0]["id"] == first["id"]
+    assert unfiltered["items"][0]["id"] == legacy["id"]
+
+
+def test_concurrent_document_opens_resume_the_same_record_per_parse_version(repository):
+    store = LearningStore(repository)
+    scope, _ = _scope(repository)
+    other, _ = _scope(repository)
+    simultaneous = Barrier(4)
+
+    def begin(_):
+        simultaneous.wait(timeout=10)
+        return store.open_whole_document(scope, rules_version="2.8")
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        results = list(workers.map(begin, range(4)))
+    first = results[0]["id"]
+    assert all(row["id"] == first and row["state"] == {"phase": "summary"} for row in results)
+    assert store.list_records(workflow="whole_document")["total"] == 1
+    plan = {"phase": "study", "plan": {"readings": [{"title": "上次的计划"}]}}
+    previous = store.mutate(first, 0, uuid4(), lambda _: plan)
+    assert store.open_whole_document(scope, rules_version="2.8") == previous
+    assert store.open_whole_document(other, rules_version="2.8")["id"] != first
+    doc = scope["documents"][0]["document_id"]
+    next_version = uuid4()
+    with repository.transaction() as connection:
+        connection.execute(
+            "UPDATE documents SET active_parse_version=%s WHERE id=%s", [next_version, doc]
+        )
+    with pytest.raises(KnowledgeError, match="已失效"):
+        store.open_whole_document(scope, rules_version="2.8")
+    updated_scope = {"documents": [{"document_id": doc, "parse_version": next_version}]}
+    next_record = store.open_whole_document(updated_scope, rules_version="2.8")
+    assert next_record["id"] != first and next_record["state"] == {"phase": "summary"}
+    assert store.get(first)["state"] == previous["state"]
+
+
 def test_deleting_material_clears_hidden_assessment_evidence_in_history_and_replay(repository):
     store = LearningStore(repository)
     scope, (block_id,) = _scope(repository)

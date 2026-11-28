@@ -1,21 +1,12 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:http/http.dart' as http;
 import 'package:uuid/uuid.dart';
 
 import '../library/controller.dart';
-import '../library/source_location.dart';
+import '../library/source_answer.dart';
 import '../demo_controller.dart';
-
-class LearningRequestException implements Exception {
-  const LearningRequestException(this.message, this.status);
-  final String message;
-  final int status;
-  @override
-  String toString() => message;
-}
+import 'api.dart';
 
 class LearningPage extends StatefulWidget {
   const LearningPage({
@@ -83,33 +74,9 @@ class _LearningPageState extends State<LearningPage> {
     String path, {
     Map<String, dynamic>? body,
     Map<String, String>? query,
-  }) async {
-    final uri = Uri.parse(
-      '${widget.library.api.replaceFirst(RegExp(r'/$'), '')}/api/v1/learning/$path',
-    ).replace(queryParameters: query);
-    final req = http.Request(method, uri);
-    if (body != null) {
-      req.headers['content-type'] = 'application/json';
-      req.body = jsonEncode(body);
-    }
-    final response = await http.Response.fromStream(
-      await widget.library.client
-          .send(req)
-          .timeout(const Duration(seconds: 120)),
-    );
-    if (response.statusCode == 204) return {};
-    final data = jsonDecode(utf8.decode(response.bodyBytes));
-    if (response.statusCode >= 400) {
-      throw LearningRequestException(
-        data is Map
-            ? (data['error']?['message'] ?? data['detail'] ?? '操作失败')
-            : '操作失败',
-        response.statusCode,
-      );
-    }
-    if (data is List) return {'items': data};
-    return Map<String, dynamic>.from(data as Map);
-  }
+  }) =>
+      LearningApi(widget.library)
+          .request(method, path, body: body, query: query);
 
   Future<void> run(Future<void> Function() operation) async {
     if (busy || invalidated) return;
@@ -657,63 +624,14 @@ class _LearningPageState extends State<LearningPage> {
         : value is Map
         ? [value]
         : <Map>[];
-    return Wrap(
-      children: [
+    return SourceReferences(
+      library: widget.library,
+      sources: [
         for (final source in entries)
-          TextButton.icon(
-            onPressed:
-                record?['source_available'] == false ||
-                    source['block_id'] == null
-                ? null
-                : () async {
-                    final document =
-                        source['document_id'] ?? record?['document_id'];
-                    final block = source['block_id'];
-                    final future = widget.library.request(
-                      'GET',
-                      'documents/$document/content',
-                      query: {'blockId': block, 'limit': 1},
-                    );
-                    await showDialog<void>(
-                      context: context,
-                      builder: (context) => AlertDialog(
-                        title: const Text('资料原文'),
-                        content: FutureBuilder<Map<String, dynamic>>(
-                          future: future,
-                          builder: (context, snapshot) {
-                            if (snapshot.hasError)
-                              return Text('${snapshot.error}');
-                            if (!snapshot.hasData)
-                              return const LinearProgressIndicator();
-                            final items =
-                                snapshot.data!['items'] as List? ?? [];
-                            return SingleChildScrollView(
-                              child: SelectableText(
-                                items.isEmpty
-                                    ? '来源已失效'
-                                    : '${items.first['text']}',
-                              ),
-                            );
-                          },
-                        ),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(context),
-                            child: const Text('关闭'),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-            icon: const Icon(Icons.source_outlined),
-            label: Text(
-              record?['source_available'] == false
-                  ? '来源已失效'
-                  : source['locator'] is Map
-                  ? sourceLocation(Map<String, dynamic>.from(source['locator']))
-                  : '查看原文',
-            ),
-          ),
+          {
+            ...Map<String, dynamic>.from(source),
+            if (record?['source_available'] == false) 'available': false,
+          },
       ],
     );
   }

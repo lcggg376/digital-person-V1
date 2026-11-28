@@ -1351,7 +1351,7 @@ def _batch_error_reason(error):
             error.message.removeprefix("知识整理结果").removeprefix("的").removesuffix("，请重试")
         )
     if error.code == "UPSTREAM_TIMEOUT":
-        return "MiMo 请求超时"
+        return "DeepSeek 请求超时"
     return error.message
 
 

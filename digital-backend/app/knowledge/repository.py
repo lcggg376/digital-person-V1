@@ -15,6 +15,9 @@ from app.demo import DemoError
 from app.knowledge.contracts import DocumentRecord, JobRecord
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+_RECORD_STAGE_DURATION = """stage_ms=stage_ms || CASE WHEN stage_started_at IS NULL
+    THEN '{}'::jsonb ELSE jsonb_build_object(stage, GREATEST(0,
+    (EXTRACT(EPOCH FROM (clock_timestamp()-stage_started_at))*1000)::bigint)) END"""
 
 
 class KnowledgeError(DemoError):
@@ -269,7 +272,8 @@ class KnowledgeRepository:
         for job in expired:
             connection.execute(
                 """UPDATE ingestion_jobs SET status='interrupted',stage='interrupted',
-                error='处理进程已中断，请主动重试',finished_at=clock_timestamp(),owner=NULL
+                error='处理进程已中断，请主动重试',finished_at=clock_timestamp(),owner=NULL,
+                diagnostic_code='lease_expired',stage_started_at=NULL
                 WHERE id=%s AND status='running' AND lease_until<=clock_timestamp()""",
                 [job["id"]],
             )
@@ -319,7 +323,7 @@ class KnowledgeRepository:
             job = connection.execute(
                 """UPDATE ingestion_jobs SET status='running',stage='parsing',owner=%s,
                 lease_until=clock_timestamp()+(%s * interval '1 second'),
-                started_at=clock_timestamp()
+                started_at=clock_timestamp(),stage_started_at=clock_timestamp()
                 WHERE id=%s RETURNING *""",
                 [owner, lease_seconds, row["id"]],
             ).fetchone()
@@ -349,29 +353,68 @@ class KnowledgeRepository:
             raise KnowledgeError("JOB_EXPIRED", "任务所有权已失效，旧结果不能提交", 409)
         return job, document
 
-    def heartbeat(self, job_id: UUID, owner: UUID, *, stage=None):
+    def heartbeat(
+        self,
+        job_id: UUID,
+        owner: UUID,
+        *,
+        stage=None,
+        block_count=None,
+        chunk_count=None,
+        warnings=None,
+    ):
         with self.transaction() as connection:
-            self._owned_job(connection, job_id, owner)
+            job, _ = self._owned_job(connection, job_id, owner)
+            if stage is not None and stage != job["stage"]:
+                connection.execute(
+                    f"""UPDATE ingestion_jobs SET {_RECORD_STAGE_DURATION},
+                    stage=%s,stage_started_at=clock_timestamp(),
+                    block_count=COALESCE(%s,block_count),chunk_count=COALESCE(%s,chunk_count),
+                    warning_count=COALESCE(%s,warning_count),warnings=COALESCE(%s,warnings)
+                    WHERE id=%s""",
+                    [
+                        stage,
+                        block_count,
+                        chunk_count,
+                        len(warnings) if warnings is not None else None,
+                        Jsonb(warnings) if warnings is not None else None,
+                        job_id,
+                    ],
+                )
             connection.execute(
-                """UPDATE ingestion_jobs SET lease_until=clock_timestamp()+interval '30 seconds',
-                                  stage=COALESCE(%s,stage) WHERE id=%s""",
-                [stage, job_id],
+                """UPDATE ingestion_jobs SET lease_until=clock_timestamp()+interval '30 seconds'
+                WHERE id=%s""",
+                [job_id],
             )
             self._worker(connection, owner)
 
-    def fail(self, job_id: UUID, owner: UUID, message: str):
+    def fail(self, job_id: UUID, owner: UUID, message: str, *, diagnostic_code="failed"):
         with self.transaction() as connection:
             job, _ = self._owned_job(connection, job_id, owner)
             connection.execute(
-                """UPDATE ingestion_jobs SET status='failed',error=%s,
-                                  finished_at=clock_timestamp(),owner=NULL WHERE id=%s""",
-                [message[:1000], job_id],
+                f"""UPDATE ingestion_jobs SET {_RECORD_STAGE_DURATION}, status='failed',error=%s,
+                finished_at=clock_timestamp(),owner=NULL,stage_started_at=NULL,diagnostic_code=%s
+                WHERE id=%s""",
+                [message[:1000], diagnostic_code, job_id],
             )
             connection.execute(
                 """UPDATE documents SET status='failed',error=%s,updated_at=clock_timestamp()
                                   WHERE id=%s""",
                 [message[:1000], job["document_id"]],
             )
+
+    def ingestion_jobs(self, document_id, *, offset=0, limit=20):
+        with self.transaction() as connection:
+            self._document(connection, document_id)
+            jobs = connection.execute(
+                """SELECT id,document_id,generation,status,stage,stage_ms,block_count,
+                chunk_count,warning_count,warnings,diagnostic_code,error,
+                created_at,started_at,finished_at
+                FROM ingestion_jobs WHERE document_id=%s ORDER BY generation DESC
+                LIMIT %s OFFSET %s""",
+                [document_id, limit, offset],
+            ).fetchall()
+        return {"items": jobs}
 
     def retry(self, document_id: UUID):
         with self.transaction() as connection:
@@ -541,19 +584,27 @@ class KnowledgeRepository:
                 [version, result.quality, Jsonb(result.warnings), job["document_id"]],
             )
             connection.execute(
-                """UPDATE ingestion_jobs SET status='ready',stage='ready',
-                finished_at=clock_timestamp(),owner=NULL
-                                  WHERE id=%s""",
-                [job_id],
+                f"""UPDATE ingestion_jobs SET {_RECORD_STAGE_DURATION},
+                status='ready',stage='ready',finished_at=clock_timestamp(),
+                owner=NULL,stage_started_at=NULL,
+                block_count=%s,chunk_count=%s,warning_count=%s,warnings=%s,
+                diagnostic_code='completed'
+                WHERE id=%s""",
+                [len(blocks), len(chunks), len(result.warnings), Jsonb(result.warnings), job_id],
             )
 
-    def content(self, document_id, *, offset=0, limit=20, block_id=None):
+    def content(self, document_id, *, offset=0, limit=20, block_id=None, parse_version=None):
         with self.transaction() as connection:
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             document = self._document(connection, document_id)
             if document["status"] != "ready":
                 raise KnowledgeError(
                     "CONTENT_NOT_READY", "正文与索引尚未准备完成，请查看处理状态", 409, True
                 )
+            if parse_version is not None and str(document["active_parse_version"]) != str(
+                parse_version
+            ):
+                raise KnowledgeError("SOURCE_VERSION_CHANGED", "正文版本已失效", 409)
             args = [document_id, document["active_parse_version"]]
             where = "document_id=%s AND parse_version=%s"
             if block_id:
@@ -761,7 +812,8 @@ class KnowledgeRepository:
                 ).fetchone()
                 connection.execute(
                     """UPDATE ingestion_jobs SET status='cancelled',stage='cancelled',
-                    finished_at=clock_timestamp() WHERE document_id=%s
+                    finished_at=clock_timestamp(),stage_started_at=NULL,diagnostic_code='deleted'
+                    WHERE document_id=%s
                     AND status IN ('queued','running')""",
                     [document_id],
                 )
@@ -788,19 +840,25 @@ class KnowledgeRepository:
     @staticmethod
     def _remove_learning_assessment_evidence(connection, document_id):
         records = connection.execute(
-            """SELECT id,state FROM learning_records WHERE document_id=%s
-                AND state @? '$.stages[*].assessment.questions[*].source' FOR UPDATE""",
+            """SELECT id,state FROM learning_records WHERE document_id=%s AND (
+                state @? '$.stages[*].assessment.questions[*].source'
+                OR state @? '$.assessment.questions[*].sources[*]') FOR UPDATE""",
             [document_id],
         ).fetchall()
         for record in records:
             state = record["state"]
             changed = False
-            for stage in state.get("stages", []):
-                for question in (stage.get("assessment") or {}).get("questions", []):
-                    if question.get("source") and ("quote" in question or "criterion" in question):
-                        # The display question, response and citation locator remain in history.
-                        question.pop("quote", None)
+            for unit in (state, *state.get("stages", [])):
+                for question in (unit.get("assessment") or {}).get("questions", []):
+                    sources = question.get("sources", [])
+                    if not (question.get("source") or sources):
+                        continue
+                    bindings = [question, *sources]
+                    if "criterion" in question or any("quote" in binding for binding in bindings):
+                        # Preserve the display question, feedback, and citation positions.
                         question.pop("criterion", None)
+                        for binding in bindings:
+                            binding.pop("quote", None)
                         changed = True
             if changed:
                 connection.execute(

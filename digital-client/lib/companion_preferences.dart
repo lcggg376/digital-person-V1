@@ -36,7 +36,7 @@ class CompanionPreferences extends ChangeNotifier {
   }
 
   final PreferenceStorage storage;
-  CompanionTheme theme = CompanionTheme.neutral;
+  CompanionTheme theme = CompanionTheme.blue;
   bool textAutoSpeak = false;
   String error = '';
   ConversationRepository? _repository;

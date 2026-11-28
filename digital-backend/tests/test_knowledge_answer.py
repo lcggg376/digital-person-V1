@@ -6,7 +6,8 @@ from uuid import uuid4
 import pytest
 
 from app.demo import DemoError
-from app.knowledge import answer
+from app.knowledge import answer as knowledge
+from evaluation import fixed_answer as answer
 
 
 class Repository:
@@ -30,7 +31,7 @@ class Repository:
 
 
 class Mimo:
-    settings = SimpleNamespace(mimo_chat_model="test")
+    settings = SimpleNamespace(deepseek_model="test")
 
     def __init__(self, responses):
         self.responses = iter(responses)
@@ -170,7 +171,7 @@ def test_complete_json_fence_is_accepted(language):
             }
         ]
     }
-    assert answer._json_message(Mimo([]), result) == {"supported": [True]}
+    assert knowledge._json_message(Mimo([]), result) == {"supported": [True]}
 
 
 @pytest.mark.parametrize(
@@ -185,7 +186,7 @@ def test_complete_json_fence_is_accepted(language):
 def test_malformed_or_surrounded_json_fence_is_rejected(content):
     result = {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
     with pytest.raises(DemoError, match="资料问答结果格式无效"):
-        answer._json_message(Mimo([]), result)
+        knowledge._json_message(Mimo([]), result)
 
 
 def test_fenced_model_result_still_checks_evidence_and_support(monkeypatch):
@@ -470,3 +471,33 @@ def test_retrieval_and_upstream_errors_are_not_replaced_by_general_answer(monkey
     mimo.call = failed_model
     with pytest.raises(DemoError, match="模型不可用"):
         asyncio.run(answer.answer(mimo, repo, "问题", [], {}))
+
+
+@pytest.mark.parametrize("keyword_works", [True, False])
+def test_vector_failure_only_suggests_keyword_when_scoped_search_works(
+    monkeypatch, caplog, keyword_works
+):
+    def missing_model(query):
+        raise ValueError("private application data")
+
+    monkeypatch.setattr(answer, "_vectorize", missing_model)
+    repo, scope, turn_id = Repository(), {"documents": []}, uuid4()
+    keyword_scopes = []
+
+    def search(query, vector, requested_scope, *, mode, limit):
+        assert mode == "keyword"
+        keyword_scopes.append(requested_scope)
+        if not keyword_works:
+            raise DemoError("KNOWLEDGE_STORAGE", "数据库不可用", 503, True)
+        return []
+
+    repo.search_hybrid = search
+    mimo = Mimo([])
+    with caplog.at_level("INFO"), pytest.raises(DemoError) as error:
+        asyncio.run(answer.answer(mimo, repo, "私有问题", [], scope, turn_id=turn_id))
+    assert keyword_scopes == [scope]
+    assert error.value.code == "KNOWLEDGE_VECTOR_UNAVAILABLE"
+    assert ("关键词" in error.value.message) is keyword_works
+    assert str(turn_id) in caplog.text and "KNOWLEDGE_VECTOR_UNAVAILABLE" in caplog.text
+    assert "私有问题" not in caplog.text and "private application data" not in caplog.text
+    assert not mimo.calls
