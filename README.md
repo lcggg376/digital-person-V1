@@ -4,9 +4,30 @@
 
 初版面向个人本机使用，主要入口是桌面浏览器，也提供响应式移动 Web 界面。项目包含 Flutter 客户端、FastAPI 后端和本地资料库。DeepSeek 负责理解材料与教学，MiMo 负责听和说，Live2D 呈现人物和口型。
 
-![小七桌面工作区设计预览，左侧是学习计划，中间是数字人和输入框，右侧展示本轮信息](docs/design/小七前端草图_V3.5/演播台取景50.png)
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/conversation.webp"><img src="docs/screenshots/conversation.webp" alt="小七和用户聊怎样记读书笔记，右侧展开两轮对话记录" width="100%"></a><br>
+      <strong>日常对话</strong>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/study.webp"><img src="docs/screenshots/study.webp" alt="左侧列出三项学习任务，小七在舞台下方讲解当前任务" width="100%"></a><br>
+      <strong>日常学习</strong>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/library.webp"><img src="docs/screenshots/library.webp" alt="知识库列出四份资料，右侧的 Excel 检索结果可以回看原文" width="100%"></a><br>
+      <strong>知识库</strong>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/diagnostics.webp"><img src="docs/screenshots/diagnostics.webp" alt="运行体检中的回合统计和明细" width="100%"></a><br>
+      <strong>运行体检</strong>
+    </td>
+  </tr>
+</table>
 
-*桌面工作区设计稿，图中使用 Excel 课程的演示数据。*
+*桌面端界面截图，资料、对话和运行记录均为演示样例。*
 
 [跟小七学一份资料](#跟小七学一份资料) · [在本机运行](#在本机运行) · [系统如何工作](#系统如何工作) · [常见问题](#常见问题) · [开发与文档](#开发与文档)
 
