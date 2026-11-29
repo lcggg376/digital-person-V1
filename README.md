@@ -107,17 +107,9 @@ Invoke-RestMethod http://127.0.0.1:8000/api/v1/health
 
 ## 系统如何工作
 
-```mermaid
-flowchart LR
-    UI["浏览器 · Flutter / Live2D"] <-->|"文字、文件、语音"| API["本机 FastAPI"]
-    API <--> DB[("PostgreSQL / pgvector")]
-    API --> Files["本机资料原件"]
-    Files --> Worker["后台 Worker · 解析与向量化"]
-    Worker <--> DB
-    API <-->|"资料问答、教学与评阅"| DS["DeepSeek"]
-    Worker <-->|"知识整理"| DS
-    API <-->|"语音转写、合成"| MiMo["MiMo"]
-```
+[![小七系统架构图。左侧从上到下是浏览器交互层、本机应用层、后台任务层和服务端数据存储层。右侧是 DeepSeek 和 MiMo 两项外部模型服务。](docs/design/system-architecture.png)](docs/design/system-architecture.svg)
+
+浏览器保存对话历史，服务端的 PostgreSQL 保存学习计划、作答和逐题反馈。导入资料时，后台 Worker 在本机处理正文和索引。用户主动发起「知识整理」时，Worker 会请 DeepSeek 起草概要、知识点和关系建议，再交给用户逐条审核。[查看可缩放的架构原图](docs/design/system-architecture.svg)
 
 | 环节 | 实际处理方式 |
 | --- | --- |

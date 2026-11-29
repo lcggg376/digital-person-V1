@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="976" viewBox="0 0 1160 976" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">小七学习伴侣 · 系统架构</title>
+  <desc id="desc">左侧为浏览器交互、FastAPI 应用、独立 Worker 和服务端本机存储。浏览器站点存储保存对话历史，PostgreSQL 保存资料索引和学习记录。API 与 Worker 通过数据库任务协作。右侧为外部模型，DeepSeek 负责问答、教学和按需生成知识整理建议，MiMo 负责语音转写与合成。</desc>
+  <defs>
+    <marker id="blueArrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1 7 4 1 7" fill="none" stroke="#365c86" stroke-width="1.5"/></marker>
+    <marker id="goldArrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1 7 4 1 7" fill="none" stroke="#956528" stroke-width="1.5"/></marker>
+    <style>
+      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: #172e49; }
+      .title { font-size: 40px; font-weight: 700; }
+      .region { font-size: 20px; font-weight: 700; }
+      .layer { font-size: 25px; font-weight: 700; }
+      .process { font-size: 16px; fill: #486682; }
+      .item { font-size: 20px; font-weight: 700; }
+      .body { font-size: 17px; fill: #425971; }
+      .label { font-size: 16px; fill: #48637f; }
+      .onDark { fill: #fff; } .onDarkSoft { fill: #dbe7f5; }
+      .provider { font-size: 30px; font-weight: 700; fill: #66461e; }
+      .modelText { font-size: 17px; fill: #634d31; }
+      .blueWire { fill: none; stroke: #365c86; stroke-width: 2; }
+      .goldWire { fill: none; stroke: #956528; stroke-width: 2; marker-end: url(#goldArrow); }
+      .divider { stroke: #c0cfdb; } .port { fill: #fff; stroke: #956528; stroke-width: 2; }
+    </style>
+  </defs>
+
+  <rect width="1160" height="976" fill="#fafaf6"/>
+  <text class="title" x="48" y="65">小七学习伴侣<tspan fill="#526f90" font-weight="400"> / 系统架构</tspan></text>
+  <line x1="49" y1="89" x2="1111" y2="89" stroke="#203d5d" stroke-width="2"/>
+  <text class="region" x="66" y="131">本机工作区</text>
+  <text class="region" x="878" y="131" style="fill:#795324">外部模型服务</text>
+
+  <!-- The external boundary is a dependency lane, not a step of the local pipeline. -->
+  <rect x="861" y="148" width="257" height="789" rx="9" fill="#f5eedf"/>
+  <path d="M861 148 V937" stroke="#bb9c69" stroke-dasharray="5 6"/>
+  <text class="modelText" x="883" y="181" font-weight="700">由本机服务发起请求</text>
+  <text class="modelText" x="883" y="209">文字与语音分别处理</text>
+
+  <!-- Interaction layer -->
+  <rect x="65" y="148" width="729" height="153" rx="8" fill="#223e61"/>
+  <text class="layer onDark" x="87" y="184">交互层</text>
+  <text class="process onDarkSoft" x="771" y="182" text-anchor="end">浏览器 · Flutter Web</text>
+  <path d="M87 197 H772 M306 207 V254 M539 207 V254 M87 264 H772" fill="none" stroke="#516b88"/>
+  <text class="item onDark" x="87" y="225">数字人舞台</text>
+  <text class="body onDarkSoft" x="87" y="249">Live2D、收音与播放</text>
+  <text class="item onDark" x="326" y="225">学习工作区</text>
+  <text class="body onDarkSoft" x="326" y="249">自学追问、作答与反馈</text>
+  <text class="item onDark" x="559" y="225">资料库</text>
+  <text class="body onDarkSoft" x="559" y="249">导入、原文、建议审核</text>
+  <text class="body onDarkSoft" x="87" y="289"><tspan fill="#fff" font-weight="700">浏览器站点存储</tspan>　Drift / SQLite WASM 保存本浏览器的对话历史</text>
+
+  <path class="blueWire" d="M107 304 V334" marker-start="url(#blueArrow)" marker-end="url(#blueArrow)"/>
+  <text class="label" x="127" y="325">HTTP 请求与响应　 /　 WebSocket 实时语音</text>
+
+  <!-- Application process -->
+  <rect x="65" y="337" width="729" height="164" rx="8" fill="#e9eff7" stroke="#a9bdcf"/>
+  <text class="layer" x="87" y="375">应用层</text>
+  <text class="process" x="771" y="374" text-anchor="end">本机 API 进程 · FastAPI</text>
+  <path class="divider" d="M87 391 H772 M306 407 V481 M539 407 V481" fill="none"/>
+  <text class="item" x="87" y="427">资料问答 Agent</text>
+  <text class="body" x="87" y="455">限定范围检索、补读原文</text>
+  <text class="body" x="87" y="478">核对回答的引用依据</text>
+  <text class="item" x="326" y="427">整份资料教学</text>
+  <text class="body" x="326" y="455">摘要、计划与五题考核</text>
+  <text class="body" x="326" y="478">逐题评阅并保存进度</text>
+  <text class="item" x="559" y="427">实时语音会话</text>
+  <text class="body" x="559" y="455">Silero 本机判停</text>
+  <text class="body" x="559" y="478">管理收听与播报轮次</text>
+
+  <!-- Local data access bypasses the Worker. The two processes share persisted jobs. -->
+  <path class="blueWire" d="M63 463 H34 V864 H63" marker-start="url(#blueArrow)" marker-end="url(#blueArrow)"/>
+  <text class="label" transform="translate(25 665) rotate(-90)" text-anchor="middle">API 读写原件与记录</text>
+  <text class="label" x="87" y="537">API 将任务写入数据库，后台进程领取并回写结果。</text>
+
+  <!-- Independent Worker process -->
+  <rect x="65" y="558" width="729" height="159" rx="8" fill="#edf2f7" stroke="#a9bdcf"/>
+  <text class="layer" x="87" y="596">后台任务层</text>
+  <text class="process" x="771" y="594" text-anchor="end">独立 Worker 进程</text>
+  <path class="divider" d="M87 611 H772 M419 626 V701" fill="none"/>
+  <text class="item" x="87" y="647">资料入库</text>
+  <text class="body" x="87" y="674">提取正文与位置，按段切分</text>
+  <text class="body" x="87" y="697">本机 BGE 向量化，发布检索索引</text>
+  <text class="item" x="443" y="647">知识整理<tspan class="process">　按需发起</tspan></text>
+  <text class="body" x="443" y="674">从原文生成概要、知识点和关系草稿</text>
+  <text class="body" x="443" y="697">草稿返回资料库，由用户逐条审核</text>
+
+  <path class="blueWire" d="M107 720 V765" marker-start="url(#blueArrow)" marker-end="url(#blueArrow)"/>
+  <text class="label" x="127" y="750">读取原文、领取任务，写入索引或整理建议</text>
+
+  <!-- Server storage is accessed by the API and Worker. Browser history stays above. -->
+  <rect x="65" y="768" width="729" height="169" rx="8" fill="#fff" stroke="#a9bdcf"/>
+  <text class="layer" x="87" y="805">数据存储层</text>
+  <text class="process" x="771" y="803" text-anchor="end">服务端本机存储</text>
+  <path class="divider" d="M87 821 H772 M380 837 V919" fill="none"/>
+  <text class="item" x="87" y="858">资料原件目录</text>
+  <text class="body" x="87" y="887">保留导入的 PDF、DOCX、</text>
+  <text class="body" x="87" y="910">Markdown 和 HTML 文件</text>
+  <text class="item" x="400" y="858">PostgreSQL <tspan class="process">含 pgvector 扩展</tspan></text>
+  <text class="body" x="400" y="887">正文与向量索引、后台任务、审核决定</text>
+  <text class="body" x="400" y="910">学习计划、作答记录与逐题反馈</text>
+
+  <!-- External providers. Endpoints align to named provider actions inside the panels. -->
+  <rect x="882" y="309" width="216" height="144" rx="5" fill="#fffaf0" stroke="#c5aa7d"/>
+  <text class="provider" x="900" y="350">MiMo</text>
+  <path d="M900 367 H1080" stroke="#d8c5a7"/>
+  <text class="modelText" x="900" y="397" font-weight="700">听写与朗读</text>
+  <text class="modelText" x="900" y="426">语音转写、语音合成</text>
+  <path class="goldWire" d="M794 391 H879"/>
+  <circle class="port" cx="794" cy="391" r="3.5"/>
+
+  <rect x="882" y="479" width="216" height="227" rx="5" fill="#fffaf0" stroke="#c5aa7d"/>
+  <text class="provider" x="900" y="521">DeepSeek</text>
+  <path d="M900 538 H1080 M900 620 H1080" stroke="#d8c5a7"/>
+  <text class="modelText" x="900" y="566" font-weight="700">问答与教学</text>
+  <text class="modelText" x="900" y="594">工具选择、生成与评阅</text>
+  <text class="modelText" x="900" y="651" font-weight="700">知识整理</text>
+  <text class="modelText" x="900" y="679">根据材料生成建议</text>
+  <path class="goldWire" d="M794 476 H834 V561 H879"/>
+  <circle class="port" cx="794" cy="476" r="3.5"/>
+  <path class="goldWire" d="M794 646 H879"/>
+  <circle class="port" cx="794" cy="646" r="3.5"/>
+</svg>
