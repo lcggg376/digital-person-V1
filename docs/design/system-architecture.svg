@@ -1,0 +1,243 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="980" viewBox="0 0 1280 980" role="img" aria-labelledby="title desc" lang="zh-CN" font-family="'Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif">
+<title id="title">小七学习伴侣系统架构与一次资料问答</title>
+<desc id="desc">浏览器中的 Flutter 和 Live2D 提供舞台、学习对话及资料库，对话历史由浏览器站点存储保存。浏览器经 HTTP 和 WebSocket 访问本机 FastAPI。资料问答 Agent 可调用检索和原文工具，教学模块可读取学习资料。DeepSeek 负责文字问答与教学，MiMo 负责语音转写与合成。独立 Worker 通过 PostgreSQL 领取任务，在本机解析和索引资料，按需向 DeepSeek 请求知识整理建议。右侧用 Excel 公式中的绝对引用演示一次有出处的答复。</desc>
+<defs>
+<linearGradient id="masthead" x2="1" y2="0" gradientUnits="objectBoundingBox"><stop stop-color="#152d51"/><stop offset=".65" stop-color="#214c6d"/><stop offset="1" stop-color="#1d5662"/></linearGradient>
+<marker id="local" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="m1 1 8 4-8 4z" fill="#52769a"/></marker>
+<marker id="external" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="m1 1 8 4-8 4z" fill="#af7528"/></marker>
+<marker id="violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4" markerHeight="4" orient="auto"><path d="m1 1 8 4-8 4z" fill="#9994bd"/></marker>
+<symbol id="ill-stage" viewBox="0 0 64 64">
+  <g stroke="#244460" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="#56a8ed" d="M8 9l47-.6q3 .1 3.2 3.6l-.6 31q-.1 3.1-3.2 3.2l-46 .6q-3.3 0-3.5-3.3L5 13q0-3.8 3-4z"/>
+    <path fill="#fff" d="M10.4 14.5l41.9-.5-.2 25-41.7.5z"/>
+    <path fill="none" stroke="#396c94" d="M14 28h7l4-9 6 15 6-13 4 7h7"/>
+    <path fill="#58c6b7" d="M25.2 47l-.9 6.8-7.4 1.1q-1.4 0-1.5 2.1l31.8-.3q.2-2.2-1.5-2.5L37.4 53l-.5-6.2z"/>
+  </g>
+</symbol>
+<symbol id="ill-chat" viewBox="0 0 64 64">
+  <g stroke="#244460" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="#58c6b7" d="M27 23q-.2-3 3-3l22.7-.6q6.5-.2 6.4 6.1l-.3 19q-.1 5-6.3 5.2l-.2 7.1-9.1-6.6-13 .1q-4.8-.2-4.7-5.5z"/>
+    <path fill="#fff" d="M11 8.6l29 .2q7.3.1 7 7.3l-.3 16.7q-.2 6.2-6.6 6.5l-18.5.2-11.5 8.1.6-8.2q-6.8-.7-6.6-6.6l-.2-16.9q0-7.2 7.1-7.3z"/>
+    <path fill="none" stroke="#56a8ed" stroke-width="3.4" d="M13 19h24m-24 9.1h16"/>
+  </g>
+</symbol>
+<symbol id="ill-folder" viewBox="0 0 64 64">
+  <g stroke="#244460" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="#ffcf79" d="M6 18q0-3.6 3.8-3.7l14.6-.3 5.7 5.3 22.2-.5q4.1.1 4.1 4.2l-.6 28.1L6.5 52z"/>
+    <path fill="#fff" d="M15.5 10.5l25.2-.6 6.5 6.2.3 23.7-32.6.9z"/>
+    <path fill="none" d="M40.6 10.7v6.6l6.2-.3m-25.7 4.8 13.8-.3"/>
+    <path fill="#56a8ed" d="M7.2 51.4l6-22.5q.5-2.7 3.4-2.7l40.2-.6q3.7-.1 2.8 3.4l-5.5 21.3q-.5 2-3.1 2.1l-41.6.5q-1.5 0-2.2-1.5z"/>
+    <path fill="none" stroke="#fff" d="M35 34.5l13.2-.2"/>
+  </g>
+</symbol>
+<symbol id="ill-agent" viewBox="0 0 64 64">
+  <g stroke="#244460" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="none" d="M31.8 15V9"/>
+    <circle cx="32" cy="6.5" r="3.2" fill="#ffcf79"/>
+    <path fill="#58c6b7" d="M8 26q-4 .1-4 4.2l.4 8.3q.1 3.3 4 3.1h3V26zm47-.1q4.8 0 4.8 4.3l-.3 8q0 3.4-3.7 3.3h-3.5V26z"/>
+    <path fill="#fff" d="M31 14.5q21.8-.9 23 14.5l.2 10.3q-.6 13.1-18.4 13.6l-4.9 4.7-5.2-4.6Q9.7 51.5 9 39.6l.3-10.1q1.1-14.8 21.7-15z"/>
+    <path fill="#244460" d="M20.1 25.3q10.8-2.2 23.7-.1 3.4.6 3.2 5.3l-.5 5.2q-.5 4.3-6.2 5-8.1 1-17.6-.1-5.5-.7-6-5.1l-.4-5.3q0-4 3.8-4.9z"/>
+    <path fill="none" stroke="#58c6b7" stroke-width="3.6" d="M24.8 29.7v3.1m14.7-3.4v3.2"/>
+    <path fill="none" d="M27.4 46q4.5 2.4 9.2-.2"/>
+  </g>
+</symbol>
+<symbol id="ill-study" viewBox="0 0 64 64">
+  <g stroke="#244460" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="#56a8ed" d="M4.5 17.8q12.4-3 27.1 2.2 14.3-6 27.7-3.8l.6 34q-14.2-1.8-27.2 5.1-14.6-6.2-27.4-3.2z"/>
+    <path fill="#fff" d="M8.7 13.1q12.5-2 22.9 5.5 10.1-8.7 23.6-7.1l.6 33.2q-12.5-.4-23.5 6.1-11-6.5-23.4-4.4z"/>
+    <path fill="none" d="M31.6 19.2l.7 30.7m-18-26.4q6-.6 11.3 2.5m-11.2 6.1q6-.6 11.2 2.5"/>
+    <path fill="#ffcf79" d="M40.7 13.7q3.6-1.4 7.9-1.8l.1 17.5-4-2.8-3.8 5z"/>
+  </g>
+</symbol>
+<symbol id="ill-voice" viewBox="0 0 64 64">
+  <g stroke="#244460" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="#58c6b7" d="M22.6 15.6q-.1-10 10.1-10.2 10.1.1 9.9 10l-.2 14.7q-.3 10.1-10.1 10.2-9.9-.3-9.8-10.2z"/>
+    <path fill="none" d="M23 17h7m-7 6h5.1m8.2 0h5.8m-7.3-6h7"/>
+    <path fill="none" stroke-width="3" d="M15.4 28.8q-.3 18.2 16.9 18.4 17.5-.1 17.5-18.8m-17.4 19-.1 9"/>
+    <path fill="#ffcf79" d="M22 57q0-2.1 2.4-2.2l15.3-.3q2.9.1 2.9 3.4l-20.7.2z"/>
+    <path fill="none" stroke="#56a8ed" stroke-width="3.5" d="M7.8 21v9.4m47.9-10.9v9.4"/>
+  </g>
+</symbol>
+<symbol id="ill-index" viewBox="0 0 64 64">
+  <g stroke="#244460" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="#56a8ed" d="M9 10l31.1-.6q3.1 0 3.3 3.1l.5 36.2q-.1 2.8-2.8 3.1l-31.6.5Q7 52.4 7 49.5l-.6-36.1q-.1-3 2.6-3.4z"/>
+    <path fill="#fff" d="M13.2 6.3l28.7-.5 7.1 7.3.7 32.4-36.1.7z"/>
+    <path fill="none" d="M41.7 6.3l.1 7.2 6.8-.3m-29 4.4 13.4-.3m-13.4 7.6 9.3-.1"/>
+    <path fill="#ffcf79" d="M46.3 44.8l3.5-3.2 9 9q2.1 2.1-.2 4.4-2.1 2-4.2-.1z"/>
+    <circle cx="39.3" cy="37.1" r="11.1" fill="#58c6b7"/>
+    <circle cx="39.3" cy="37.1" r="6.4" fill="#fff"/>
+  </g>
+</symbol>
+<symbol id="ill-notes" viewBox="0 0 64 64">
+  <g stroke="#244460" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="#ffcf79" d="M12 11.1l31.6-.6q3.5 0 3.6 3.6l.4 38.6q0 3.3-3.5 3.5l-31.7.5q-3.6 0-3.7-3.5l-.4-38.6q0-3.4 3.7-3.5z"/>
+    <path fill="#fff" d="M14 16.3l27.7-.5.4 34.6-27.5.5z"/>
+    <path fill="#58c6b7" d="M20 9.5h4q.6-4.3 4.7-4.4 4.5.1 5 4.2l4.3-.1.1 8.4-18 .3z"/>
+    <path fill="none" d="M18.5 27.5l2.5 2.4 4.2-5.2m4.5 2.9 6.8-.1m-18 10.2 2.5 2.5 4-5.2"/>
+    <path fill="#56a8ed" d="M35 48l3-8.6 15.2-18.5q1.5-1.8 3.1-.6l1.7 1.4q1.6 1.4.1 3L42.8 43.6z"/>
+    <path fill="none" d="M38.1 39.5l4.7 4"/>
+  </g>
+</symbol>
+<symbol id="ill-files" viewBox="0 0 64 64">
+  <g stroke="#244460" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="#ab9ee6" d="M7.5 16l27.3-6.7 9.6 6.5L52 47.2 17 55.7z"/>
+    <path fill="#58c6b7" d="M20 5.4l25.8 4.9 6.1 9.1-5.8 30L12.3 43z"/>
+    <path fill="#fff" d="M19.3 17.7l28.5-1 9.3 8.9.9 30.2-37.5 1.2z"/>
+    <path fill="#ffcf79" d="M47.7 17.2l.6 9.2 8.5-.8z"/>
+    <path fill="none" d="M27.2 32.5l13.7-.3m-13.5 7.2 21.7-.6m-21.6 7.3 16.4-.5"/>
+  </g>
+</symbol>
+<symbol id="ill-database" viewBox="0 0 64 64">
+  <g stroke="#244460" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="#58c6b7" d="M8.6 16.4q-.4-8.5 23.1-8.9 23.2-.4 23.7 8.2l.5 33.2q-.1 8.2-23.6 8.7-23.2.5-23.2-8.1z"/>
+    <path fill="#fff" d="M8.6 16.4q-.4-8.5 23.1-8.9 23.2-.4 23.7 8.2.1 7.9-23.3 8.6-23.4.5-23.5-7.9z"/>
+    <path fill="none" d="M9 27.7q.3 7.9 23 7.6 23.2-.4 23.3-8.4m-46 12.1q.2 7.7 22.9 7.4 23.1-.5 23.2-8.3"/>
+    <path fill="none" stroke="#fff" stroke-width="3.1" d="M16.5 27.2l3.1.9m-2.9 10.2 3.1.9m-3 10 3.1.9"/>
+  </g>
+</symbol>
+<symbol id="ill-model" viewBox="0 0 64 64">
+  <g stroke="#244460" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="none" stroke-width="3" d="M22 6v7m10-7v7m10-7v7M22 51v7m10-7v7m10-7v7M6 22h7m-7 10h7m-7 10h7m38-20h7m-7 10h7m-7 10h7"/>
+    <path fill="#ab9ee6" d="M17.5 12l29-.3q5.3 0 5.5 5.6l.3 29q0 5.2-5.5 5.5l-29.4.3q-5.2 0-5.4-5.5l-.3-28.8q0-5.6 5.8-5.8z"/>
+    <path fill="#fff" d="M19.3 19.4l25-.3.3 25-25 .4z"/>
+    <path fill="none" d="M25 32l10.2-8M25 32l12.6 7.1m-2.4-15.1 2.4 15.1"/>
+    <g fill="#ffcf79"><circle cx="25" cy="32" r="3"/><circle cx="35.2" cy="24" r="3"/><circle cx="37.6" cy="39" r="3"/></g>
+  </g>
+</symbol>
+</defs>
+<rect x="0" y="0" width="1280" height="980" rx="0" fill="#f8fafb" stroke="none" stroke-width="1"/>
+<!-- 图题和图例 -->
+<g aria-label="图题和图例">
+<rect x="0" y="0" width="1280" height="92" rx="0" fill="url(#masthead)" stroke="none" stroke-width="1"/>
+<rect x="0" y="88" width="1280" height="4" rx="0" fill="#71cbbe" stroke="none" stroke-width="1"/>
+<text x="42" y="62" fill="white" font-size="43" font-weight="700" text-anchor="start">小七学习伴侣</text>
+<path d="M325 28l-10 37" fill="none" stroke="#9bc7d1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="343" y="62" fill="#e6f3f5" font-size="41" font-weight="550" text-anchor="start">系统架构</text>
+<path d="M804 47h48" fill="none" stroke="#b5d0ef" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="m845 42 9 5-9 5" fill="#b5d0ef"/>
+<text x="866" y="54" fill="#ffffff" font-size="20" font-weight="550" text-anchor="start">本机读写与调用</text>
+<path d="M1031 47h46" fill="none" stroke="#ffd690" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 6"/>
+<path d="m1071 42 9 5-9 5" fill="#ffd690"/>
+<text x="1091" y="54" fill="#ffffff" font-size="20" font-weight="550" text-anchor="start">外部模型请求</text>
+</g>
+<!-- 浏览器交互层 -->
+<g aria-label="浏览器交互层">
+<rect x="42" y="117" width="1196" height="135" rx="17" fill="#eaf5fb" stroke="#aacddd" stroke-width="1.6"/>
+<rect x="59" y="133" width="5" height="20" rx="2.5" fill="#21638a" stroke="none" stroke-width="1"/>
+<text x="75" y="151" fill="#21638a" font-size="23" font-weight="700" text-anchor="start">浏览器交互层</text>
+<text x="1220" y="150" fill="#21638a" font-size="18" font-weight="600" text-anchor="end">Flutter Web</text>
+<use href="#ill-stage" x="61" y="171" width="65" height="65"/>
+<text x="141" y="197" fill="#203957" font-size="25" font-weight="700" text-anchor="start">数字人舞台</text>
+<text x="142" y="226" fill="#41657b" font-size="19" font-weight="400" text-anchor="start">Live2D</text>
+<use href="#ill-chat" x="335" y="171" width="65" height="65"/>
+<text x="415" y="197" fill="#203957" font-size="25" font-weight="700" text-anchor="start">学习会话</text>
+<text x="416" y="226" fill="#41657b" font-size="19" font-weight="400" text-anchor="start">连续语音 · 文字</text>
+<use href="#ill-folder" x="622" y="171" width="65" height="65"/>
+<text x="702" y="197" fill="#203957" font-size="25" font-weight="700" text-anchor="start">资料库</text>
+<text x="703" y="226" fill="#41657b" font-size="19" font-weight="400" text-anchor="start">导入 · 查看原文</text>
+<use href="#ill-database" x="900" y="171" width="65" height="65"/>
+<text x="980" y="197" fill="#203957" font-size="25" font-weight="700" text-anchor="start">会话历史</text>
+<text x="981" y="226" fill="#41657b" font-size="19" font-weight="400" text-anchor="start">Drift / SQLite WASM</text>
+<path d="M313 183v44" fill="none" stroke="#bdd6e1" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M599 183v44" fill="none" stroke="#bdd6e1" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M878 183v44" fill="none" stroke="#bdd6e1" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<!-- 浏览器访问 FastAPI -->
+<g aria-label="浏览器访问 FastAPI">
+<path d="M452 252v47" fill="none" stroke="#52769a" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#local)"/>
+<text x="471" y="283" fill="#4e6781" font-size="18" font-weight="600" text-anchor="start">HTTP / WebSocket</text>
+</g>
+<!-- FastAPI 应用 -->
+<g aria-label="FastAPI 应用">
+<rect x="42" y="302" width="816" height="174" rx="17" fill="#eeecf9" stroke="#bfb6db" stroke-width="1.6"/>
+<rect x="59" y="318" width="5" height="20" rx="2.5" fill="#594993" stroke="none" stroke-width="1"/>
+<text x="75" y="336" fill="#594993" font-size="23" font-weight="700" text-anchor="start">本机应用服务</text>
+<text x="840" y="335" fill="#594993" font-size="18" font-weight="600" text-anchor="end">FastAPI</text>
+<rect x="61" y="360" width="247" height="94" rx="11" fill="#ffffff" stroke="#d1cce4" stroke-width="1"/>
+<use href="#ill-agent" x="72" y="380" width="54" height="54"/>
+<text x="135" y="398" fill="#203957" font-size="22" font-weight="700" text-anchor="start">资料问答 Agent</text>
+<text x="135" y="429" fill="#504d6a" font-size="17" font-weight="400" text-anchor="start">检索片段 · 补读原文</text>
+<rect x="326" y="360" width="247" height="94" rx="11" fill="#ffffff" stroke="#d1cce4" stroke-width="1"/>
+<use href="#ill-study" x="337" y="380" width="54" height="54"/>
+<text x="400" y="398" fill="#203957" font-size="22" font-weight="700" text-anchor="start">整份资料教学</text>
+<text x="400" y="429" fill="#504d6a" font-size="17" font-weight="400" text-anchor="start">读取材料 · 规划与考核</text>
+<rect x="591" y="360" width="247" height="94" rx="11" fill="#ffffff" stroke="#d1cce4" stroke-width="1"/>
+<use href="#ill-voice" x="602" y="380" width="54" height="54"/>
+<text x="665" y="398" fill="#203957" font-size="22" font-weight="700" text-anchor="start">实时语音会话</text>
+<text x="665" y="429" fill="#504d6a" font-size="17" font-weight="400" text-anchor="start">Silero VAD 语音检测</text>
+</g>
+<!-- 独立后台任务 -->
+<g aria-label="独立后台任务">
+<rect x="42" y="509" width="816" height="143" rx="17" fill="#eaf5f1" stroke="#acd0c2" stroke-width="1.6"/>
+<rect x="59" y="525" width="5" height="20" rx="2.5" fill="#216d66" stroke="none" stroke-width="1"/>
+<text x="75" y="543" fill="#216d66" font-size="23" font-weight="700" text-anchor="start">后台任务层</text>
+<text x="840" y="542" fill="#216d66" font-size="18" font-weight="600" text-anchor="end">独立 Worker</text>
+<rect x="61" y="559" width="381" height="81" rx="11" fill="#ffffff" stroke="#bad7cd" stroke-width="1"/>
+<use href="#ill-index" x="71" y="568" width="63" height="63"/>
+<text x="145" y="593" fill="#203957" font-size="23" font-weight="700" text-anchor="start">资料入库</text>
+<text x="145" y="621" fill="#465e70" font-size="18" font-weight="400" text-anchor="start">解析 → 分段 → BGE 向量化</text>
+<rect x="457" y="559" width="382" height="81" rx="11" fill="#ffffff" stroke="#bad7cd" stroke-width="1"/>
+<use href="#ill-notes" x="467" y="568" width="63" height="63"/>
+<text x="541" y="593" fill="#203957" font-size="23" font-weight="700" text-anchor="start">知识整理（按需）</text>
+<text x="541" y="621" fill="#465e70" font-size="18" font-weight="400" text-anchor="start">生成建议 → 用户审核</text>
+</g>
+<!-- 外部模型服务 -->
+<g aria-label="外部模型服务">
+<text x="932" y="330" fill="#70542c" font-size="24" font-weight="700" text-anchor="start">外部模型服务</text>
+<path d="M1095 322h142" fill="none" stroke="#d9cdb8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="932" y="355" width="305" height="121" rx="15" fill="#fff8e9" stroke="#d7bf8a" stroke-width="1.7"/>
+<use href="#ill-voice" x="947" y="382" width="64" height="64"/>
+<text x="1024" y="406" fill="#684a22" font-size="31" font-weight="700" text-anchor="start">MiMo</text>
+<text x="1025" y="441" fill="#725938" font-size="21" font-weight="400" text-anchor="start">语音转写与合成</text>
+<rect x="932" y="509" width="305" height="143" rx="15" fill="#fff8e9" stroke="#d7bf8a" stroke-width="1.7"/>
+<use href="#ill-model" x="947" y="543" width="64" height="64"/>
+<text x="1024" y="557" fill="#684a22" font-size="31" font-weight="700" text-anchor="start">DeepSeek</text>
+<text x="1025" y="591" fill="#725938" font-size="21" font-weight="400" text-anchor="start">问答、教学与评分</text>
+<text x="1025" y="621" fill="#725938" font-size="21" font-weight="400" text-anchor="start">知识整理建议</text>
+</g>
+<!-- 服务到模型的调用 -->
+<g aria-label="服务到模型的调用">
+<path d="M858 415h69" fill="none" stroke="#ad7629" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 6" marker-end="url(#external)"/>
+<path d="M883 415v133q0 6 6 6h38" fill="none" stroke="#ad7629" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 6" marker-end="url(#external)"/>
+<circle cx="858" cy="415" r="4" fill="white" stroke="#ad7629" stroke-width="2"/>
+<circle cx="883" cy="415" r="3.8" fill="#ad7629" stroke="none" stroke-width="1"/>
+<path d="M858 610h69" fill="none" stroke="#ad7629" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 6" marker-end="url(#external)"/>
+<circle cx="858" cy="610" r="4" fill="white" stroke="#ad7629" stroke-width="2"/>
+</g>
+<!-- 存储与后台任务 -->
+<g aria-label="存储与后台任务">
+<path d="M249 652v45" fill="none" stroke="#52769a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#local)"/>
+<path d="M697 652v45" fill="none" stroke="#52769a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#local)"/>
+<text x="267" y="682" fill="#43637e" font-size="17" font-weight="400" text-anchor="start">读取原件</text>
+<text x="715" y="682" fill="#43637e" font-size="17" font-weight="400" text-anchor="start">领取任务、写回结果</text>
+<rect x="42" y="700" width="1196" height="120" rx="17" fill="#eaf0f6" stroke="#becddb" stroke-width="1.6"/>
+<rect x="59" y="716" width="5" height="20" rx="2.5" fill="#385572" stroke="none" stroke-width="1"/>
+<text x="75" y="734" fill="#385572" font-size="23" font-weight="700" text-anchor="start">本机存储</text>
+<use href="#ill-files" x="65" y="745" width="63" height="63"/>
+<text x="145" y="772" fill="#203957" font-size="24" font-weight="700" text-anchor="start">本机文件系统</text>
+<text x="146" y="799" fill="#465e70" font-size="18" font-weight="400" text-anchor="start">上传的资料原件</text>
+<path d="M481 750v51" fill="none" stroke="#bccbda" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+<use href="#ill-database" x="512" y="745" width="61" height="61"/>
+<text x="592" y="772" fill="#203957" font-size="24" font-weight="700" text-anchor="start">PostgreSQL + pgvector</text>
+<text x="593" y="799" fill="#465e70" font-size="18" font-weight="400" text-anchor="start">正文与索引 · 后台任务 · 学习记录 · 审核结果</text>
+<path d="M42 407H25q-7 0-7 7v302q0 7 7 7h13" fill="none" stroke="#52769a" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#local)"/>
+<circle cx="42" cy="407" r="4" fill="white" stroke="#52769a" stroke-width="2"/>
+</g>
+<!-- 一次资料问答示例 -->
+<g aria-label="一次资料问答示例">
+<rect x="42" y="842" width="1196" height="116" rx="15" fill="#fff" stroke="#b6cdc9" stroke-width="1.5"/>
+<text x="64" y="877" fill="#256460" font-size="23" font-weight="700" text-anchor="start">资料问答示例</text>
+<text x="224" y="877" fill="#4b646e" font-size="18" font-weight="400" text-anchor="start">《Excel 分类求和练习》</text>
+<rect x="61" y="895" width="285" height="47" rx="10" fill="#edf3fb" stroke="none" stroke-width="1"/>
+<text x="76" y="925" fill="#284764" font-size="19" font-weight="600" text-anchor="start">“下拉公式，怎样固定 D2？”</text>
+<path d="M355 919h44" fill="none" stroke="#52769a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#local)"/>
+<use href="#ill-index" x="411" y="897" width="41" height="41"/>
+<text x="462" y="926" fill="#203957" font-size="21" font-weight="650" text-anchor="start">检索或补读</text>
+<path d="M581 919h45" fill="none" stroke="#52769a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#local)"/>
+<use href="#ill-notes" x="641" y="897" width="41" height="41"/>
+<text x="691" y="926" fill="#203957" font-size="21" font-weight="650" text-anchor="start">核验引用</text>
+<path d="M793 919h47" fill="none" stroke="#52769a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#local)"/>
+<rect x="856" y="895" width="360" height="47" rx="10" fill="#e4f3ec" stroke="none" stroke-width="1"/>
+<text x="873" y="925" fill="#225c51" font-size="20" font-weight="650" text-anchor="start">“写成 $D$2，列和行都固定。”</text>
+</g>
+</svg>

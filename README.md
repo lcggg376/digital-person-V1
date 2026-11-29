@@ -107,22 +107,14 @@ Invoke-RestMethod http://127.0.0.1:8000/api/v1/health
 
 ## 系统如何工作
 
-```mermaid
-flowchart LR
-    UI["浏览器 · Flutter / Live2D"] <-->|"文字、文件、语音"| API["本机 FastAPI"]
-    API <--> DB[("PostgreSQL / pgvector")]
-    API --> Files["本机资料原件"]
-    Files --> Worker["后台 Worker · 解析与向量化"]
-    Worker <--> DB
-    API <-->|"资料问答、教学与评阅"| DS["DeepSeek"]
-    Worker <-->|"知识整理"| DS
-    API <-->|"语音转写、合成"| MiMo["MiMo"]
-```
+[![小七系统架构。左侧展示浏览器、FastAPI、本机 Worker 和存储，右侧展示 MiMo 语音与 DeepSeek 语言模型。右下以 Excel 公式为例，展示 Agent 如何在所选资料内查找依据并返回带出处的回答。](docs/design/system-architecture.png)](docs/design/system-architecture.svg)
+
+[放大架构图](docs/design/system-architecture.svg) · [查看图中 Excel 示例的原文依据](scripts/fixtures/agent-harness-v3-1/excel-conditional-sum.md#复制公式时固定筛选条件)
 
 | 环节 | 实际处理方式 |
 | --- | --- |
 | 资料入库 | 接收可读文本的 PDF、DOCX、Markdown、HTML。Worker 提取正文和位置，切分并在本机生成向量，发布索引后资料才可用于问答。单文件上限 20 MiB，PDF 最多 200 页 |
-| 资料问答 | DeepSeek Agent 根据问题调用工具，在本轮资料范围内检索片段，必要时补读原文。后端核对引用与原文位置，用户可从回答回看出处 |
+| 资料问答 | DeepSeek Agent 可用 `search_material` 在所选资料内检索片段，按需用 `read_source` 补读上下文。后端核对原文位置，DeepSeek 判断引文是否支持结论，用户可从回答回看出处 |
 | 整份学习 | 教学工具读取当前版本的资料。DeepSeek 概括、规划、组卷及评阅。正文超过单次读取范围时，小七选取有代表性的内容概括主线。考题允许围绕材料知识点推导，适合逐字引用时附原文，必要时以知识点说明交代依据 |
 | 知识整理 | 用户主动选定整份资料或章节，小七生成概要、知识点和关系等建议。用户逐条接受、修改或拒绝，可把自己的想法标为「个人补充」 |
 | 语音与人物 | 本机 Silero 检测说话结束，MiMo 转写，DeepSeek 生成答复，MiMo 合成语音。连续语音按“听完一轮、播完再听”工作，客户端驱动 Live2D 口型。打字可与语音交替使用 |
