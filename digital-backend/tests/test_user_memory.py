@@ -6,7 +6,7 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 from test_knowledge_repository import repository as repository
 
-from app.knowledge.user_memory import LOCAL_USER, MemoryStore, MemoryWorker
+from app.knowledge.user_memory import LOCAL_USER, MemoryStore, MemoryWorker, recall_requested
 
 
 class MemoryModel:
@@ -51,6 +51,63 @@ def _finish(repository, record, completed_at):
             "UPDATE learning_records SET status='finished',state=%s WHERE id=%s",
             [Jsonb({"assessment": {"results": results}}), record],
         )
+
+
+def test_material_questions_do_not_enter_personal_recall(monkeypatch):
+    store = MemoryStore(None)
+    monkeypatch.setattr(store, "_search", lambda *args, **kwargs: [])
+    material_question = "你还记得这份资料里写的 SUMIF 参数吗？"
+    assert store.explicit(LOCAL_USER, material_question) is None
+    assert not recall_requested(material_question, scoped=True)
+    assert not recall_requested("你还记得 SUMIF 参数吗？", scoped=True)
+    assert recall_requested("你还记得我学习公式时喜欢的类比例子吗？", scoped=True)
+    assert recall_requested("你还记得我说过这份资料太长吗？", scoped=True)
+    assert recall_requested("你还记得吗？", scoped=True)
+
+
+def test_multiple_qualifying_memories_require_clarification_even_with_unequal_scores(monkeypatch):
+    store = MemoryStore(None)
+    rows = [
+        {
+            "id": uuid4(),
+            "kind": "quote",
+            "body": statement,
+            "summarized": False,
+            "scope": "",
+            "half_life_days": 14,
+        }
+        for statement in ("我想用 Excel 做汇总练习。", "我想练习用 Excel 汇总销量。")
+    ]
+    monkeypatch.setattr(store, "_search", lambda *args, **kwargs: rows)
+
+    recall = store.explicit(LOCAL_USER, "你还记得我说过 Excel 汇总练习吗？")
+
+    assert recall is not None
+    assert recall.ids == ()
+    assert "具体词" in recall.text
+
+
+def test_worker_filters_processed_records_before_expanding_their_results(repository):
+    now = datetime.now(UTC) + timedelta(seconds=1)
+    store = MemoryStore(repository, clock=lambda: now)
+    processed = _learning_record(repository)
+    _finish(repository, processed, now)
+    job = store.claim()
+    assert job["record_id"] == processed
+    assert store.finish(job, [])
+    with repository.transaction() as connection:
+        connection.execute(
+            """UPDATE learning_records SET state=jsonb_set(state,
+                   '{assessment,results,0,graded_at}', '"invalid timestamp"') WHERE id=%s""",
+            [processed],
+        )
+    unprocessed = _learning_record(repository)
+    _finish(repository, unprocessed, now)
+
+    next_job = store.claim()
+
+    assert next_job["record_id"] == unprocessed
+    assert next_job["completed_at"] == now
 
 
 def test_memory_worker_recovers_completion_and_recalls_only_after_actual_delivery(repository):

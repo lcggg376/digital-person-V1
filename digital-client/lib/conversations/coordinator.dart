@@ -149,6 +149,7 @@ class ConversationCoordinator extends ChangeNotifier {
     required String recordId,
     required String documentName,
     required String parseVersion,
+    String? learningTopic,
   }) async {
     if (switching) return false;
     final storage = repository;
@@ -161,6 +162,7 @@ class ConversationCoordinator extends ChangeNotifier {
             recordId: recordId,
             title: documentName,
             parseVersion: parseVersion,
+            learningTopic: learningTopic,
           );
       if (_closed || switching || !identical(current, previous)) return false;
       await open(selected.id);

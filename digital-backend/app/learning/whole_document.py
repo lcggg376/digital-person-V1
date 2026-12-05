@@ -160,6 +160,7 @@ async def _summarize_overview(mimo, batches, coverage, personality):
     if personality is not None:
         instructions = personality.prompt(Scene.STUDY_INTRO, instructions)
     context = {"material": material, "excerpted": excerpted}
+    rewriting = False
     for attempt in (1, 2):
         if attempt == 2:
             instructions += ' 请直接返回 JSON 对象 {"summary":"资料的简短概括"}。'
@@ -179,9 +180,13 @@ async def _summarize_overview(mimo, batches, coverage, personality):
                     if personality is not None and personality.blocked(value):
                         instructions += personality.rewrite_instruction(value)
                         reason = "expression_blocked"
+                        rewriting = True
                         break
+                    summary = value.strip()
+                    if rewriting:
+                        await generation.verify(mimo, [(summary, material)])
                     result_coverage = {**coverage, "excerpted": True} if excerpted else coverage
-                    return {"text": value.strip(), "coverage": result_coverage}
+                    return {"text": summary, "coverage": result_coverage}
         _logger.warning("learning_summary_invalid attempt=%s reason=%s", attempt, reason)
 
     raise DemoError("LEARNING_INVALID_RESULT", "摘要服务未返回可用的概述，请重试摘要", 502, True)

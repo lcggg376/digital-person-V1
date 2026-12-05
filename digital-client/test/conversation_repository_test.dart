@@ -126,11 +126,13 @@ void main() {
         documentId: 'material-1',
         recordId: 'round-1',
         title: '分类汇总',
+        learningTopic: '练习销售汇总',
       );
       final reopened = await repository.openLearningConversation(
         documentId: 'material-1',
         recordId: 'round-1',
         title: '更新名称',
+        learningTopic: '另一个主题',
       );
       expect(reopened.id, learning.id);
       final stored = (await repository.list()).firstWhere(
@@ -139,6 +141,7 @@ void main() {
       expect(stored.isWholeDocumentLearning, isTrue);
       expect(stored.learningDocumentId, 'material-1');
       expect(stored.learningRecordId, 'round-1');
+      expect(stored.learningTopic, '练习销售汇总');
       expect(
         (await repository.list())
             .firstWhere((row) => row.id == ordinary.id)

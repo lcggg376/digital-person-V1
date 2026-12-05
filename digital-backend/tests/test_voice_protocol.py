@@ -101,10 +101,11 @@ def test_tts_failure_keeps_answer_and_speech_retry_does_not_call_llm():
         socket.send_json(command("voice.start", conversation, session, turn, 2))
         assert socket.receive_json()["event"] == "capture.resume"
         socket.send_bytes(HEADER.pack(b"DP01", UUID(turn).bytes, 0, 0, 1024) + bytes(1024))
-        events = [socket.receive_json() for _ in range(6)]
-        assert events[-2]["event"] == "llm.done"
-        assert events[-2]["payload"]["text"] == "小林你好"
-        assert events[-1]["payload"]["code"] == "RATE_LIMITED"
+        events = [socket.receive_json() for _ in range(5)]
+        assert events[-1]["event"] == "llm.done"
+        assert events[-1]["payload"]["text"] == "小林你好"
+        assert client.get("/api/v1/companion/mood").json() == {"comfort": 0.3, "energy": 0.7}
+        assert socket.receive_json()["payload"]["code"] == "RATE_LIMITED"
         assert storage.anchor.mood == Mood(3, 7)
         assert len(storage.receipts) == 1
         result = client.post("/api/v1/speech/synthesize", json={"text": "小林你好"})
@@ -174,6 +175,7 @@ def test_websocket_enqueued_body_does_not_commit_when_asgi_send_fails():
         await asyncio.wait_for(at_send.wait(), 3)
         assert store.receipts == {}
         assert app.state.companion_turns.lock.locked()
+        assert await app.state.companion_turns.current() == Mood()
         fail_send.set()
         await asyncio.wait_for(task, 3)
         assert store.anchor is None and store.receipts == {}

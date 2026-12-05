@@ -24,6 +24,11 @@ class _OpeningRepository extends Fake
   Future<String?> displayedOpening(String recordId) async => receipt;
 
   @override
+  Future<void> saveDisplayedOpening(String recordId, String openingId) async {
+    receipt = openingId;
+  }
+
+  @override
   Future<void> clearDisplayedOpening(String recordId, String openingId) async {
     if (receipt == openingId) receipt = null;
   }
@@ -868,6 +873,67 @@ void main() {
     demo.dispose();
   });
 
+  for (final (phase, stageMode) in [
+    ('types', true),
+    ('feedback', true),
+    ('results', true),
+    ('feedback', false),
+  ]) {
+    testWidgets(
+      'recall in $phase is confirmed only when rendered ($stageMode)',
+      (tester) async {
+        final pane = GlobalKey<WholeDocumentLearningPaneState>();
+        final record = _record(phase, 2);
+        const text = '我记得你之前说想练习分类汇总。';
+        final confirmations = <bool>[];
+        final client = MockClient((request) async {
+          if (request.method == 'GET') return _json(record);
+          if (request.url.path == '/api/v1/memory/recalls/recalled/confirm') {
+            confirmations.add(
+              find.text(text, findRichText: true).evaluate().isNotEmpty,
+            );
+            return http.Response('', 204);
+          }
+          expect((jsonDecode(request.body) as Map)['action'], 'document-ask');
+          return _json({
+            'record': record,
+            'message': {'assistant_text': text, 'recall_receipt': 'recalled'},
+          });
+        });
+        final library = LibraryController(api: 'http://local', client: client);
+        final demo = DemoController(
+          apiUrl: 'http://local',
+          client: client,
+          recorder: fixture.TestRecorder(),
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: WholeDocumentLearningPane(
+              key: pane,
+              library: library,
+              demo: demo,
+              recordId: 'round',
+              writable: true,
+              stageMode: stageMode,
+            ),
+          ),
+        );
+        await _settle(tester);
+        await pane.currentState!.submitFromComposer('还记得我的练习计划吗？');
+        expect(confirmations, isEmpty);
+        await tester.pumpAndSettle();
+        expect(
+          find.text(text, findRichText: true),
+          stageMode ? findsOneWidget : findsNothing,
+        );
+        expect(confirmations, stageMode ? [true] : isEmpty);
+        await tester.pumpWidget(const SizedBox.shrink());
+        library.dispose();
+        demo.dispose();
+      },
+    );
+  }
+
   testWidgets('stage narrates the material summary before reading the plan', (
     tester,
   ) async {
@@ -890,9 +956,11 @@ void main() {
         record.remove('opening_pending');
         return http.Response('', 204);
       }
-      final action = (jsonDecode(request.body) as Map)['action'] as String;
+      final body = jsonDecode(request.body) as Map;
+      final action = body['action'] as String;
       actions.add(action);
       if (action == 'document-summary') {
+        expect(body['text'], '练习分类汇总');
         record['revision'] = 1;
         record['opening_pending'] = true;
         state['phase'] = 'plan';
@@ -906,6 +974,7 @@ void main() {
           },
         });
       } else if (action == 'document-plan') {
+        expect(body.containsKey('text'), isFalse);
         record['revision'] = 2;
         state['phase'] = 'study';
         state['plan'] = {
@@ -923,6 +992,14 @@ void main() {
       client: client,
       recorder: fixture.TestRecorder(),
       createPlayer: players.create,
+      journal: ConversationJournal(
+        repository: _OpeningRepository()..receipt = null,
+        conversationId: 'learning',
+        owner: 'page',
+        revision: 0,
+        restored: const [],
+        learningTopic: ' 练习分类汇总 ',
+      ),
     );
     await tester.pumpWidget(
       MaterialApp(

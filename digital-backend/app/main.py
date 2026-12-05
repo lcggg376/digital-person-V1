@@ -11,6 +11,7 @@ from app.agent_harness.history import DeliveredProofs
 from app.agent_harness.provider import DeepSeekAgent
 from app.api.router import api_router
 from app.companion_mood import CompanionTurns, PostgresMoodStore, classify_mood
+from app.companion_mood import router as mood_router
 from app.companion_turn import router as memory_router
 from app.core.config import Settings
 from app.demo import DeepSeekText, DemoError, MiMo
@@ -94,6 +95,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(learning_router)
     application.include_router(learning_catalog_router)
     application.include_router(personality_router)
+    application.include_router(mood_router)
     application.include_router(memory_router)
     return application
 

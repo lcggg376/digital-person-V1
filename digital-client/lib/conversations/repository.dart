@@ -66,6 +66,7 @@ abstract interface class WholeDocumentConversationStorage {
     required String recordId,
     required String title,
     String? parseVersion,
+    String? learningTopic,
   });
 }
 
@@ -307,6 +308,7 @@ class DriftConversationRepository
     required String recordId,
     required String title,
     String? parseVersion,
+    String? learningTopic,
   }) => _db.transaction(() async {
     final now = _clock();
     final scope = parseVersion == null
@@ -318,9 +320,18 @@ class DriftConversationRepository
           });
     await _write(
       '''INSERT OR IGNORE INTO conversations(
-      id,title,created_at,updated_at,scope_json,learning_document_id,whole_learning_record_id
-    ) VALUES(?,?,?,?,?,?,?)''',
-      [const Uuid().v4(), title, now, now, scope, documentId, recordId],
+      id,title,created_at,updated_at,scope_json,learning_topic,learning_document_id,whole_learning_record_id
+    ) VALUES(?,?,?,?,?,?,?,?)''',
+      [
+        const Uuid().v4(),
+        title,
+        now,
+        now,
+        scope,
+        learningTopic,
+        documentId,
+        recordId,
+      ],
     );
     final row = (await _rows(
       'SELECT * FROM conversations WHERE whole_learning_record_id=?',

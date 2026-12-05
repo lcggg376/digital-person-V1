@@ -672,9 +672,14 @@ def test_desktop_question_dictation_uses_asr_only_and_rejects_changed_question(m
 def test_material_followup_during_learning_uses_harness_without_changing_record(
     repository, monkeypatch
 ):
+    from app.knowledge.user_memory import MemoryRecall
+
     scope = _document(repository, [(None, "按周复核数据汇总。")])
     app = create_app(Settings(_env_file=None))
     app.state.knowledge_service = SimpleNamespace(repository=repository)
+    app.state.user_memory = SimpleNamespace(
+        explicit=lambda user_id, text: MemoryRecall("你能补充一点回忆线索吗？")
+    )
     work = []
 
     class Provider:
@@ -693,7 +698,7 @@ def test_material_followup_during_learning_uses_harness_without_changing_record(
     app.state.harness_provider = Provider()
     with TestClient(app) as client:
         record = _start(client, scope, rules_version="2.8")
-        params = {"text": "那个规则是什么？", "conversation_id": str(uuid4())}
+        params = {"text": "你还记得按周复核的规则是哪项吗？", "conversation_id": str(uuid4())}
         reply = _act(client, record, "document-ask", **params)
         assert reply["message"]["answer_status"] == "clarification"
         assert reply["record"] == record

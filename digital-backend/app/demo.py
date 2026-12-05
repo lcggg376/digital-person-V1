@@ -434,7 +434,7 @@ async def answer_turn(
     current_repository, scope = await validate_answer_scope(
         request, scope, deadline=harness.deadline
     )
-    if recall := await memory_reply(app.state, harness.turn_id, question, expression):
+    if recall := await memory_reply(app.state, harness.turn_id, question, expression, scoped=True):
         return recall
     return await answer(
         app.state.harness_provider,

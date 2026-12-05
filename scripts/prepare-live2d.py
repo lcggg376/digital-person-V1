@@ -1,11 +1,28 @@
 """Prepare the pinned runtime with local avatar rendering and lip-sync fixes."""
 
 import hashlib
+import json
 import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / ".tools/live2d_flutter"
+SCRIPTS = ROOT / "scripts"
+
+# Order matters for the three head inputs: scale their idle motion before
+# adding the small pose offsets. Both runtimes use the same bounds and defaults.
+IDLE_MOOD_CHANNELS = {
+    "CompanionHeadMotionFactor": (["AngleX", "AngleY", "AngleZ"], 0.65, 1.0, 1.0),
+    "CompanionHeadOffsetX": (["AngleX"], -2.0, 2.0, 0.0),
+    "CompanionHeadOffsetY": (["AngleY"], -2.0, 2.0, 0.0),
+    "CompanionHeadOffsetZ": (["AngleZ"], -2.0, 2.0, 0.0),
+    "CompanionEyeSmile": (["EyeSmile"], -0.2, 0.2, 0.0),
+    "CompanionMouthSmileL": (["MouthSmile_L"], -0.15, 0.15, 0.0),
+    "CompanionMouthSmileR": (["MouthSmile_R"], -0.15, 0.15, 0.0),
+    "CompanionEyeOpenFactor": (["ParamEyeLOpen", "ParamEyeROpen"], 0.8, 1.0, 1.0),
+    "CompanionBrowOffsetL": (["ParamBrowLY"], -0.1, 0.1, 0.0),
+    "CompanionBrowOffsetR": (["ParamBrowRY"], -0.1, 0.1, 0.0),
+}
 
 
 def replace(path, before, after):
@@ -13,6 +30,35 @@ def replace(path, before, after):
     if before not in text:
         raise RuntimeError(f"Unexpected pinned source: {path}")
     path.write_text(text.replace(before, after, 1), encoding="utf-8")
+
+
+def prepare_idle_bridges(web_dir, native_dir):
+    for source, target in (
+        (SCRIPTS / "live2d-idle.ts", web_dir / "companion_idle.ts"),
+        (SCRIPTS / "live2d-idle.hpp", native_dir / "companion_idle.hpp"),
+    ):
+        target.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+
+    web_channels = [
+        [name, {"ids": ids, "min": low, "max": high, "neutral": neutral}]
+        for name, (ids, low, high, neutral) in IDLE_MOOD_CHANNELS.items()
+    ]
+    (web_dir / "companion_idle_channels.ts").write_text(
+        f"export const idleMoodChannels = new Map({json.dumps(web_channels, indent=2)});\n",
+        encoding="utf-8",
+    )
+    native_channels = []
+    for name, (ids, low, high, neutral) in IDLE_MOOD_CHANNELS.items():
+        parameters = ", ".join(json.dumps(parameter) for parameter in ids)
+        native_channels.append(
+            f'    {{"{name}", {{{parameters}}}, {low}f, {high}f, {neutral}f}},'
+        )
+    (native_dir / "companion_idle_channels.inc").write_text(
+        f"const Channel channels[{len(native_channels)}] = {{\n"
+        + "\n".join(native_channels)
+        + "\n};\n",
+        encoding="utf-8",
+    )
 
 
 PLUGIN.mkdir(parents=True, exist_ok=True)
@@ -25,6 +71,20 @@ if (
 with tarfile.open(package) as archive:
     archive.extractall(PLUGIN, filter="data")
 web = PLUGIN / "web_runtime/src/lappmodel.ts"
+native = PLUGIN / "android/src/main/cpp/Live2DModel.cpp"
+prepare_idle_bridges(web.parent, native.parent)
+replace(
+    web,
+    "import { CubismPhysicsUpdater } from '@framework/motion/cubismphysicsupdater';",
+    "import { CubismPhysicsUpdater } from '@framework/motion/cubismphysicsupdater';\n"
+    "import { CompanionIdle } from './companion_idle';",
+)
+replace(
+    web,
+    "    this._updateScheduler = new CubismUpdateScheduler();",
+    "    this._updateScheduler = new CubismUpdateScheduler();\n"
+    "    this._updateScheduler.addUpdatableList(this.companionIdle);",
+)
 replace(
     web, "() => this._motionUpdated,", "() => false,"
 )  # Idle must not suppress blinking.
@@ -32,7 +92,8 @@ replace(
     web,
     "export class LAppModel extends CubismUserModel {",
     "export class LAppModel extends CubismUserModel {\n"
-    "  private demoParameters = new Map<string, number>();",
+    "  private demoParameters = new Map<string, number>();\n"
+    "  private readonly companionIdle = new CompanionIdle();",
 )
 replace(
     web,
@@ -43,7 +104,10 @@ replace(
 )
 replace(
     web,
+    "    const id = CubismFramework.getIdManager().getId(parameterId);\n"
     "    this._model.setParameterValueById(id, value);",
+    "    if (this.companionIdle.set(parameterId, value)) return;\n"
+    "    const id = CubismFramework.getIdManager().getId(parameterId);\n"
     "    this.demoParameters.set(parameterId, value);\n"
     "    this._model.setParameterValueById(id, value);",
 )
@@ -103,7 +167,6 @@ replace(
     "        projection.scale(1.0 / aspect, 1.0);\n"
     "      }",
 )
-native = PLUGIN / "android/src/main/cpp/Live2DModel.cpp"
 runtime = PLUGIN / "web_runtime/src/runtime.ts"
 replace(
     runtime,
@@ -131,8 +194,20 @@ header = PLUGIN / "android/src/main/cpp/Live2DModel.hpp"
 replace(header, "#include <string>", "#include <string>\n#include <map>")
 replace(
     header,
+    '#include "Live2DTextureManager.hpp"',
+    '#include "Live2DTextureManager.hpp"\n#include "companion_idle.hpp"',
+)
+replace(
+    header,
     "    void SetupModel();",
-    "    std::map<std::string, float> demoParameters;\n    void SetupModel();",
+    "    std::map<std::string, float> demoParameters;\n"
+    "    CompanionIdle companionIdle;\n"
+    "    void SetupModel();",
+)
+replace(
+    native,
+    "    // Physics\n    if (_physics)",
+    "    companionIdle.Update(_model, deltaTime);\n\n    // Physics\n    if (_physics)",
 )
 replace(
     native,
@@ -143,7 +218,10 @@ replace(
 )
 replace(
     native,
+    "    const CubismId* id = CubismFramework::GetIdManager()->GetId(parameterId);\n"
     "    _model->SetParameterValue(id, value);",
+    "    if (companionIdle.Set(parameterId, value)) return;\n"
+    "    const CubismId* id = CubismFramework::GetIdManager()->GetId(parameterId);\n"
     "    demoParameters[parameterId] = value;\n    _model->SetParameterValue(id, value);",
 )
 # StartMotion loads a fresh motion each time; release it on completion.

@@ -19,6 +19,7 @@ void main() {
       final requests = <Map<String, dynamic>>[];
       Map<String, dynamic>? cancellation;
       var recallConfirmations = 0;
+      var authoredReplies = 0;
       final demo = DemoController(
         recorder: fixture.TestRecorder(),
         createPlayer: fixture.TestPlayer.new,
@@ -38,6 +39,7 @@ void main() {
               : Future.value(http.Response('{"assistant_text":"new"}', 200));
         }),
       );
+      demo.onAuthoredReply = () => authoredReplies++;
       addTearDown(() async {
         demo.dispose();
         await fixture.flush();
@@ -60,6 +62,7 @@ void main() {
         ),
       );
       await old;
+      expect(authoredReplies, 0);
       expect(demo.busy, true);
       cancelReply.complete(
         http.Response(jsonEncode({...cancellation!, 'cancelled': true}), 200),
@@ -73,6 +76,7 @@ void main() {
         'new',
       );
       expect(recallConfirmations, 0);
+      expect(authoredReplies, 1);
     },
   );
 

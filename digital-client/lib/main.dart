@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -6,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:live2d_flutter/live2d_flutter.dart';
 
+import 'companion_idle_expression.dart';
 import 'companion_preferences.dart';
 import 'demo_controller.dart';
 import 'conversations/coordinator.dart';
@@ -153,6 +155,8 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   bool initializing = false;
   late final CompanionPreferences preferences;
   final avatar = Live2DViewController();
+  late final idleExpression = CompanionIdleExpression(avatar.setParameter);
+  Timer? moodTimer;
   final avatarViewKey = GlobalKey();
   final scaffoldKey = GlobalKey<ScaffoldState>();
   final questionInputKey = GlobalKey();
@@ -227,6 +231,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     demo.addListener(runtimeChanged);
     demo.onLearningRequested = () => unawaited(chooseWholeDocument());
     demo.onLearningExitRequested = () => unawaited(exitWholeLearning());
+    demo.onAuthoredReply = refreshAvatarMood;
     input.addListener(inputChanged);
     unawaited(loadAvatar());
     if (managesConversations) {
@@ -289,6 +294,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       demo.removeListener(runtimeChanged);
       demo.onLearningRequested = null;
       demo.onLearningExitRequested = null;
+      demo.onAuthoredReply = null;
       demo = next;
       final selected = currentConversation;
       if (selected != null && !selected.isWholeDocumentLearning) {
@@ -305,6 +311,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       unawaited(loadRecentLearning());
       demo.onLearningRequested = () => unawaited(chooseWholeDocument());
       demo.onLearningExitRequested = () => unawaited(exitWholeLearning());
+      demo.onAuthoredReply = refreshAvatarMood;
       demo.audioAvailable = audioSupported;
       demo.textAutoSpeak = preferences.textAutoSpeak;
       demo.addListener(runtimeChanged);
@@ -313,7 +320,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       );
       input.addListener(inputChanged);
       WidgetsBinding.instance.addPostFrameCallback((_) => oldInput.dispose());
-      unawaited(updateAvatar());
+      refreshAvatarMood();
     }
     if (learningReferenceConversation != demo.conversation) {
       learningReferenceConversation = demo.conversation;
@@ -321,6 +328,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       learningSession = {'mode': 'free', 'record_id': null};
       unawaited(loadLearningReferences(demo));
     }
+    runtimeChanged();
     setState(() {});
   }
 
@@ -329,7 +337,39 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     if (mounted) setState(() {});
   }
 
-  void runtimeChanged() => unawaited(updateAvatar());
+  bool get avatarIdle =>
+      demo.foreground &&
+      !libraryOpen &&
+      !demo.inLibrary &&
+      !demo.voiceOn &&
+      coordinator?.switching != true &&
+      demo.phase == InteractionPhase.idle &&
+      (wholeConversation == null || lesson?.busy == false);
+
+  void syncAvatarMood() => idleExpression.setIdle(avatarIdle);
+
+  void runtimeChanged() {
+    syncAvatarMood();
+    unawaited(updateAvatar());
+  }
+
+  void refreshAvatarMood() {
+    if (!loaded || !demo.foreground) return;
+    final runtime = demo;
+    unawaited(
+      idleExpression.refresh(() async {
+        final response = await runtime.client
+            .get(Uri.parse('${runtime.api}/api/v1/companion/mood'))
+            .timeout(const Duration(seconds: 5));
+        if (!mounted ||
+            !identical(runtime, demo) ||
+            response.statusCode != 200) {
+          return null;
+        }
+        return jsonDecode(utf8.decode(response.bodyBytes));
+      }),
+    );
+  }
 
   Future<void> openLibrary({bool showProgress = false}) async {
     FocusManager.instance.primaryFocus?.unfocus();
@@ -337,6 +377,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       libraryOpen = true;
       libraryProgressOpen = showProgress;
     });
+    syncAvatarMood();
     unawaited(library.open());
     await demo.enterLibrary();
   }
@@ -349,6 +390,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       libraryProgressOpen = false;
       scopeStatusRevision++;
     });
+    syncAvatarMood();
     unawaited(loadLearningReferences(demo));
     unawaited(loadRecentLearning());
   }
@@ -373,7 +415,14 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   }
 
   Future<void> loadAvatar() async {
-    if (mounted) setState(() => avatarError = null);
+    if (mounted) {
+      setState(() {
+        avatarError = null;
+        loaded = false;
+      });
+    }
+    idleExpression.detach();
+    moodTimer?.cancel();
     try {
       await avatar.whenAttached.timeout(const Duration(seconds: 30));
       if (!mounted) return;
@@ -387,6 +436,12 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
         setState(() {
           loaded = true;
           avatarError = null;
+        });
+        idleExpression.attach();
+        syncAvatarMood();
+        refreshAvatarMood();
+        moodTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+          if (avatarIdle) refreshAvatarMood();
         });
       }
     } catch (e) {
@@ -413,9 +468,12 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) {
+      idleExpression.setIdle(false);
       unawaited(demo.interrupt());
     } else {
       demo.foreground = true;
+      syncAvatarMood();
+      refreshAvatarMood();
     }
   }
 
@@ -428,10 +486,13 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     demo.removeListener(runtimeChanged);
     demo.onLearningRequested = null;
     demo.onLearningExitRequested = null;
+    demo.onAuthoredReply = null;
     coordinator?.removeListener(conversationsChanged);
     if (widget.coordinator == null) coordinator?.dispose();
     if (widget.controller == null) placeholder.dispose();
     unawaited(ownedRepository?.close());
+    moodTimer?.cancel();
+    idleExpression.detach();
     avatar.dispose();
     learningSources.dispose();
     learningTranscript.dispose();
@@ -1121,8 +1182,9 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   Future<void> launchWholeLearning(
     DemoController runtime,
     String documentId,
-    String version,
-  ) async {
+    String version, {
+    String? learningTopic,
+  }) async {
     final response = await learningApi.request(
       'POST',
       'whole-documents',
@@ -1137,13 +1199,19 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     );
     if (!mounted || !identical(runtime, demo)) return;
     final record = learningMap(response['record']);
-    await showWholeLearning(runtime, record, autoStart: true);
+    await showWholeLearning(
+      runtime,
+      record,
+      autoStart: true,
+      learningTopic: learningTopic ?? runtime.journal?.learningTopic,
+    );
   }
 
   Future<void> showWholeLearning(
     DemoController runtime,
     Map<String, dynamic> record, {
     bool autoStart = false,
+    String? learningTopic,
   }) async {
     final id = record['id'] as String;
     if (record['rules_version'] != '2.8')
@@ -1154,6 +1222,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       recordId: id,
       documentName: record['document_name'] as String,
       parseVersion: record['parse_version'] as String,
+      learningTopic: learningTopic,
     );
     if (!mounted) return;
     if (opened != true) {
@@ -1295,6 +1364,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
           runtime,
           suggestion['document_id'] as String,
           suggestion['parse_version'] as String,
+          learningTopic: suggestion['topic_name'] as String?,
         );
       }
     } catch (error) {
@@ -1317,7 +1387,10 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     stageMode: true,
     denseDesktopStage: denseDesktop,
     onStateChanged: () {
-      if (mounted && wholeConversation?.id == conversation.id) setState(() {});
+      if (mounted && wholeConversation?.id == conversation.id) {
+        syncAvatarMood();
+        setState(() {});
+      }
     },
     onTranscriptChanged: (messages) {
       if (mounted && wholeConversation?.id == conversation.id) {

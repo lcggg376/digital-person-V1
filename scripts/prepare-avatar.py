@@ -10,6 +10,17 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "DeepSeek免费公皮" / "DeepSeek免费公皮"
 TARGET = ROOT / "digital-client" / "assets" / "avatar"
 IDLE_MOTION = "Animation/companion-idle.motion3.json"
+FACIAL_PRESETS = {
+    "squeezed-eyes": "＞＜",
+    "heart-eyes": "爱心眼",
+    "spiral-eyes": "圈圈眼",
+    "sly-eyes": "屑屑眼",
+    "blush": "脸红",
+    "dark-face": "黑脸",
+    "tears": "流泪",
+    "cold-sweat": "流冷汗",
+    "loading": "加载",
+}
 
 
 def prepare_idle_motion():
@@ -91,6 +102,12 @@ def prepare():
     )
     prepare_idle_motion()
     model["FileReferences"]["Motions"] = {"Idle": [{"File": IDLE_MOTION}]}
+    expressions = []
+    for name, original in FACIAL_PRESETS.items():
+        relative = f"Exp3/companion-{name}.exp3.json"
+        shutil.copy2(source_model / f"Exp3/{original}.exp3.json", TARGET / relative)
+        expressions.append({"Name": name, "File": relative})
+    model["FileReferences"]["Expressions"] = expressions
     for group in model["Groups"]:
         if group["Name"] == "LipSync":
             group["Ids"] = ["ParamMouthOpenY"]
@@ -102,6 +119,7 @@ def prepare():
         references["DisplayInfo"],
         *references["Textures"],
         IDLE_MOTION,
+        *(expression["File"] for expression in expressions),
     ]:
         if not (TARGET / name).is_file():
             raise FileNotFoundError(name)

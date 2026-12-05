@@ -150,7 +150,7 @@ async def realtime(socket: WebSocket):
             await receipt
 
     async def sender():
-        async def send(value, *, scoped_answer=False, deadline=None):
+        async def send(value, *, scoped_answer=False, deadline=None, lease=None):
             if isinstance(value, bytes):
                 if UUID(bytes=value[4:20]) == turn:
                     await asyncio.wait_for(socket.send_bytes(value), 5)
@@ -158,7 +158,12 @@ async def realtime(socket: WebSocket):
                 limit = 5
                 if deadline is not None:
                     limit = min(limit, deadline - asyncio.get_running_loop().time())
-                await asyncio.wait_for(socket.send_json(value), limit)
+                if limit <= 0:
+                    raise TimeoutError
+                async with asyncio.timeout(limit):
+                    await socket.send_json(value)
+                    if lease is not None:
+                        lease.start_delivery()
                 if scoped_answer and value["event"] == "llm.done":
                     log_knowledge_delivery(value["turn_id"], "published")
                 return True
@@ -186,6 +191,7 @@ async def realtime(socket: WebSocket):
                         value,
                         scoped_answer=scoped and outgoing.scope.learning_id is None,
                         deadline=outgoing.deadline,
+                        lease=lease,
                     )
                 if published and outgoing.on_sent is not None:
                     await outgoing.on_sent()

@@ -36,6 +36,17 @@ _CLUE_FILLER = re.compile(
 _REMINDER = re.compile(
     r"^\s*(?:小七[，,、\s]*)?(?:你\s*)?记得(?:帮|把|先|保存|写|提醒|给|别|用|使用)"
 )
+_MATERIAL_REFERENCE = re.compile(
+    r"^\s*(?:我(?:刚(?:刚|才)?|之前|上次|正在)?(?:上传|发(?:给你)?|看|读)的\s*)?"
+    r"(?:(?:[这那][份篇本个]|当前|所选|本次)\s*(?:资料|文档|材料|讲义|课件|教材|文章|原文|PDF)"
+    r"|(?:资料|文档|材料|讲义|课件|教材|文章|原文)(?:里|中|上|内容|提到|写|说)"
+    r"|(?:this|the current|the selected)\s+(?:document|material|handout|article|pdf)\b)",
+    re.IGNORECASE,
+)
+_PERSONAL_REFERENCE = re.compile(
+    r"^\s*(?:我|(?:上次|之前|当时|以前)\s*我|(?:(?:what|how|when)\s+)?(?:i|my|we|our)\b)",
+    re.IGNORECASE,
+)
 _TOPIC_FILLER = frozenset({"资料", "课件", "讲义", "学习", "内容", "问题", "文档", "单元"})
 _DIAGNOSTIC = re.compile(
     r"诊断|患有|确诊|学习能力|理解能力|数学焦虑|智商|智力|抑郁症|焦虑症|认知障碍|"
@@ -64,16 +75,20 @@ _VERIFY = (
 )
 
 # The five saved results, including their graded timestamps, survive review and replay.
-_COMPLETIONS = """
+_COMPLETIONS = sql.SQL("""
+    WITH eligible AS MATERIALIZED (
+        SELECT r.id, r.state FROM learning_records r
+        WHERE r.workflow='whole_document' AND r.rules_version='2.8' AND r.status='finished'
+          AND {eligibility}
+    )
     SELECT r.id, MAX(result.value->>'graded_at')::timestamptz AS completed_at
-    FROM learning_records r
+    FROM eligible r
     CROSS JOIN LATERAL jsonb_each(CASE
-        WHEN jsonb_typeof(r.state#>'{assessment,results}')='object'
-        THEN r.state#>'{assessment,results}' ELSE '{}'::jsonb END) result
-    WHERE r.workflow='whole_document' AND r.rules_version='2.8' AND r.status='finished'
+        WHEN jsonb_typeof(r.state#>'{{assessment,results}}')='object'
+        THEN r.state#>'{{assessment,results}}' ELSE '{{}}'::jsonb END) result
     GROUP BY r.id
     HAVING COUNT(*)=5 AND COUNT(result.value->>'graded_at')=5
-"""
+""")
 
 
 def memory_schema(repository):
@@ -90,13 +105,18 @@ def migrate_memory(connection, repository):
     )
 
 
-def recall_requested(text: str) -> bool:
+def recall_requested(text: str, *, scoped: bool = False) -> bool:
     trigger = _RECALL.search(text)
     if trigger is None or _REMINDER.search(text) is not None:
         return False
-    if re.fullmatch(r"\s*(?:小七[，,、\s]*)?(?:你\s*)?记得", trigger[0]):
-        return text.rstrip().endswith(("吗", "么", "?", "？"))
-    return True
+    if re.fullmatch(
+        r"\s*(?:小七[，,、\s]*)?(?:你\s*)?记得", trigger[0]
+    ) and not text.rstrip().endswith(("吗", "么", "?", "？")):
+        return False
+    subject = text[trigger.end() :].strip(" \t，,。！!？?吗么呢")
+    if _MATERIAL_REFERENCE.match(subject):
+        return False
+    return not scoped or not subject or _PERSONAL_REFERENCE.match(subject) is not None
 
 
 def _normalized(text):
@@ -179,7 +199,7 @@ class MemoryStore:
                 return False
             if row["status"] == "finished":
                 completion = connection.execute(
-                    f"SELECT completed_at FROM ({_COMPLETIONS}) finished WHERE id=%s", [record_id]
+                    _COMPLETIONS.format(eligibility=sql.SQL("r.id=%s")), [record_id]
                 ).fetchone()
                 if not completion or delivered_at > completion["completed_at"]:
                     return False
@@ -254,15 +274,11 @@ class MemoryStore:
         for row in self._search(user_id, terms, active_only=False):
             overlap = terms & _topics(f"{row['body']} {row['scope']}")
             latin = {term for term in overlap if term.isascii() and len(term) >= 3}
-            if len(overlap) >= 2 or latin:
-                candidates.append((len(overlap), row))
-        if not candidates:
+            if (len(overlap) >= 2 or latin) and len(overlap) * 2 >= len(terms):
+                candidates.append(row)
+        if len(candidates) != 1:
             return MemoryRecall(_CLARIFY)
-        best = max(score for score, _ in candidates)
-        exact = [row for score, row in candidates if score == best]
-        if len(exact) != 1 or best * 2 < len(terms):
-            return MemoryRecall(_CLARIFY)
-        item = _memory_item(exact[0])
+        item = _memory_item(candidates[0])
         if item.kind == "quote" and not item.summarized:
             recollection = f"你之前说过「{item.text}」"
         else:
@@ -346,11 +362,15 @@ class MemoryStore:
             connection.execute(
                 sql.SQL("""INSERT INTO {} (user_id,record_id,completed_at,ready_at)
                     SELECT %s,finished.id,finished.completed_at,%s FROM (""").format(jobs)
-                + sql.SQL(_COMPLETIONS)
+                + _COMPLETIONS.format(
+                    eligibility=sql.SQL(
+                        "NOT EXISTS (SELECT 1 FROM {} j WHERE j.user_id=%s AND j.record_id=r.id)"
+                    ).format(jobs)
+                )
                 + sql.SQL(""" ) finished
                     WHERE finished.completed_at >= (SELECT enabled_at FROM {})
                     ON CONFLICT DO NOTHING""").format(self._table("memory_activation")),
-                [LOCAL_USER, now],
+                [LOCAL_USER, now, LOCAL_USER],
             )
             connection.execute(
                 sql.SQL("""UPDATE {} SET status='failed',claim=NULL,lease_until=NULL

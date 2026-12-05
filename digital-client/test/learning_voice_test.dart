@@ -18,6 +18,7 @@ void main() {
       Map<String, dynamic>? record;
       Map<String, dynamic>? spoken;
       var exited = false;
+      var authoredReplies = 0;
       const previous = [
         {
           'turn_id': 'previous',
@@ -40,6 +41,7 @@ void main() {
       demo.onLearningVoiceRecord = (value) => record = value;
       demo.onLearningVoiceMessage = (value) => spoken = value;
       demo.onLearningExitRequested = () => exited = true;
+      demo.onAuthoredReply = () => authoredReplies++;
 
       await demo.toggleVoice();
       socket.event(demo, 'session.ready', {
@@ -63,11 +65,13 @@ void main() {
       await fixture.flush();
       expect(record?['revision'], 5);
       expect(spoken?['text'], '开始第二阶段');
+      expect(authoredReplies, 1);
       expect(demo.messages, isEmpty);
       expect(demo.history, isEmpty);
       socket.event(demo, 'learning.exit_requested', {'text': '回到自由问答'});
       await fixture.flush();
       expect(exited, isTrue);
+      expect(authoredReplies, 1);
     },
   );
 

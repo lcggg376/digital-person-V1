@@ -699,7 +699,7 @@ class LearningService:
                             expression = replace(expression, scene=Scene.DOCUMENT_QA)
                         with expressing(expression):
                             spoken = await memory_reply(
-                                self.harness_state, operation_id, question, expression
+                                self.harness_state, operation_id, question, expression, scoped=True
                             )
                             if spoken is None:
                                 spoken = await answer(

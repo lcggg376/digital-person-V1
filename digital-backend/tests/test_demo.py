@@ -126,6 +126,46 @@ def test_scoped_explicit_recall_follows_scope_validation_without_exposing_intern
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        "你还记得这份资料里写的 SUMIF 参数吗？",
+        "你还记得我刚上传的资料里写的 SUMIF 参数吗？",
+        "你还记得 SUMIF 有几个参数吗？",
+    ],
+)
+def test_scoped_question_about_current_material_keeps_material_dispatch(monkeypatch, text):
+    from app.knowledge.user_memory import MemoryRecall
+
+    app = create_app(Settings(_env_file=None))
+    calls = []
+
+    class Memory:
+        def explicit(self, user_id, text):
+            return MemoryRecall("你能说说当时聊的主题吗？", ())
+
+    class Repository:
+        def validate_scope(self, scope):
+            pass
+
+    async def answer(provider, signing_key, repository, text, scope, turn, **options):
+        calls.append(text)
+        return {"assistant_text": "按资料核对 SUMIF 的参数。", "citations": []}
+
+    monkeypatch.setattr("app.agent_harness.runtime.answer", answer)
+    app.state.user_memory = Memory()
+    app.state.knowledge_service = SimpleNamespace(repository=Repository())
+    body = question(
+        user_text=text,
+        scope={"documents": [{"document_id": str(uuid4()), "parse_version": str(uuid4())}]},
+    )
+    with TestClient(app) as client:
+        response = client.post("/api/v1/chat/respond", json=body)
+    assert response.is_success, response.json()
+    assert calls == [text]
+    assert response.json()["assistant_text"] == "按资料核对 SUMIF 的参数。"
+
+
+@pytest.mark.parametrize(
     "body",
     [
         question(user_text="  "),

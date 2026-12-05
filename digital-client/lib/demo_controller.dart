@@ -72,6 +72,7 @@ class DemoController extends ChangeNotifier {
   void Function(Map<String, dynamic>)? onLearningVoiceMessage;
   VoidCallback? onLearningRequested;
   VoidCallback? onLearningExitRequested;
+  VoidCallback? onAuthoredReply;
   bool writable = true;
   bool audioBlocked = false;
   bool inLibrary = false, libraryCleanupPending = false;
@@ -416,6 +417,7 @@ class DemoController extends ChangeNotifier {
         recallReceipt: result['recall_receipt'],
       );
       if (current != epoch || _closed) return;
+      onAuthoredReply?.call();
       status = '安静待机';
       if (autoSpeak) {
         await _render(
@@ -1090,6 +1092,7 @@ class DemoController extends ChangeNotifier {
             ),
           );
         }
+        onAuthoredReply?.call();
         _stopLibraryPlayback();
         break;
       case 'tts.segment_start':

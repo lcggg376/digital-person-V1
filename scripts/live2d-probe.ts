@@ -11,8 +11,9 @@
     const values: Record<string, unknown> = {};
     for (const name of [
       'ParamMouthOpenY', 'ParamEyeLOpen', 'ParamEyeROpen', 'ParamBreath',
+      'EyeSmile', 'MouthSmile_L', 'MouthSmile_R', 'ParamBrowLY', 'ParamBrowRY',
       'AngleX', 'AngleY', 'AngleZ', 'PositionX', 'PositionY', 'PositionZ',
-      'ParamAngleX', 'ParamAngleZ', 'ParamBodyAngleX', 'Param_Angle_Rotation89'
+      'ParamAngleX', 'ParamAngleY', 'ParamAngleZ', 'ParamBodyAngleX', 'Param_Angle_Rotation89'
     ]) {
       const index = core.getParameterIndex(CubismFramework.getIdManager().getId(name));
       const value = core.getParameterValueByIndex(index);

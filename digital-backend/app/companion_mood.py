@@ -7,12 +7,17 @@ import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from fastapi import APIRouter, Request, Response
+
 LOGGER = logging.getLogger("uvicorn.error.companion")
 LOCAL_USER = "local-user"
 ROLE = "xiaoqi"
 CLASSIFICATION_SECONDS = 2.0
+MOOD_READ_SECONDS = 2.0
 QUEUE_SECONDS = 30.0
 MAX_WAITERS = 8
+
+router = APIRouter(prefix="/api/v1/companion", tags=["companion"])
 
 
 @dataclass(frozen=True)
@@ -131,17 +136,28 @@ class PostgresMoodStore:
                 """)
             self._ready = True
 
-    def read(self, identity, turn_id):
-        self._migrate()
+    def read(self, identity, turn_id=None):
+        if turn_id is not None:
+            self._migrate()
         with self.repository.transaction() as connection:
+            if (
+                not self._ready
+                and connection.execute(
+                    "SELECT to_regclass(%s) AS name", (f"{self.schema}.mood",)
+                ).fetchone()["name"]
+                is None
+            ):
+                return None, None
             row = connection.execute(
                 f"SELECT * FROM {self.schema}.mood WHERE user_id=%s AND role_id=%s", identity
             ).fetchone()
-            sent = connection.execute(
-                f"SELECT comfort, energy FROM {self.schema}.mood_delivery "
-                "WHERE user_id=%s AND role_id=%s AND turn_id=%s",
-                (*identity, turn_id),
-            ).fetchone()
+            sent = None
+            if turn_id is not None:
+                sent = connection.execute(
+                    f"SELECT comfort, energy FROM {self.schema}.mood_delivery "
+                    "WHERE user_id=%s AND role_id=%s AND turn_id=%s",
+                    (*identity, turn_id),
+                ).fetchone()
         anchor = MoodAnchor(Mood(row["comfort"], row["energy"]), row["changed_at"]) if row else None
         return anchor, Mood(**sent) if sent else None
 
@@ -173,10 +189,15 @@ class TurnLease:
         self.classification = "unavailable"
         self.decision_seconds = 0.0
 
-    async def delivered(self):
+    def start_delivery(self):
         if self.commit_task is None:
             self.commit_task = asyncio.create_task(self._commit())
-        await asyncio.shield(self.commit_task)
+            if self.can_store:
+                self.coordinator.delivery_commit = self.commit_task
+        return self.commit_task
+
+    async def delivered(self):
+        await asyncio.shield(self.start_delivery())
 
     async def _commit(self):
         self._log("published")
@@ -224,7 +245,21 @@ class CompanionTurns:
         self.clock = clock or (lambda: datetime.now(UTC))
         self.classification_seconds = classification_seconds
         self.lock = asyncio.Lock()
+        self.delivery_commit = None
         self.waiting = 0
+
+    async def current(self):
+        if self.store is None:
+            return Mood()
+        try:
+            async with asyncio.timeout(MOOD_READ_SECONDS):
+                # Await a commit after successful delivery, without joining the generation queue.
+                if self.delivery_commit is not None:
+                    await asyncio.shield(self.delivery_commit)
+                anchor, _ = await asyncio.to_thread(self.store.read, (LOCAL_USER, ROLE), None)
+        except Exception:
+            return Mood()
+        return anchor.at(self.clock()) if anchor is not None else Mood()
 
     async def begin(self, turn_id, text, *, deadline=None):
         loop = asyncio.get_running_loop()
@@ -298,3 +333,10 @@ class CompanionTurns:
 def _discard_result(task):
     if not task.cancelled():
         task.exception()
+
+
+@router.get("/mood")
+async def current_mood(request: Request, response: Response):
+    mood = await request.app.state.companion_turns.current()
+    response.headers["Cache-Control"] = "no-store"
+    return {"comfort": mood.comfort / 10, "energy": mood.energy / 10}

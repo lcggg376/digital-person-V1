@@ -226,7 +226,12 @@ class Session:
                 self.grader, batches, coverage, overview=True, personality=personality
             )
             first_opening = await opening.prepare(
-                self.store.repository, self.grader, record, inputs.get("text") or "", personality
+                self.store.repository,
+                self.grader,
+                record,
+                inputs.get("text") or "",
+                personality,
+                summary=outcome["text"],
             )
         elif field == "plan":
             goal = inputs.get("text") or ""

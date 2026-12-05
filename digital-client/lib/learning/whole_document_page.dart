@@ -95,6 +95,16 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
       activeAction == 'document-assessment' || activeAction == 'cancel';
   bool get _denseStage => widget.stageMode && widget.denseDesktopStage;
   bool get openingPending => record?['opening_pending'] == true;
+  String? get displayedReplyText {
+    if (record == null ||
+        (!widget.stageMode && (phase != 'study' || openingAssessment))) {
+      return null;
+    }
+    final spoken = reply?['text'];
+    final text = reply?['assistant_text'] ?? (widget.stageMode ? spoken : null);
+    return text is String && text.isNotEmpty ? text : null;
+  }
+
   WholeDocumentOpeningStorage? get openingStorage {
     final repository = widget.demo.journal?.repository;
     return repository is WholeDocumentOpeningStorage
@@ -380,9 +390,7 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
     widget.demo.confirmDisplayedRecall(
       message['recall_receipt'],
       isVisible: () =>
-          mounted &&
-          identical(reply, message) &&
-          (phase == 'study' || phase == 'question'),
+          mounted && identical(reply, message) && displayedReplyText != null,
     );
   }
 
@@ -663,6 +671,7 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
     final current = ++epoch;
     final operation = operationId ?? const Uuid().v4();
     final journal = widget.demo.journal;
+    final openingTopic = journal?.learningTopic?.trim();
     final isFollowUp = action == 'document-ask';
     final history = isFollowUp && journal != null
         ? harnessContext(
@@ -694,6 +703,10 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
           'action': action,
           if (isFollowUp) 'conversation_id': widget.demo.conversation,
           if (history.isNotEmpty) 'harness_history': history,
+          if (action == 'document-summary' &&
+              openingTopic != null &&
+              openingTopic.isNotEmpty)
+            'text': openingTopic,
           ...inputs,
         },
       );
@@ -720,6 +733,9 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
       if (accepted && opening.isNotEmpty) await presentOpening(opening);
       if (!mounted || current != epoch) return;
       if (accepted && isFollowUp) {
+        if (message['assistant_text'] is String) {
+          widget.demo.onAuthoredReply?.call();
+        }
         confirmRecall(message);
         if (widget.stageMode && widget.demo.textAutoSpeak) {
           announce(
@@ -1361,7 +1377,7 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
         ),
       ),
     if (phase == 'study') ...[
-      if (reply?['assistant_text'] case final String text) _studyReply(text),
+      if (displayedReplyText case final String text) _studyReply(text),
       TextField(
         controller: followUp,
         maxLength: 4000,
@@ -1593,7 +1609,6 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
             'feedback' => _nextExamAction(assessment['completed'] as int? ?? 0),
             _ => null,
           };
-    final spokenReply = reply?['assistant_text'] ?? reply?['text'];
     final pane = Material(
       key: const ValueKey('learning-stage-pane'),
       color: _denseStage
@@ -1627,8 +1642,8 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
                 else ...[
                   if (!available) const Text('来源已失效 · 可回看已保存的记录'),
                   ..._opening(),
-                  if (spokenReply is String && spokenReply.isNotEmpty)
-                    _studyReply(spokenReply),
+                  if (displayedReplyText case final String text)
+                    _studyReply(text),
                   if (openingAssessment)
                     _operationNotice()
                   else if (isExam)

@@ -81,13 +81,13 @@ async def begin_expression(state, turn_id, text, scene, *, deadline=None, learni
     return expression, lease
 
 
-async def memory_reply(state, turn_id, question, expression):
+async def memory_reply(state, turn_id, question, expression, *, scoped=False):
     store = getattr(state, "user_memory", None)
     if store is None:
         return None
     from app.knowledge.user_memory import recall_requested
 
-    if not recall_requested(question):
+    if not recall_requested(question, scoped=scoped):
         return None
     try:
         recall = await asyncio.to_thread(store.explicit, LOCAL_USER, question)
@@ -120,6 +120,7 @@ async def memory_reply(state, turn_id, question, expression):
 
 
 async def publish_turn(lease, state, *, record_id=None, user_text=None):
+    lease.start_delivery()
     if record_id is None or not user_text:
         await lease.delivered()
         return

@@ -201,7 +201,36 @@ def test_v28_intro_personalizes_summary_and_rewrites_only_authored_plan_fields(m
 
     asyncio.run(run())
     assert len(prompts) == 4
-    assert support_checks == [("核对汇总：每周固定核对一次。", source)]
+    assert support_checks == [
+        ("这份资料讲每周核对汇总。", source),
+        ("核对汇总：每周固定核对一次。", source),
+    ]
+
+
+def test_v28_summary_rejects_unfounded_facts_after_rewording(monkeypatch):
+    source = "这份资料只记录二月的数据。"
+    candidates = iter(["你连这都不会，资料只记录二月的数据。", "资料只记录三月的数据。"])
+
+    async def request(grader, instructions, context, evidence, **options):
+        assert context["material"] == source
+        return {"summary": next(candidates)}
+
+    async def support_results(grader, pairs):
+        assert pairs == [("资料只记录三月的数据。", source)]
+        return [False]
+
+    monkeypatch.setattr(generation, "request", request)
+    monkeypatch.setattr(generation, "_support_results", support_results)
+    with pytest.raises(DemoError, match="教学结果的格式或原文依据无效"):
+        asyncio.run(
+            whole_document.summarize(
+                None,
+                [("正文", [{"text": source}])],
+                {},
+                overview=True,
+                personality=DEFAULT_PERSONALITY,
+            )
+        )
 
 
 def test_v28_opening_is_recoverable_without_replaying_the_summary(repository, monkeypatch):
@@ -212,16 +241,23 @@ def test_v28_opening_is_recoverable_without_replaying_the_summary(repository, mo
         MemoryItem(uuid4(), "quote", "我想练习核对表格。", False, 14),
         MemoryItem(uuid4(), "feeling", "当时看公式有点紧张。", False, 14),
     )
+    summary_text = "资料介绍在 Excel 中练习公式复核。"
+    goal = "核对月度流水"
+    searches, selections = [], []
     confirmed = []
     monkeypatch.setattr(opening, "date", SimpleNamespace(today=lambda: day))
-    monkeypatch.setattr(MemoryStore, "opening", lambda *args: candidates)
     monkeypatch.setattr("app.personality.load_personality", lambda store: DEFAULT_PERSONALITY)
+
+    def opening_memories(store, user_id, topic):
+        searches.append(topic)
+        return candidates if "Excel" in topic else ()
 
     async def summarize(grader, batches, coverage, *, overview, personality):
         assert personality is DEFAULT_PERSONALITY
-        return {"text": "这是一段已经保存的资料摘要。"}
+        return {"text": summary_text}
 
     async def select(grader, prompt, payload, **options):
+        selections.append(payload)
         assert "当时的感受：当时看公式有点紧张。" in payload["memories"]
         assert "阅读室" not in json.dumps(payload, ensure_ascii=False)
         return {"indices": [2]}
@@ -232,17 +268,18 @@ def test_v28_opening_is_recoverable_without_replaying_the_summary(repository, mo
 
     monkeypatch.setattr(whole_document, "summarize", summarize)
     monkeypatch.setattr(DeepSeekGrader, "request_json", select)
+    monkeypatch.setattr(MemoryStore, "opening", opening_memories)
     monkeypatch.setattr(MemoryStore, "confirm", confirm_memories)
     with TestClient(_app(repository)) as client:
         record = _start(client, scope, rules_version="2.8")
         path = f"{BASE}/records/{record['id']}"
-        first = _act(client, record, "document-summary")
+        first = _act(client, record, "document-summary", text=goal)
         snapshot = first["opening"]
         assert snapshot["daily_material"]
         assert snapshot["selected_date"] == "2026-12-31"
         assert snapshot["personalization"] == "我记得你之前提到过：当时看公式有点紧张。"
         assert "memory_ids" not in snapshot
-        assert first["record"]["state"]["summary"]["text"] == "这是一段已经保存的资料摘要。"
+        assert first["record"]["state"]["summary"]["text"] == summary_text
         assert "opening" not in client.get(path).json()
         assert "opening_pending" not in client.get(path, params={"history": True}).json()
 
@@ -262,6 +299,12 @@ def test_v28_opening_is_recoverable_without_replaying_the_summary(repository, mo
         assert confirmed == [(snapshot["id"], [candidates[1].id])]
         assert client.post(f"{path}/opening/resume").json() == {"opening": None}
         assert "opening_pending" not in client.get(path).json()
+
+    assert len(searches) == len(selections) == 2
+    assert all(summary_text in topic for topic in searches)
+    assert goal in searches[0] and goal not in searches[1]
+    assert [selection["goal"] for selection in selections] == [goal, ""]
+    assert [selection["summary"] for selection in selections] == [summary_text, summary_text]
 
 
 def test_daily_material_selection_is_stable_and_respects_bans():
