@@ -1,14 +1,17 @@
 """Source selection and grounded outputs for one whole-document learning record."""
 
+import asyncio
 import logging
 from collections import Counter, deque
 from contextlib import contextmanager
 from uuid import uuid4
 
+from app.companion_turn import expression_for
 from app.demo import DemoError
 from app.knowledge.lexical import query_terms
 from app.knowledge.sources import source_locators
 from app.learning import generation
+from app.personality import Scene
 
 BATCH_CHARS = 6000
 BATCH_ITEMS = 20
@@ -146,7 +149,7 @@ def _summary_material(batches):
     return gap.join(material[start : start + width] for start in starts), True
 
 
-async def _summarize_overview(mimo, batches, coverage):
+async def _summarize_overview(mimo, batches, coverage, personality):
     material, excerpted = _summary_material(batches)
     instructions = (
         "用一小段话介绍这份资料，帮助用户在学习前了解它是什么、主要讲什么。"
@@ -154,6 +157,8 @@ async def _summarize_overview(mimo, batches, coverage):
         "excerpted 为 true 时，material 包含按原文顺序选取的代表片段，"
         "可据此概括主要主题，不要断言未读部分的内容。返回 summary 字符串。"
     )
+    if personality is not None:
+        instructions = personality.prompt(Scene.STUDY_INTRO, instructions)
     context = {"material": material, "excerpted": excerpted}
     for attempt in (1, 2):
         if attempt == 2:
@@ -167,20 +172,24 @@ async def _summarize_overview(mimo, batches, coverage):
                 raise
             reason = error.code
         else:
+            reason = "no_usable_summary"
             for field in ("summary", "text"):
                 value = output.get(field)
                 if isinstance(value, str) and value.strip():
+                    if personality is not None and personality.blocked(value):
+                        instructions += personality.rewrite_instruction(value)
+                        reason = "expression_blocked"
+                        break
                     result_coverage = {**coverage, "excerpted": True} if excerpted else coverage
                     return {"text": value.strip(), "coverage": result_coverage}
-            reason = "no_usable_summary"
         _logger.warning("learning_summary_invalid attempt=%s reason=%s", attempt, reason)
 
     raise DemoError("LEARNING_INVALID_RESULT", "摘要服务未返回可用的概述，请重试摘要", 502, True)
 
 
-async def summarize(mimo, batches, coverage, *, overview=False):
+async def summarize(mimo, batches, coverage, *, overview=False, personality=None):
     if overview:
-        return await _summarize_overview(mimo, batches, coverage)
+        return await _summarize_overview(mimo, batches, coverage, personality)
 
     summaries = []
     for title, rows in batches:
@@ -206,10 +215,10 @@ async def summarize(mimo, batches, coverage, *, overview=False):
     return {"text": summaries[0], "coverage": coverage}
 
 
-async def plan(mimo, batches, coverage, goal, *, flexible=False, summary=""):
+async def plan(mimo, batches, coverage, goal, *, flexible=False, summary="", personality=None):
     rows = [row for _, batch in batches for row in batch]
     if flexible:
-        return await _plan_from_material(mimo, rows, coverage, goal, summary)
+        return await _plan_from_material(mimo, rows, coverage, goal, summary, personality)
     if len(rows) > BATCH_ITEMS or sum(len(row["text"]) for row in rows) > BATCH_CHARS:
         shortlisted = []
         for title, batch in batches:
@@ -308,7 +317,7 @@ def _plan_readings(output, evidence):
     return readings, anchors
 
 
-async def _plan_from_material(mimo, rows, coverage, goal, summary):
+async def _plan_from_material(mimo, rows, coverage, goal, summary, personality):
     if not rows:
         raise DemoError("LEARNING_NO_SOURCE", "资料中没有可阅读的内容", 409)
     rows, sampled = _plan_context(rows, goal)
@@ -321,7 +330,14 @@ async def _plan_from_material(mimo, rows, coverage, goal, summary):
         "返回 readings 数组，每项有简短 title 和 text（具体读什么或练什么），"
         "可附 goal 和 check。能准确定位有帮助的原句时才添加 evidence_id 和 quote。"
     )
+    if personality is not None:
+        instructions = personality.prompt(
+            Scene.STUDY_INTRO,
+            instructions + "角色措辞仅用于 text 和 check。标题、目标和原文定位由上述学习任务决定。",
+        )
     context = {"learning_goal": goal, "document_summary": summary, "partial_material": sampled}
+    rewrite = False
+    original_anchors = 0
     for attempt in range(2):
         try:
             output = await generation.request(
@@ -333,7 +349,26 @@ async def _plan_from_material(mimo, rows, coverage, goal, summary):
         else:
             readings, anchors = _plan_readings(output, evidence)
             if readings:
-                return {"readings": readings, "coverage": coverage}, anchors
+                authored = "\n".join(
+                    row[field] for row in readings for field in ("title", "text", "goal", "check")
+                )
+                if personality is not None and personality.blocked(authored):
+                    instructions += personality.rewrite_instruction(authored)
+                    rewrite = True
+                    original_anchors = len(anchors)
+                else:
+                    if rewrite:
+                        if len(anchors) < original_anchors:
+                            raise generation.invalid()
+                        cited = (row for row in readings if "source" in row)
+                        await generation.verify(
+                            mimo,
+                            [
+                                (f"{row['title']}：{row['text']}", anchor["quote"])
+                                for row, anchor in zip(cited, anchors, strict=True)
+                            ],
+                        )
+                    return {"readings": readings, "coverage": coverage}, anchors
         if attempt == 0:
             instructions += (
                 "请至少给出一项可执行内容，"
@@ -657,6 +692,7 @@ async def grade(mimo, question, answer):
 
 
 async def review(mimo, questions, results):
+    expression = await asyncio.to_thread(expression_for, "review")
     sources = {
         (source["block_id"], source["start_offset"], source["end_offset"]): source
         for question in questions
@@ -665,32 +701,46 @@ async def review(mimo, questions, results):
     evidence = generation.Evidence(
         [{**source, "text": source["quote"]} for source in sources.values()]
     )
-    result = await generation.request(
-        mimo,
+    contract = (
         "根据已经提交的五条判定给出简短复习建议，返回 text。可返回最多三条需回读的出处，"
         "放在 sources 中，每条包含 evidence_id 和原文连续 quote。无需回读时返回空数组。"
-        "证据列表为空时，依据答题反馈和知识点解释给出建议，sources 留空。",
-        {
-            "results": [
-                {
-                    "topic": question["topic"],
-                    "rating": results[question["id"]]["rating"],
-                    "reason": results[question["id"]]["reason"],
-                    **(
-                        {"material_explanation": question["material_explanation"]}
-                        if question.get("material_explanation")
-                        else {}
-                    ),
-                }
-                for question in questions
-            ]
-        },
-        evidence,
+        "只写复习动作和回读位置。证据列表为空时依据答题反馈给出建议，sources 留空。"
     )
+    facts = {
+        "results": [
+            {
+                "topic": question["topic"],
+                "rating": results[question["id"]]["rating"],
+                "reason": results[question["id"]]["reason"],
+                **(
+                    {"material_explanation": question["material_explanation"]}
+                    if question.get("material_explanation")
+                    else {}
+                ),
+            }
+            for question in questions
+        ]
+    }
+    prompt = expression.prompt(contract)
+    result = await generation.request(mimo, prompt, facts, evidence)
+    body = generation.value(result.get("text"), None)
+    rewritten = expression.blocked(body)
+    if rewritten:
+        result = await generation.request(mimo, prompt + expression.rewrite(body), facts, evidence)
+        body = generation.value(result.get("text"), None)
+        if expression.blocked(body):
+            return {"text": "复习建议暂时无法交付，可继续查看逐题反馈。", "sources": []}, []
     anchors = (
         _optional_assessment_anchors(evidence, result.get("sources"), limit=3) if sources else []
     )
+    if rewritten and anchors:
+        try:
+            await generation.verify(
+                mimo, [(body, "\n".join(anchor["quote"] for anchor in anchors))]
+            )
+        except DemoError:
+            return {"text": "复习建议暂时无法交付，可继续查看逐题反馈。", "sources": []}, []
     return {
-        "text": generation.value(result.get("text"), None),
+        "text": body,
         "sources": [public_anchor(source) for source in anchors],
     }, anchors

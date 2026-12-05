@@ -69,6 +69,12 @@ abstract interface class WholeDocumentConversationStorage {
   });
 }
 
+abstract interface class WholeDocumentOpeningStorage {
+  Future<String?> displayedOpening(String recordId);
+  Future<void> saveDisplayedOpening(String recordId, String openingId);
+  Future<void> clearDisplayedOpening(String recordId, String openingId);
+}
+
 const _wholeLearningIndex = '''CREATE UNIQUE INDEX whole_learning_record
   ON conversations(whole_learning_record_id) WHERE whole_learning_record_id IS NOT NULL''';
 
@@ -147,7 +153,8 @@ class DriftConversationRepository
     implements
         ConversationRepository,
         LearningConversationStorage,
-        WholeDocumentConversationStorage {
+        WholeDocumentConversationStorage,
+        WholeDocumentOpeningStorage {
   DriftConversationRepository(
     QueryExecutor executor, {
     int Function()? clock,
@@ -575,6 +582,31 @@ class DriftConversationRepository
         value['textAutoSpeak'] is! bool) {
       throw const FormatException('偏好版本或内容无法识别，原数据已保留');
     }
+  }
+
+  @override
+  Future<String?> displayedOpening(String recordId) async {
+    final rows = await _rows('SELECT value FROM metadata WHERE key=?', [
+      'displayedOpening:$recordId',
+    ]);
+    return rows.isEmpty ? null : rows.single.read<String>('value');
+  }
+
+  @override
+  Future<void> saveDisplayedOpening(String recordId, String openingId) async {
+    await _write(
+      'INSERT INTO metadata(key,value) VALUES(?,?) '
+      'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+      ['displayedOpening:$recordId', openingId],
+    );
+  }
+
+  @override
+  Future<void> clearDisplayedOpening(String recordId, String openingId) async {
+    await _write('DELETE FROM metadata WHERE key=? AND value=?', [
+      'displayedOpening:$recordId',
+      openingId,
+    ]);
   }
 
   @override

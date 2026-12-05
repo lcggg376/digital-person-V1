@@ -9,6 +9,7 @@ from uuid import UUID
 from app.agent_harness import diagnostics
 from app.agent_harness import history as work_history
 from app.agent_harness.provider import TOOL_DESCRIPTIONS, protocol_error
+from app.companion_turn import current_expression, expression_for
 from app.demo import DemoError
 from app.knowledge.answer import only_materials
 from app.knowledge.harness_tools import MaterialTools, _position
@@ -114,8 +115,9 @@ def _read_calls(message, known):
 
 
 class AgentRun:
-    def __init__(self, provider, tools, turn):
+    def __init__(self, provider, tools, turn, expression):
         self.provider, self.tools, self.turn = provider, tools, turn
+        self.expression = expression
         self.remaining_tools = MAX_TOOLS
         self.unavailable = False
         self.calls = set()
@@ -273,7 +275,10 @@ class AgentRun:
             work["study_context"] = self.turn.study_context
         if self.turn.title:
             work["learning_title"] = self.turn.title[:150]
-        messages = [{"role": "system", "content": _INSTRUCTIONS}, _message(work)]
+        messages = [
+            {"role": "system", "content": self.expression.prompt(_INSTRUCTIONS)},
+            _message(work),
+        ]
         for index in range(1, MAX_REQUESTS + 1):
             allow_tools = (
                 self.remaining_tools > 0
@@ -294,11 +299,44 @@ class AgentRun:
             )
             calls = _read_calls(result, self.calls)
             if not calls:
-                return await self.final(question, _json(result.get("content")))
+                draft = _json(result.get("content"))
+                draft = await self.rewrite_blocked(messages, draft, index)
+                return await self.final(question, draft)
             messages.append(result)
             for call in calls:
                 messages.append(await self.tool(call))
         raise protocol_error()
+
+    async def rewrite_blocked(self, messages, draft, index):
+        claims = draft.get("claims")
+        bodies = [draft.get("general")]
+        if isinstance(claims, list):
+            bodies.extend(claim.get("text") for claim in claims if isinstance(claim, dict))
+        blocked = [
+            part for part in bodies if isinstance(part, str) and self.expression.blocked(part)
+        ]
+        if not blocked or index >= MAX_REQUESTS or self.turn.remaining(VERIFY_SECONDS) < 1:
+            return draft
+        try:
+            result = await self.complete(
+                [
+                    *messages,
+                    _message(
+                        {
+                            "candidate": draft,
+                            "instruction": self.expression.rewrite("\n".join(blocked)),
+                        }
+                    ),
+                ],
+                index + 1,
+                allow_tools=False,
+                limit=FINAL_SECONDS,
+                reserve=VERIFY_SECONDS,
+                step="wording",
+            )
+            return _json(result.get("content"))
+        except DemoError:
+            return draft
 
     async def final(self, question, draft):
         status = draft.get("status")
@@ -310,6 +348,7 @@ class AgentRun:
                 and 0 < len(subject.strip()) <= 40
                 and subject.strip() in question
                 and "\n" not in subject
+                and not self.expression.blocked(subject)
             ):
                 prompt = f"请说明你想核对「{subject.strip()}」的哪一部分。"
             return _reply(status, [(prompt, None, "clarification")])
@@ -329,7 +368,11 @@ class AgentRun:
                 continue
             identity, quote = claim.get("evidence_id"), claim.get("quote")
             value = claim.get("text")
-            if not isinstance(value, str) or not 0 < len(value.strip()) <= 1000:
+            if (
+                not isinstance(value, str)
+                or not 0 < len(value.strip()) <= 1000
+                or self.expression.blocked(value)
+            ):
                 continue
             anchor = self.tools.citation(identity, quote)
             if anchor:
@@ -356,12 +399,17 @@ class AgentRun:
                     and 0 < len(item.strip()) <= 64
                     and "\n" not in item
                     and item.strip() in question
+                    and not self.expression.blocked(item)
                 ]
                 if topics:
                     rows.append(
                         ("未能核对的问题「" + "」「".join(topics) + "」。", None, "insufficient")
                     )
-        if general.strip() and not only_materials(question):
+        if (
+            general.strip()
+            and not self.expression.blocked(general)
+            and not only_materials(question)
+        ):
             rows.append((general.strip()[:1200], None, "general"))
         return _reply(status, rows)
 
@@ -473,6 +521,7 @@ async def answer(provider, signing_key, repository, question, scope, turn, *, mo
         provider,
         MaterialTools(repository, scope, default_mode=mode, locked_mode=locked, on_late=log_late),
         turn,
+        current_expression() or expression_for("self_study" if turn.learning_id else "document_qa"),
     )
     try:
         async with asyncio.timeout_at(turn.deadline):

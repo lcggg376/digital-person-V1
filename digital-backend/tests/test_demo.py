@@ -1,6 +1,7 @@
 import base64
 import io
 import wave
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx2 as httpx
@@ -79,6 +80,49 @@ def test_chat_forwards_only_given_context_and_preserves_ids():
         ]
         client.post("/api/v1/chat/respond", json=question())
         assert len(requests[1]["messages"]) == 2
+
+
+def test_scoped_explicit_recall_follows_scope_validation_without_exposing_internal_ids():
+    from app.knowledge.user_memory import MemoryRecall
+
+    confirmations = []
+    seen = []
+    memory_id = uuid4()
+    receipt = uuid4()
+    app = create_app(Settings(_env_file=None))
+
+    class Memory:
+        def explicit(self, user_id, text):
+            assert seen
+            return MemoryRecall("你之前提到过：我喜欢用类比例子。", (memory_id,))
+
+        def stage_explicit(self, user_id, turn_id, identity):
+            assert identity == memory_id
+            return receipt
+
+        def confirm_explicit(self, user_id, delivery_id):
+            confirmations.append((user_id, delivery_id))
+
+    class Repository:
+        def validate_scope(self, scope):
+            seen.append(scope)
+
+    app.state.user_memory = Memory()
+    app.state.knowledge_service = SimpleNamespace(repository=Repository())
+    body = question(
+        user_text="你还记得我学习公式时喜欢的类比例子吗？",
+        scope={"documents": [{"document_id": str(uuid4()), "parse_version": str(uuid4())}]},
+    )
+    with TestClient(app) as client:
+        response = client.post("/api/v1/chat/respond", json=body)
+        assert confirmations == []
+        confirm = client.post(f"/api/v1/memory/recalls/{receipt}/confirm")
+        assert confirm.status_code == 204
+    assert response.is_success, response.json()
+    assert response.json()["assistant_text"] == "你之前提到过：我喜欢用类比例子。"
+    assert "_memory_ids" not in response.json()
+    assert response.json()["recall_receipt"] == str(receipt)
+    assert confirmations == [("local-user", receipt)]
 
 
 @pytest.mark.parametrize(

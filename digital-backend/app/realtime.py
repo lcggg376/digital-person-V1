@@ -4,7 +4,8 @@ import asyncio
 import json
 import re
 import struct
-from contextlib import suppress
+from collections.abc import Awaitable, Callable
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from functools import partial
 from uuid import UUID, uuid4
@@ -13,6 +14,8 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 
 from app.agent_harness.runtime import Turn, timeout_error
+from app.companion_mood import TurnLease
+from app.companion_turn import begin_expression, expressing, publish_turn
 from app.demo import (
     ChatInput,
     DemoError,
@@ -21,12 +24,24 @@ from app.demo import (
     parse_answer_scope,
     validate_answer_scope,
 )
+from app.knowledge.active_turns import ActiveTurn
 from app.speech import render_speech
 
 router = APIRouter()
 HEADER = struct.Struct(">4s16sIII")
 _LEARNING_REQUEST = re.compile(r"(?:小七[，,\s]*)?(?:请)?带我(?:学习|学)[^？?\n]{0,40}[。！!\s]*")
 _LEARNING_EXIT = re.compile(r"(?:小七[，,\s]*)?(?:请)?(?:退出教学|回到自由问答)[。！!\s]*")
+
+
+@dataclass(frozen=True)
+class Outgoing:
+    value: dict | bytes
+    scope: ActiveTurn | None
+    verify: Callable[[], Awaitable[None]] | None = None
+    deadline: float | None = None
+    receipt: asyncio.Future | None = None
+    on_sent: Callable[[], Awaitable[None]] | None = None
+    lease: TurnLease | None = None
 
 
 def command_uuid(value):
@@ -101,14 +116,17 @@ async def realtime(socket: WebSocket):
     guided_learning = False
     assessment_dictation = False
 
-    async def emit(event, payload=None, *, verify=None, deadline=None):
+    async def emit(event, payload=None, *, verify=None, deadline=None, on_sent=None, lease=None):
         nonlocal output_seq
         output_seq += 1
-        receipt = asyncio.get_running_loop().create_future() if verify is not None else None
+        receipt = (
+            asyncio.get_running_loop().create_future()
+            if verify is not None or on_sent is not None
+            else None
+        )
         await asyncio.wait_for(
             output.put(
-                (
-                    scope_token,
+                Outgoing(
                     {
                         "version": 1,
                         "event": event,
@@ -118,9 +136,12 @@ async def realtime(socket: WebSocket):
                         "seq": output_seq,
                         "payload": payload or {},
                     },
+                    scope_token,
                     verify,
                     deadline,
                     receipt,
+                    on_sent,
+                    lease,
                 )
             ),
             5,
@@ -140,36 +161,54 @@ async def realtime(socket: WebSocket):
                 await asyncio.wait_for(socket.send_json(value), limit)
                 if scoped_answer and value["event"] == "llm.done":
                     log_knowledge_delivery(value["turn_id"], "published")
+                return True
+            return False
 
         while True:
-            queued_token, value, verify, deadline, receipt = await output.get()
-            if queued_token is None or (
-                isinstance(value, dict) and value.get("event") == "turn.error"
-            ):
-                await send(value)
-            else:
-                try:
-                    async with registry.guard(queued_token):
-                        if verify is not None:
-                            if receipt.cancelled():
-                                continue
-                            await verify()
-                            if receipt.cancelled():
-                                continue
-                        await send(
-                            value, scoped_answer=queued_token.learning_id is None, deadline=deadline
-                        )
-                except DemoError as error:
-                    if receipt is not None and not receipt.done():
-                        receipt.set_exception(error)
-                except TimeoutError:
-                    if receipt is None:
-                        raise
-                    if not receipt.done():
-                        receipt.set_exception(timeout_error())
-                else:
-                    if receipt is not None and not receipt.done():
+            outgoing = await output.get()
+            value, receipt, lease = outgoing.value, outgoing.receipt, outgoing.lease
+            if receipt is not None and receipt.cancelled():
+                continue
+            published = False
+            scoped = outgoing.scope is not None and (
+                not isinstance(value, dict) or value.get("event") != "turn.error"
+            )
+            guard = registry.guard(outgoing.scope) if scoped else nullcontext()
+            try:
+                async with guard:
+                    if outgoing.verify is not None:
+                        await outgoing.verify()
+                    if receipt is not None and receipt.cancelled():
+                        continue
+                    if lease is not None:
+                        lease.sending = True
+                    published = await send(
+                        value,
+                        scoped_answer=scoped and outgoing.scope.learning_id is None,
+                        deadline=outgoing.deadline,
+                    )
+                if published and outgoing.on_sent is not None:
+                    await outgoing.on_sent()
+                if receipt is not None and not receipt.done():
+                    if published:
                         receipt.set_result(None)
+                    else:
+                        receipt.set_exception(DemoError("TURN_CANCELLED", "本轮已取消", 409))
+            except DemoError as error:
+                if receipt is not None and not receipt.done():
+                    receipt.set_exception(error)
+            except TimeoutError:
+                if receipt is None:
+                    raise
+                if not receipt.done():
+                    receipt.set_exception(timeout_error())
+            except OSError as error:
+                raise WebSocketDisconnect() from error
+            finally:
+                if lease is not None:
+                    lease.sending = False
+                    if not published:
+                        lease.release()
 
     async def receiver():
         while True:
@@ -213,6 +252,7 @@ async def realtime(socket: WebSocket):
         nonlocal phase, scope_token
         captured_turn, captured_scope = captured.turn_id, captured.scope
         harness = None
+        lease = None
         try:
             text = await socket.app.state.mimo.transcribe(audio)
             if captured_dictation is not None:
@@ -254,60 +294,85 @@ async def realtime(socket: WebSocket):
                 return
             await emit("asr.final", {"text": text})
             verify = None
-            if captured_learning is None:
-                result = await answer_turn(
-                    socket.app,
-                    socket,
-                    text,
-                    captured.history,
-                    captured_scope,
-                    captured.retrieval_mode,
-                    harness=harness,
-                    locked_mode=captured.mode_locked,
-                )
-                if harness is not None:
-                    verify = partial(
-                        validate_answer_scope, socket, captured_scope, deadline=harness.deadline
+            scene = (
+                "self_study" if captured_learning else "document_qa" if captured_scope else "chat"
+            )
+            expression, lease = await begin_expression(
+                socket.app.state,
+                captured_turn,
+                text,
+                scene,
+                deadline=harness.deadline if harness is not None else None,
+                learning=captured_learning is not None,
+            )
+            with expressing(expression):
+                if captured_learning is None:
+                    result = await answer_turn(
+                        socket.app,
+                        socket,
+                        text,
+                        captured.history,
+                        captured_scope,
+                        captured.retrieval_mode,
+                        harness=harness,
+                        turn_id=captured_turn,
+                        locked_mode=captured.mode_locked,
                     )
-            else:
-                from app.learning.api import learning_service_for
-                from app.learning.service import StudyReply
+                    if harness is not None:
+                        verify = partial(
+                            validate_answer_scope, socket, captured_scope, deadline=harness.deadline
+                        )
+                else:
+                    from app.learning.api import learning_service_for
+                    from app.learning.service import StudyReply
 
-                service = await learning_service_for(socket)
-                learning_result = await service.react_to_text(
-                    record_id=captured_learning["record_id"],
-                    revision=captured_learning["revision"],
-                    operation_id=captured_turn,
-                    text=text,
-                    expected_scope=captured_scope,
-                    conversation_id=captured.conversation_id,
-                    harness_history=[pair.model_dump() for pair in captured.harness_history],
-                )
-                if isinstance(learning_result, StudyReply):
-                    harness, verify = learning_result.turn, learning_result.verify
-                    learning_result = learning_result.content
-                result = learning_result["message"]
+                    service = await learning_service_for(socket)
+                    learning_result = await service.react_to_text(
+                        record_id=captured_learning["record_id"],
+                        revision=captured_learning["revision"],
+                        operation_id=captured_turn,
+                        text=text,
+                        expected_scope=captured_scope,
+                        conversation_id=captured.conversation_id,
+                        harness_history=[pair.model_dump() for pair in captured.harness_history],
+                    )
+                    if isinstance(learning_result, StudyReply):
+                        harness, verify = learning_result.turn, learning_result.verify
+                        learning_result = learning_result.content
+                    result = learning_result["message"]
             answer_text = result["speech_text"]
             payload = {"text": result["assistant_text"]}
+            if "recall_receipt" in result:
+                payload["recall_receipt"] = result["recall_receipt"]
             if captured_scope is not None or captured_learning is not None:
                 payload.update(result)
             if captured_learning is not None:
                 payload["learning_record"] = jsonable_encoder(learning_result["record"])
                 payload["user_text"] = text
                 payload["turn_id"] = str(captured_turn)
-            if harness is None:
-                await emit("llm.done", payload)
-            else:
-                async with asyncio.timeout_at(harness.deadline):
-                    await emit(
-                        "llm.done",
-                        payload,
-                        deadline=harness.deadline,
-                        verify=verify,
+
+            async def published():
+                record_id = None
+                if (
+                    captured_learning is not None
+                    and learning_result["record"].get("rules_version") == "2.8"
+                ):
+                    record_id = captured_learning["record_id"]
+                await publish_turn(lease, socket.app.state, record_id=record_id, user_text=text)
+                if captured_scope is not None and captured_learning is None:
+                    socket.app.state.delivered_proofs.remember(
+                        captured.conversation_id, captured_scope, text, result
                     )
-            if captured_scope is not None and captured_learning is None:
-                socket.app.state.delivered_proofs.remember(
-                    captured.conversation_id, captured_scope, text, result
+
+            deadline = harness.deadline if harness else None
+            async with asyncio.timeout_at(deadline):
+                await emit(
+                    "llm.done",
+                    payload,
+                    deadline=deadline,
+                    verify=verify,
+                    on_sent=published,
+                    lease=lease,
                 )
             if sentence_cues:
                 audio, cues = await render_speech(socket.app.state.mimo, answer_text)
@@ -327,7 +392,7 @@ async def realtime(socket: WebSocket):
             for index, start in enumerate(range(0, len(audio), 65536)):
                 chunk = audio[start : start + 65536]
                 packet = HEADER.pack(b"DP01", captured_turn.bytes, 1, index, len(chunk)) + chunk
-                await asyncio.wait_for(output.put((scope_token, packet, None, None, None)), 5)
+                await asyncio.wait_for(output.put(Outgoing(packet, scope_token)), 5)
             await emit("tts.segment_end", {"segment_id": 1})
             phase = "playback"
             await emit("tts.done")
@@ -346,6 +411,9 @@ async def realtime(socket: WebSocket):
                 await emit(
                     "turn.error", {"code": "TRANSPORT_TIMEOUT", "message": "传输超时，请重试"}
                 )
+        finally:
+            if lease is not None:
+                lease.release()
 
     sending, receiving = asyncio.create_task(sender()), asyncio.create_task(receiver())
     try:

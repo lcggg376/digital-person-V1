@@ -18,6 +18,8 @@ _PUBLIC_RECORD = """
         COALESCE(d.display_name, r.document_name) AS document_name,
         r.chapter_name, r.status, r.revision, r.state, r.created_at, r.updated_at, r.workflow,
         r.rules_version,
+        EXISTS(SELECT 1 FROM learning_openings o
+            WHERE o.record_id=r.id AND o.confirmed_at IS NULL) AS opening_pending,
         COALESCE(d.deleted_at IS NULL AND d.status='ready'
             AND d.active_parse_version=r.parse_version, FALSE) AS source_available
     FROM learning_records r LEFT JOIN documents d ON d.id=r.document_id
@@ -194,6 +196,40 @@ class LearningStore:
     def get(self, record_id):
         with self.repository.transaction() as connection:
             return self._public_record(connection, record_id)
+
+    def pending_opening(self, record_id):
+        with self.repository.transaction() as connection:
+            record = self._public_record(connection, record_id)
+            if record["status"] != "active" or not record["source_available"]:
+                return None
+            return connection.execute(
+                """SELECT id,selected_date,daily_material,personalization
+                   FROM learning_openings WHERE record_id=%s AND confirmed_at IS NULL""",
+                [record_id],
+            ).fetchone()
+
+    def confirm_opening(self, record_id, opening_id):
+        with self.repository.transaction() as connection:
+            self._row(connection, record_id, lock=True)
+            opening = connection.execute(
+                """SELECT memory_ids,confirmed_at FROM learning_openings
+                   WHERE record_id=%s AND id=%s""",
+                [record_id, opening_id],
+            ).fetchone()
+            if opening is None:
+                raise KnowledgeError("LEARNING_OPENING_NOT_FOUND", "未找到本次学习开场", 404)
+            if opening["confirmed_at"] is not None:
+                return
+            if opening["memory_ids"]:
+                from app.knowledge.user_memory import LOCAL_USER, MemoryStore
+
+                MemoryStore(self.repository).confirm(
+                    LOCAL_USER, str(opening_id), opening["memory_ids"], connection=connection
+                )
+            connection.execute(
+                "UPDATE learning_openings SET confirmed_at=clock_timestamp() WHERE id=%s",
+                [opening_id],
+            )
 
     def list_records(
         self,
@@ -395,6 +431,7 @@ class LearningStore:
         anchors=(),
         request_hash=None,
         topic_ids=(),
+        opening=None,
     ):
         with self.repository.transaction() as connection:
             if validate_source:
@@ -445,6 +482,20 @@ class LearningStore:
                    VALUES (%s,%s,%s)""",
                 [record_id, operation_id, request_hash],
             )
+            if opening is not None:
+                connection.execute(
+                    """INSERT INTO learning_openings
+                       (id,record_id,selected_date,daily_material,personalization,memory_ids)
+                       VALUES (%s,%s,%s,%s,%s,%s)""",
+                    [
+                        opening["id"],
+                        record_id,
+                        opening["selected_date"],
+                        opening["daily_material"],
+                        opening["personalization"],
+                        opening["memory_ids"],
+                    ],
+                )
             return self._public_record(connection, record_id)
 
     def delete(self, record_id):
@@ -457,6 +508,7 @@ class LearningStore:
                 [record_id],
             ).fetchone()
             if erased:
+                connection.execute("DELETE FROM learning_openings WHERE record_id=%s", [record_id])
                 connection.execute(
                     "DELETE FROM learning_operations WHERE record_id=%s", [record_id]
                 )

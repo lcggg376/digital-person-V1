@@ -14,7 +14,7 @@ from starlette.concurrency import run_in_threadpool as background
 from app.agent_harness import diagnostics
 from app.agent_harness.runtime import Turn
 from app.demo import DemoError
-from app.learning import generation, whole_document
+from app.learning import generation, opening, whole_document
 from app.learning.deepseek import RATINGS, teaching_steps
 
 _CARD_FIELDS = ("id", "type", "topic", "topic_id", "text", "number", "type_order")
@@ -160,9 +160,10 @@ def _conflict(message="学习进度已更新，请刷新后重试"):
 
 
 class Session:
-    def __init__(self, store, grader):
+    def __init__(self, store, grader, personality_store=None):
         self.store = store
         self.grader = grader
+        self.personality_store = personality_store
 
     async def act(self, record, scope, operation_id, action, inputs, save):
         state = record["state"]
@@ -211,12 +212,22 @@ class Session:
             return record
         if phase != state["phase"]:
             raise _invalid("请先完成当前学习环节")
+        if field in {"summary", "plan"}:
+            from app.personality import load_personality
+
+            personality = await background(load_personality, self.personality_store)
         batches, coverage = await background(
             whole_document.read_material, self.store.repository, scope
         )
         anchors, topic_ids = [], []
+        first_opening = None
         if field == "summary":
-            outcome = await whole_document.summarize(self.grader, batches, coverage, overview=True)
+            outcome = await whole_document.summarize(
+                self.grader, batches, coverage, overview=True, personality=personality
+            )
+            first_opening = await opening.prepare(
+                self.store.repository, self.grader, record, inputs.get("text") or "", personality
+            )
         elif field == "plan":
             goal = inputs.get("text") or ""
             outcome, anchors = await whole_document.plan(
@@ -226,6 +237,7 @@ class Session:
                 goal,
                 flexible=True,
                 summary=state.get("summary", {}).get("text", ""),
+                personality=personality,
             )
             outcome["goal"] = goal
         else:
@@ -241,7 +253,7 @@ class Session:
             saved[field] = outcome
             saved["phase"] = next_phase
 
-        return await save(update, anchors=anchors, topic_ids=topic_ids)
+        return await save(update, anchors=anchors, topic_ids=topic_ids, opening=first_opening)
 
     async def card(self, state, action, inputs, save):
         phase = state["phase"]

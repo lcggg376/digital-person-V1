@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:digital_companion_demo/conversations/journal.dart';
+import 'package:digital_companion_demo/conversations/repository.dart';
 import 'package:digital_companion_demo/demo_controller.dart';
 import 'package:digital_companion_demo/learning/suggestion.dart';
 import 'package:digital_companion_demo/learning/whole_document_page.dart';
@@ -13,6 +15,19 @@ import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'demo_controller_test.dart' as fixture;
+
+class _OpeningRepository extends Fake
+    implements ConversationRepository, WholeDocumentOpeningStorage {
+  String? receipt = 'first';
+
+  @override
+  Future<String?> displayedOpening(String recordId) async => receipt;
+
+  @override
+  Future<void> clearDisplayedOpening(String recordId, String openingId) async {
+    if (receipt == openingId) receipt = null;
+  }
+}
 
 http.Response _json(Object data, [int status = 200]) => http.Response(
   jsonEncode(data),
@@ -858,6 +873,7 @@ void main() {
   ) async {
     final spoken = <String>[];
     final actions = <String>[];
+    final receipts = <String>[];
     final players = fixture.TestPlayers();
     final record = _record('summary', 0);
     final state = record['state'] as Map<String, dynamic>;
@@ -869,12 +885,26 @@ void main() {
         return fixture.speechResponse(request);
       }
       if (request.method == 'GET') return _json(record);
+      if (request.url.path.endsWith('/opening/first/confirm')) {
+        receipts.add('first');
+        record.remove('opening_pending');
+        return http.Response('', 204);
+      }
       final action = (jsonDecode(request.body) as Map)['action'] as String;
       actions.add(action);
       if (action == 'document-summary') {
         record['revision'] = 1;
+        record['opening_pending'] = true;
         state['phase'] = 'plan';
         state['summary'] = {'text': '资料介绍了月度汇总和复核的方法。'};
+        return _json({
+          'record': record,
+          'opening': {
+            'id': 'first',
+            'daily_material': '今早窗边的光落在那页讲义上。',
+            'personalization': '我记得你之前提到过：想先听例子。',
+          },
+        });
       } else if (action == 'document-plan') {
         record['revision'] = 2;
         state['phase'] = 'study';
@@ -908,13 +938,120 @@ void main() {
     );
     await _settle(tester);
     expect(actions, ['document-summary', 'document-plan']);
-    expect(spoken, ['资料介绍了月度汇总和复核的方法。']);
+    expect(receipts, ['first']);
+    expect(find.text('今早窗边的光落在那页讲义上。', findRichText: true), findsOneWidget);
+    const opener = '今早窗边的光落在那页讲义上。\n我记得你之前提到过：想先听例子。\n资料介绍了月度汇总和复核的方法。';
+    expect(spoken, [opener]);
     expect(find.text('学完了，开始考核').hitTestable(), findsOneWidget);
     players.complete.add(null);
     await _settle(tester);
-    expect(spoken, ['资料介绍了月度汇总和复核的方法。', '学习计划共 2 项。梳理汇总步骤。练习独立复核。']);
+    expect(spoken, [opener, '学习计划共 2 项。梳理汇总步骤。练习独立复核。']);
     players.complete.add(null);
     await _settle(tester);
+    await tester.pumpWidget(const SizedBox.shrink());
+    library.dispose();
+    demo.dispose();
+  });
+
+  testWidgets('only an explicit continuation recovers the pending opening', (
+    tester,
+  ) async {
+    final record = _record('plan', 1);
+    final state = record['state'] as Map<String, dynamic>;
+    state['summary'] = {'text': '已经保存的资料摘要。'};
+    record['opening_pending'] = true;
+    const daily = '今天在阅读室找到一张旧便签。';
+    final calls = <String>[];
+    final client = MockClient((request) async {
+      if (request.method == 'GET') return _json(record);
+      if (request.url.path.endsWith('/opening/resume')) {
+        calls.add('resume');
+        return _json({
+          'opening': {'id': 'first', 'daily_material': daily},
+        });
+      }
+      if (request.url.path.endsWith('/opening/first/confirm')) {
+        calls.add('confirm');
+        record.remove('opening_pending');
+        return http.Response('', 204);
+      }
+      calls.add((jsonDecode(request.body) as Map)['action'] as String);
+      state['phase'] = 'study';
+      record['revision'] = 2;
+      return _json({'record': record});
+    });
+    final library = LibraryController(api: 'http://local', client: client);
+    final demo = DemoController(
+      apiUrl: 'http://local',
+      client: client,
+      recorder: fixture.TestRecorder(),
+      createPlayer: fixture.TestPlayers().create,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WholeDocumentLearningPane(
+          library: library,
+          demo: demo,
+          recordId: 'round',
+          writable: true,
+        ),
+      ),
+    );
+    await _settle(tester);
+    expect(calls, isEmpty);
+    expect(find.text(daily, findRichText: true), findsNothing);
+    await tester.tap(find.text('继续首次开场'));
+    await _settle(tester);
+    expect(calls, ['resume', 'confirm', 'document-plan']);
+    expect(find.text(daily, findRichText: true), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    library.dispose();
+    demo.dispose();
+  });
+
+  testWidgets('reloaded study pane confirms an opening already displayed', (
+    tester,
+  ) async {
+    final record = _record('study', 2)..['opening_pending'] = true;
+    final repository = _OpeningRepository();
+    final requests = <String>[];
+    final client = MockClient((request) async {
+      if (request.method == 'GET') return _json(record);
+      requests.add(request.url.path);
+      if (request.url.path.endsWith('/opening/first/confirm')) {
+        record.remove('opening_pending');
+        return http.Response('', 204);
+      }
+      return _json({}, 404);
+    });
+    final library = LibraryController(api: 'http://local', client: client);
+    final demo = DemoController(
+      apiUrl: 'http://local',
+      client: client,
+      journal: ConversationJournal(
+        repository: repository,
+        conversationId: 'conversation',
+        owner: 'owner',
+        revision: 1,
+        restored: [],
+      ),
+      recorder: fixture.TestRecorder(),
+      createPlayer: fixture.TestPlayers().create,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WholeDocumentLearningPane(
+          library: library,
+          demo: demo,
+          recordId: 'round',
+          writable: true,
+        ),
+      ),
+    );
+    await _settle(tester);
+    expect(requests, ['/api/v1/learning/records/round/opening/first/confirm']);
+    expect(repository.receipt, isNull);
+    expect(find.text('继续首次开场'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
     library.dispose();
     demo.dispose();

@@ -138,6 +138,94 @@ def _calls(*tools):
     return {"role": "assistant", "content": "这段过渡文字不应交付", "tool_calls": list(tools)}
 
 
+@pytest.mark.parametrize("supported", [True, False])
+def test_banned_claim_rewrite_must_still_be_supported_by_its_exact_quote(
+    repository, tmp_path, supported
+):
+    from app.personality import PersonalityStore
+
+    app = create_app(Settings(_env_file=None))
+    app.state.personality_store = PersonalityStore(tmp_path / "personality.sqlite3")
+    app.state.knowledge_service = KnowledgeService(repository, KnowledgeFiles(tmp_path / "files"))
+    original = "归档目录每周更新，笨蛋式提醒。"
+    quote = "归档目录每周更新。"
+    replacement = quote if supported else "归档目录每天更新。"
+    verified = []
+
+    class Provider:
+        async def complete(self, messages, *, allow_tools, timeout):
+            work = json.loads(messages[1]["content"])
+            if "items" in work:
+                verified.extend(work["items"])
+                return _response({"supported": [supported]})
+            receipts = [
+                json.loads(message["content"]) for message in messages if message["role"] == "tool"
+            ]
+            if not receipts:
+                return _calls(_tool("lookup", "search_material", query="归档目录"))
+            hit = receipts[0]["evidence"][0]
+            text = original if allow_tools else replacement
+            return _response(
+                {
+                    "status": "answered",
+                    "claims": [
+                        {"text": text, "evidence_id": hit["evidence_id"], "quote": quote},
+                    ],
+                }
+            )
+
+    app.state.harness_provider = Provider()
+    with TestClient(app) as client:
+        settings = client.put(
+            "/api/v1/personality",
+            json={
+                "version": 1,
+                "category": "boundary",
+                "body": "小七不使用这种叫法。",
+                "banned_phrases": ["笨蛋式"],
+            },
+        )
+        assert settings.is_success
+        uploaded = client.post(
+            "/api/v1/knowledge/documents",
+            data={"requestId": str(uuid4())},
+            files={"file": ("笨蛋式归档讲义.md", quote.encode(), "text/markdown")},
+        )
+        assert uploaded.is_success, uploaded.json()
+        document_id = uploaded.json()["id"]
+        assert DocumentWorker(repository, app.state.knowledge_service.files).run_once()
+        document = repository.get_document(UUID(document_id))
+        response = client.post(
+            "/api/v1/chat/respond",
+            json={
+                "conversation_id": str(uuid4()),
+                "turn_id": str(uuid4()),
+                "user_text": "仅根据资料，归档目录何时更新？",
+                "scope": {
+                    "documents": [
+                        {
+                            "document_id": document_id,
+                            "parse_version": str(document["active_parse_version"]),
+                        }
+                    ]
+                },
+                "retrieval_mode": "keyword",
+            },
+        )
+    assert response.is_success, response.json()
+    assert verified == [{"claim": replacement, "quote": quote}]
+    body = response.json()
+    if supported:
+        assert body["answer_status"] == "answered"
+        assert "笨蛋式归档讲义.md" in body["assistant_text"]
+        assert body["speech_text"] == body["segments"][0]["text"] == quote
+        assert len(body["citations"]) == 1
+    else:
+        assert body["answer_status"] == "insufficient_evidence"
+        assert body["citations"] == []
+        assert "每天" not in body["speech_text"] and "笨蛋式" not in body["assistant_text"]
+
+
 @pytest.mark.parametrize(
     ("final", "error"),
     [

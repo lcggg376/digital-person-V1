@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from hashlib import sha256
 from threading import Event
 from types import SimpleNamespace
@@ -21,10 +22,12 @@ from app.knowledge.learning_store import LearningStore
 from app.knowledge.parsing import parse_document
 from app.knowledge.reindex import rebuild
 from app.knowledge.repository import KnowledgeRepository, project_connection
-from app.learning import generation, whole_document
+from app.knowledge.user_memory import MemoryItem, MemoryStore
+from app.learning import generation, opening, whole_document
 from app.learning.deepseek import DeepSeekGrader
 from app.learning.service import LearningService
 from app.main import create_app
+from app.personality import DEFAULT_PERSONALITY
 
 BASE = "/api/v1/learning"
 
@@ -120,6 +123,157 @@ def test_v28_open_keeps_prototype_round_and_recovers_the_same_v28_record(reposit
             legacy["id"]: "1",
             current["id"]: "2.8",
         }
+
+
+def test_v28_intro_personalizes_summary_and_rewrites_only_authored_plan_fields(monkeypatch):
+    source = "每周核对一次旧档汇总。"
+    boundary = next(row for row in DEFAULT_PERSONALITY.entries if row.id == "boundary-respect")
+    personality = DEFAULT_PERSONALITY.model_copy(
+        update={
+            "entries": (
+                *DEFAULT_PERSONALITY.entries,
+                boundary.model_copy(
+                    update={
+                        "id": "test-ban",
+                        "banned_phrases": ("旧档",),
+                    }
+                ),
+            ),
+        }
+    )
+    rows = [
+        {
+            "document_id": uuid4(),
+            "parse_version": uuid4(),
+            "block_id": uuid4(),
+            "display_name": "旧档.md",
+            "locator": {"kind": "markdown", "block": 1},
+            "text": source,
+            "start_offset": 0,
+        }
+    ]
+    prompts, support_checks = [], []
+
+    async def request(grader, instructions, context, evidence, **options):
+        assert "拿到新资料，她喜欢先聊这份东西" in instructions
+        prompts.append(instructions)
+        repaired = "上一版正文触及表达边界" in instructions
+        if "用一小段话介绍这份资料" in instructions:
+            assert context["material"] == source
+            return {"summary": "这份资料讲每周核对汇总。" if repaired else source}
+        assert "text 和 check" in instructions
+        return {
+            "readings": [
+                {
+                    "title": "核对汇总",
+                    "goal": "掌握核对频率",
+                    "text": "每周固定核对一次。" if repaired else source,
+                    "evidence_id": "E1",
+                    "quote": source,
+                }
+            ]
+        }
+
+    async def verify(grader, pairs):
+        support_checks.extend(pairs)
+
+    monkeypatch.setattr(generation, "request", request)
+    monkeypatch.setattr(generation, "verify", verify)
+
+    async def run():
+        batches = [("正文", rows)]
+        summary = await whole_document.summarize(
+            None, batches, {}, overview=True, personality=personality
+        )
+        assert summary["text"] == "这份资料讲每周核对汇总。"
+        plan, anchors = await whole_document.plan(
+            None,
+            batches,
+            {},
+            "汇总练习",
+            flexible=True,
+            summary=summary["text"],
+            personality=personality,
+        )
+        assert plan["readings"][0]["text"] == "每周固定核对一次。"
+        assert plan["readings"][0]["source"]["display_name"] == "旧档.md"
+        assert anchors[0]["quote"] == source
+
+    asyncio.run(run())
+    assert len(prompts) == 4
+    assert support_checks == [("核对汇总：每周固定核对一次。", source)]
+
+
+def test_v28_opening_is_recoverable_without_replaying_the_summary(repository, monkeypatch):
+    scope = _document(repository, [(None, "汇总客户反馈的规则。")])
+    next_scope = _document(repository, [(None, "练习复核月度累计的步骤。")])
+    day = date(2026, 12, 31)
+    candidates = (
+        MemoryItem(uuid4(), "quote", "我想练习核对表格。", False, 14),
+        MemoryItem(uuid4(), "feeling", "当时看公式有点紧张。", False, 14),
+    )
+    confirmed = []
+    monkeypatch.setattr(opening, "date", SimpleNamespace(today=lambda: day))
+    monkeypatch.setattr(MemoryStore, "opening", lambda *args: candidates)
+    monkeypatch.setattr("app.personality.load_personality", lambda store: DEFAULT_PERSONALITY)
+
+    async def summarize(grader, batches, coverage, *, overview, personality):
+        assert personality is DEFAULT_PERSONALITY
+        return {"text": "这是一段已经保存的资料摘要。"}
+
+    async def select(grader, prompt, payload, **options):
+        assert "当时的感受：当时看公式有点紧张。" in payload["memories"]
+        assert "阅读室" not in json.dumps(payload, ensure_ascii=False)
+        return {"indices": [2]}
+
+    def confirm_memories(store, user, delivery, ids, *, connection):
+        assert connection is not None
+        confirmed.append((delivery, ids))
+
+    monkeypatch.setattr(whole_document, "summarize", summarize)
+    monkeypatch.setattr(DeepSeekGrader, "request_json", select)
+    monkeypatch.setattr(MemoryStore, "confirm", confirm_memories)
+    with TestClient(_app(repository)) as client:
+        record = _start(client, scope, rules_version="2.8")
+        path = f"{BASE}/records/{record['id']}"
+        first = _act(client, record, "document-summary")
+        snapshot = first["opening"]
+        assert snapshot["daily_material"]
+        assert snapshot["selected_date"] == "2026-12-31"
+        assert snapshot["personalization"] == "我记得你之前提到过：当时看公式有点紧张。"
+        assert "memory_ids" not in snapshot
+        assert first["record"]["state"]["summary"]["text"] == "这是一段已经保存的资料摘要。"
+        assert "opening" not in client.get(path).json()
+        assert "opening_pending" not in client.get(path, params={"history": True}).json()
+
+    day = date(2027, 1, 1)
+    with TestClient(_app(repository)) as client:
+        assert client.get(path).json()["opening_pending"]
+        assert client.post(f"{path}/opening/resume").json()["opening"] == snapshot
+        assert client.post(f"{path}/opening/resume").json()["opening"] == snapshot
+        new = _start(client, next_scope, rules_version="2.8")
+        new_snapshot = _act(client, new, "document-summary")["opening"]
+        assert new_snapshot["selected_date"] == "2027-01-01"
+        assert new_snapshot["daily_material"] != snapshot["daily_material"]
+        confirm = f"{path}/opening/{snapshot['id']}/confirm"
+        assert confirmed == []
+        assert client.post(confirm).status_code == 204
+        assert client.post(confirm).status_code == 204
+        assert confirmed == [(snapshot["id"], [candidates[1].id])]
+        assert client.post(f"{path}/opening/resume").json() == {"opening": None}
+        assert "opening_pending" not in client.get(path).json()
+
+
+def test_daily_material_selection_is_stable_and_respects_bans():
+    unfiltered = SimpleNamespace(blocked=lambda _: False)
+    last = date(2026, 12, 31)
+    first = date(2027, 1, 1)
+    sentence = opening.daily_material(last, unfiltered)
+    assert opening.daily_material(last, unfiltered) == sentence
+    assert opening.daily_material(first, unfiltered) != sentence
+    ban = SimpleNamespace(blocked=lambda text: sentence == text)
+    assert opening.daily_material(last, ban) == ""
+    assert opening.daily_material(first, ban) == opening.daily_material(first, unfiltered)
 
 
 def test_v31_retry_keeps_original_operation_after_restart_and_never_replays_autoplay(
@@ -327,6 +481,7 @@ def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question
     )
     settings = Settings(_env_file=None, deepseek_api_key="fake-deepseek")
     app = create_app(settings)
+    app.state.personality_store = SimpleNamespace(load=lambda: DEFAULT_PERSONALITY)
     app.state.knowledge_service = SimpleNamespace(repository=repository)
     store = LearningStore(repository)
 
@@ -342,11 +497,13 @@ def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question
         system, payload = teaching_input(body)
         if "用一小段话介绍这份资料" in system["content"]:
             calls.append("summary")
+            assert "拿到新资料，她喜欢先聊这份东西" in system["content"]
             assert body["messages"][-1]["role"] == "tool"
             assert original in payload["material"]
             result = {"summary": "库存差异处置。" + original * 12}
         elif "按学习目标给出" in system["content"]:
             calls.append("plan")
+            assert "角色措辞仅用于 text 和 check" in system["content"]
             assert body["messages"][-1]["role"] == "tool"
             result = {
                 "readings": [
@@ -362,6 +519,7 @@ def test_v28_routes_pedagogy_to_deepseek_and_recovers_quiz_by_persisted_question
             }
         elif "出恰好五道不同的考核题" in system["content"]:
             calls.append("quiz")
+            assert "角色描述" not in system["content"]
             assert payload["topics"] == {"T1": "库存管理" if with_topic else "差异处置"}
             assert body["thinking"] == {"type": "disabled"}
             quiz_budgets.append(body["max_tokens"])

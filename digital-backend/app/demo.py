@@ -6,8 +6,9 @@ import binascii
 import io
 import logging
 import wave
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
+from inspect import isawaitable
 from typing import Literal
 from uuid import UUID
 
@@ -17,12 +18,18 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.agent_harness.history import HistoryPair
+from app.companion_turn import (
+    begin_expression,
+    current_expression,
+    expressing,
+    memory_reply,
+    publish_turn,
+)
 from app.core.config import Settings
 
 MAX_INPUT_AUDIO = 1024 * 1024
 MAX_OUTPUT_AUDIO = 16 * 1024 * 1024
-PERSONA = (
-    "你叫小七，是一位活泼而知性的中文学习伴侣，交流亲切，讲解耐心清晰。"
+CHAT_CONTRACT = (
     "根据当前对话回答追问，不机械追加问候，不编造记忆。"
     "优先遵守用户本轮要求的深度和长度。只要求简短回应时用1至3句回应，"
     "不要主动展开代码、列多个例子、安排教学或追加问题；用户要求详细解释、举例或分步骤时再充分讲清，"
@@ -92,7 +99,7 @@ class ScopedResponse(JSONResponse):
             await send(message)
 
         try:
-            async with asyncio.timeout_at(self.deadline), self.lock:
+            async with asyncio.timeout_at(self.deadline), self.lock or nullcontext():
                 try:
                     await self.publisher()
                 except DemoError as error:
@@ -113,7 +120,9 @@ class ScopedResponse(JSONResponse):
             await _chat_error_response(error)(scope, receive, send)
         finally:
             if self.complete is not None:
-                self.complete(delivery)
+                completed = self.complete(delivery)
+                if isawaitable(completed):
+                    await completed
 
 
 class ScopedChatResponse(ScopedResponse):
@@ -129,6 +138,7 @@ class ScopedChatResponse(ScopedResponse):
         revalidate=None,
         deadline=None,
         on_published=None,
+        on_finished=None,
     ):
         async def verify():
             if revalidate is not None and not token.invalid and not current.cancelled:
@@ -138,13 +148,17 @@ class ScopedChatResponse(ScopedResponse):
             if current.cancelled:
                 raise DemoError("TURN_CANCELLED", "本次文字请求已取消", 409)
 
-        def complete(delivery):
-            if delivery == "published" and on_published is not None:
-                on_published()
-            log_knowledge_delivery(current.turn_id, delivery)
-            registry.unregister(token)
-            if active.get(conversation_id) is current:
-                del active[conversation_id]
+        async def complete(delivery):
+            try:
+                if delivery == "published" and on_published is not None:
+                    await on_published()
+            finally:
+                if on_finished is not None:
+                    on_finished()
+                log_knowledge_delivery(current.turn_id, delivery)
+                registry.unregister(token)
+                if active.get(conversation_id) is current:
+                    del active[conversation_id]
 
         super().__init__(content, registry.lock, verify, deadline=deadline, complete=complete)
 
@@ -274,30 +288,38 @@ class DeepSeekText(_ChatCompletions):
         )
 
     async def chat(self, question: str, history: list[Message]):
-        persona = PERSONA
+        from app.companion_turn import expression_for
+
+        expression = current_expression() or expression_for("chat")
+        contract = CHAT_CONTRACT
         if not history:
-            persona += (
+            contract += (
                 "这是本次会话的首次有效交流，自然简短地回应后直接回答问题，不另写固定欢迎词。"
             )
-        result = await self.call(
-            {
-                "model": self.settings.deepseek_model,
-                "messages": [{"role": "system", "content": persona}]
-                + [m.model_dump() for m in history]
-                + [{"role": "user", "content": question}],
-                "max_tokens": 4096,
-                "thinking": {"type": "disabled"},
-            }
-        )
-        text = self.message(result).get("content")
-        finish = result["choices"][0].get("finish_reason")
-        if finish not in (None, "stop") or isinstance(text, str) and len(text) > 4000:
-            raise DemoError(
-                "ANSWER_INCOMPLETE", "回答未完整完成，请缩小问题范围或分步提问", 502, True
+        messages = [{"role": "system", "content": expression.prompt(contract)}]
+        messages.extend(m.model_dump() for m in history)
+        messages.append({"role": "user", "content": question})
+        for _ in range(2):
+            result = await self.call(
+                {
+                    "model": self.settings.deepseek_model,
+                    "messages": messages,
+                    "max_tokens": 4096,
+                    "thinking": {"type": "disabled"},
+                }
             )
-        if not isinstance(text, str) or not text.strip():
-            raise DemoError("UPSTREAM_INVALID", "DeepSeek 回答为空")
-        return text
+            text = self.message(result).get("content")
+            finish = result["choices"][0].get("finish_reason")
+            if finish not in (None, "stop") or isinstance(text, str) and len(text) > 4000:
+                raise DemoError(
+                    "ANSWER_INCOMPLETE", "回答未完整完成，请缩小问题范围或分步提问", 502, True
+                )
+            if not isinstance(text, str) or not text.strip():
+                raise DemoError("UPSTREAM_INVALID", "DeepSeek 回答为空")
+            if not expression.blocked(text):
+                return text
+            messages[0]["content"] += expression.rewrite(text)
+        raise DemoError("EXPRESSION_BLOCKED", "小七暂时无法组织这条回复，请换个问法", 502, True)
 
 
 class MiMo(_ChatCompletions):
@@ -394,16 +416,26 @@ async def answer_turn(
     retrieval_mode="hybrid",
     *,
     harness,
+    turn_id=None,
     locked_mode=False,
 ):
+    expression = current_expression()
     if scope is None:
+        if turn_id is not None and (
+            recall := await memory_reply(app.state, turn_id, question, expression)
+        ):
+            return recall
         text = await app.state.text_model.chat(question, history)
+        if expression is not None and expression.blocked(text):
+            raise DemoError("EXPRESSION_BLOCKED", "小七暂时无法组织这条回复，请换个问法", 502, True)
         return {"assistant_text": text, "speech_text": text}
     from app.agent_harness.runtime import answer
 
     current_repository, scope = await validate_answer_scope(
         request, scope, deadline=harness.deadline
     )
+    if recall := await memory_reply(app.state, harness.turn_id, question, expression):
+        return recall
     return await answer(
         app.state.harness_provider,
         app.state.harness_key,
@@ -447,10 +479,19 @@ async def respond(body: ChatInput, request: Request):
         history = body.harness_history or proofs.recover(body.conversation_id, scope, body.history)
         harness = Turn.start(body.turn_id, body.conversation_id, history)
     token = registry.register(scope) if scope is not None else None
-    current = HttpTurn(
-        body.turn_id,
-        asyncio.create_task(
-            answer_turn(
+    lease = None
+
+    async def produce():
+        nonlocal lease
+        expression, lease = await begin_expression(
+            request.app.state,
+            body.turn_id,
+            body.user_text,
+            "document_qa" if scope is not None else "chat",
+            deadline=harness.deadline if harness is not None else None,
+        )
+        with expressing(expression):
+            return await answer_turn(
                 request.app,
                 request,
                 body.user_text,
@@ -458,9 +499,13 @@ async def respond(body: ChatInput, request: Request):
                 scope,
                 body.retrieval_mode,
                 harness=harness,
+                turn_id=body.turn_id,
                 locked_mode=body.mode_locked,
             )
-        ),
+
+    current = HttpTurn(
+        body.turn_id,
+        asyncio.create_task(produce()),
         scoped=token is not None,
     )
     if token is not None:
@@ -475,7 +520,14 @@ async def respond(body: ChatInput, request: Request):
             "conversation_id": str(body.conversation_id),
             "turn_id": str(body.turn_id),
             "assistant_text": result["assistant_text"],
+            **({"recall_receipt": result["recall_receipt"]} if "recall_receipt" in result else {}),
         }
+
+        async def published():
+            await publish_turn(lease, request.app.state)
+            if token is not None:
+                proofs.remember(body.conversation_id, scope, body.user_text, result)
+
         if token is not None:
             response.update(result)
             deadline = harness.deadline
@@ -492,13 +544,27 @@ async def respond(body: ChatInput, request: Request):
                 body.conversation_id,
                 revalidate=revalidate,
                 deadline=deadline,
-                on_published=lambda: proofs.remember(
-                    body.conversation_id, scope, body.user_text, result
-                ),
+                on_published=published,
+                on_finished=lease.release,
             )
             response_owns_cleanup = True
             return scoped_response
-        return response
+
+        async def verify_plain():
+            if current.cancelled:
+                raise DemoError("TURN_CANCELLED", "本次文字请求已取消", 409)
+
+        async def complete_plain(delivery):
+            try:
+                if delivery == "published":
+                    await published()
+            finally:
+                lease.release()
+                if active.get(body.conversation_id) is current:
+                    del active[body.conversation_id]
+
+        response_owns_cleanup = True
+        return ScopedResponse(response, None, verify_plain, complete=complete_plain)
     except asyncio.CancelledError:
         if token is not None and token.invalid:
             log_knowledge_delivery(body.turn_id, "SCOPE_INVALID")
@@ -513,6 +579,8 @@ async def respond(body: ChatInput, request: Request):
             log_knowledge_delivery(body.turn_id, error.code)
         raise
     finally:
+        if lease is not None and not response_owns_cleanup:
+            lease.release()
         if token is not None and not response_owns_cleanup:
             registry.unregister(token)
         if not response_owns_cleanup and active.get(body.conversation_id) is current:

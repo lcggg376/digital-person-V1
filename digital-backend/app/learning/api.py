@@ -1,5 +1,6 @@
 """HTTP entry points for learning records and user-driven actions."""
 
+import asyncio
 from typing import Literal
 from uuid import UUID
 
@@ -9,12 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.agent_harness.history import HistoryPair
+from app.companion_turn import begin_expression, expressing, publish_turn
 from app.demo import ScopedResponse, log_knowledge_delivery
 from app.knowledge.api import Scope
 from app.knowledge.api import service as knowledge_service
 from app.knowledge.learning_store import LearningStore
 from app.learning.deepseek import DeepSeekGrader
-from app.learning.service import LearningService, StudyReply
+from app.learning.service import LearningService, StudyReply, is_end_command, problem
 
 router = APIRouter(prefix="/api/v1/learning", tags=["learning"])
 
@@ -190,24 +192,97 @@ async def record(record_id: UUID, request: Request, history: bool = False):
 async def actions(record_id: UUID, values: LearningAction, request: Request):
     service = await learning_service_for(request)
     payload = values.model_dump(mode="json", exclude={"action", "revision", "operation_id"})
-    result = await service.act(
-        record_id, values.revision, values.operation_id, values.action, **payload
-    )
-    if isinstance(result, StudyReply):
-        return ScopedResponse(
-            jsonable_encoder(result.content),
-            service.registry.lock,
-            result.verify,
-            deadline=result.turn.deadline,
-            complete=lambda state: log_knowledge_delivery(result.turn.turn_id, state),
+    if (
+        values.action not in {"document-ask", "ask", "text"}
+        or not (values.text or "").strip()
+        or (values.action == "text" and is_end_command(values.text))
+    ):
+        return await service.act(
+            record_id, values.revision, values.operation_id, values.action, **payload
         )
-    return result
+    key = (record_id, values.operation_id)
+    if key in service.cancelled:
+        raise problem("本次学习操作已停止", "LEARNING_CANCELLED")
+    admissions = request.app.state.learning_admissions
+    pending = admissions.setdefault(key, set())
+    admission = asyncio.create_task(
+        begin_expression(
+            request.app.state,
+            values.operation_id,
+            values.text,
+            "self_study",
+            learning=values.action == "document-ask",
+        )
+    )
+    pending.add(admission)
+    try:
+        expression, lease = await admission
+    except asyncio.CancelledError:
+        if key in service.cancelled:
+            raise problem("本次学习操作已停止", "LEARNING_CANCELLED") from None
+        raise
+    finally:
+        pending.discard(admission)
+        if not pending:
+            admissions.pop(key, None)
+    try:
+        with expressing(expression):
+            result = await service.act(
+                record_id, values.revision, values.operation_id, values.action, **payload
+            )
+    except BaseException:
+        lease.release()
+        raise
+    scoped = isinstance(result, StudyReply)
+    content = result.content if scoped else result
+
+    async def verify():
+        if scoped:
+            await result.verify()
+
+    async def complete(delivery):
+        try:
+            if delivery == "published" and content.get("message"):
+                whole_document = scoped and content["record"].get("rules_version") == "2.8"
+                await publish_turn(
+                    lease,
+                    request.app.state,
+                    record_id=record_id if whole_document else None,
+                    user_text=values.text,
+                )
+        finally:
+            lease.release()
+            if scoped:
+                log_knowledge_delivery(values.operation_id, delivery)
+
+    return ScopedResponse(
+        jsonable_encoder(content),
+        service.registry.lock if scoped else None,
+        verify,
+        deadline=result.turn.deadline if scoped else None,
+        complete=complete,
+    )
 
 
 @router.post("/records/{record_id}/cancel", status_code=204)
 async def cancel(record_id: UUID, values: Cancellation, request: Request):
     service = await learning_service_for(request)
     await service.cancel(record_id, values.operation_id)
+    for task in request.app.state.learning_admissions.get((record_id, values.operation_id), ()):
+        task.cancel()
+    return Response(status_code=204)
+
+
+@router.post("/records/{record_id}/opening/resume")
+async def resume_opening(record_id: UUID, request: Request):
+    service = await learning_service_for(request)
+    return {"opening": await run_in_threadpool(service.store.pending_opening, record_id)}
+
+
+@router.post("/records/{record_id}/opening/{opening_id}/confirm", status_code=204)
+async def confirm_opening(record_id: UUID, opening_id: UUID, request: Request):
+    service = await learning_service_for(request)
+    await run_in_threadpool(service.store.confirm_opening, record_id, opening_id)
     return Response(status_code=204)
 
 

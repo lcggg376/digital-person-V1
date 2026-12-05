@@ -7,4 +7,4 @@ Set-Location (Join-Path $StudyCompanionRoot 'digital-backend')
 if (-not $env:DIGITAL_CORS_ORIGINS) {
     $env:DIGITAL_CORS_ORIGINS = @("http://localhost:$WebPort", "http://127.0.0.1:$WebPort") | ConvertTo-Json -Compress
 }
-& '.\.venv\Scripts\python.exe' -m uvicorn app.main:app --host 127.0.0.1 --port $Port
+& '.\.venv\Scripts\python.exe' -m uvicorn app.main:app --host 127.0.0.1 --port $Port --workers 1

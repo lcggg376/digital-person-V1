@@ -15,6 +15,7 @@ from psycopg import sql
 
 from app.knowledge.files import KnowledgeFiles
 from app.knowledge.repository import PROJECT_ROOT, KnowledgeRepository, project_connection
+from app.knowledge.user_memory import memory_schema
 
 BIN = PROJECT_ROOT / ".tools/knowledge-postgres/Library/bin"
 
@@ -61,17 +62,26 @@ def backup(repository, files, destination):
         # All writes, original moves and deletes wait while pg_dump and copy agree.
         connection.execute("""LOCK TABLE documents,ingestion_jobs,import_requests,
             document_blocks,document_chunks,knowledge_schema,worker_runs IN SHARE MODE""")
+        companion_schemas = [
+            memory_schema(repository),
+            "companion_state" + repository.schema.removeprefix("knowledge"),
+        ]
+        schemas = [repository.schema]
+        for name in companion_schemas:
+            if connection.execute("SELECT to_regnamespace(%s) AS name", [name]).fetchone()["name"]:
+                schemas.append(name)
         command(
             "pg_dump",
             repository.connection,
             "--format=custom",
-            "--schema=" + repository.schema,
+            *("--schema=" + name for name in schemas),
             "--file=" + str(destination / "database.dump"),
         )
         shutil.copytree(files.path("originals"), destination / "originals")
         manifest = {
             "version": 1,
             "schema": repository.schema,
+            "schemas": schemas,
             "created_at": datetime.now(UTC).isoformat(),
             "files": {
                 str(path.relative_to(destination).as_posix()): digest(path)

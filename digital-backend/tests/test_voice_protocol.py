@@ -6,9 +6,11 @@ from uuid import UUID, uuid4
 import httpx2 as httpx
 import pytest
 from fastapi.testclient import TestClient
+from test_companion_mood import MoodStorage
 from test_demo import wav_bytes
 from test_realtime import command
 
+from app.companion_mood import CompanionTurns, Mood, MoodDelta
 from app.core.config import Settings
 from app.main import create_app
 from app.realtime import HEADER
@@ -83,6 +85,12 @@ def test_tts_failure_keeps_answer_and_speech_retry_does_not_call_llm():
             return "end", audio
 
     app = create_app(Settings(_env_file=None, mimo_api_key="test", deepseek_api_key="test"))
+    storage = MoodStorage()
+
+    async def classify(text, timeout):
+        return MoodDelta(3, 2)
+
+    app.state.companion_turns = CompanionTurns(storage, classify)
     app.state.mimo.transport = httpx.MockTransport(upstream)
     app.state.text_model.transport = httpx.MockTransport(upstream)
     app.state.voice_factory = Endpoint
@@ -97,10 +105,81 @@ def test_tts_failure_keeps_answer_and_speech_retry_does_not_call_llm():
         assert events[-2]["event"] == "llm.done"
         assert events[-2]["payload"]["text"] == "小林你好"
         assert events[-1]["payload"]["code"] == "RATE_LIMITED"
+        assert storage.anchor.mood == Mood(3, 7)
+        assert len(storage.receipts) == 1
         result = client.post("/api/v1/speech/synthesize", json={"text": "小林你好"})
         assert result.status_code == 200 and result.content == audio
+        assert len(storage.receipts) == 1
     assert len(models) == 4
     assert models[0].endswith("asr") and models[2:] == ["mimo-v2.5-tts"] * 2
+
+
+def test_websocket_enqueued_body_does_not_commit_when_asgi_send_fails():
+    async def scenario():
+        app = create_app(Settings(_env_file=None))
+        store = MoodStorage()
+
+        async def classify(text, timeout):
+            return MoodDelta(3, 2)
+
+        async def transcribe(audio):
+            return "太棒了，我做出来了！"
+
+        async def reply(question, history):
+            return "做出来了就好。"
+
+        class Endpoint:
+            def push(self, data):
+                return "end", wav_bytes()
+
+        app.state.companion_turns = CompanionTurns(store, classify)
+        app.state.mimo.transcribe = transcribe
+        app.state.text_model.chat = reply
+        app.state.voice_factory = Endpoint
+        incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+        at_send, fail_send = asyncio.Event(), asyncio.Event()
+        scope = {
+            "type": "websocket",
+            "path": "/api/v1/realtime",
+            "headers": [],
+            "query_string": b"",
+            "scheme": "ws",
+            "root_path": "",
+        }
+
+        async def send(message):
+            if message.get("text") and json.loads(message["text"])["event"] == "llm.done":
+                at_send.set()
+                await fail_send.wait()
+                raise OSError("connection closed before body delivery")
+            await outgoing.put(message)
+
+        await incoming.put({"type": "websocket.connect"})
+        task = asyncio.create_task(app(scope, incoming.get, send))
+        conversation, turn = str(uuid4()), str(uuid4())
+        assert (await outgoing.get())["type"] == "websocket.accept"
+        await incoming.put(
+            {"type": "websocket.receive", "text": json.dumps(command("session.init", conversation))}
+        )
+        session = json.loads((await outgoing.get())["text"])["session_id"]
+        await incoming.put(
+            {
+                "type": "websocket.receive",
+                "text": json.dumps(command("voice.start", conversation, session, turn, 2)),
+            }
+        )
+        assert json.loads((await outgoing.get())["text"])["event"] == "capture.resume"
+        packet = HEADER.pack(b"DP01", UUID(turn).bytes, 0, 0, 1024) + bytes(1024)
+        await incoming.put({"type": "websocket.receive", "bytes": packet})
+        await asyncio.wait_for(at_send.wait(), 3)
+        assert store.receipts == {}
+        assert app.state.companion_turns.lock.locked()
+        fail_send.set()
+        await asyncio.wait_for(task, 3)
+        assert store.anchor is None and store.receipts == {}
+        assert not app.state.companion_turns.lock.locked()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("disconnect", [True, False])

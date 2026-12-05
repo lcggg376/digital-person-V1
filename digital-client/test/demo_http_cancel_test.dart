@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:digital_companion_demo/demo_controller.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -17,10 +18,15 @@ void main() {
       final cancelReply = Completer<http.Response>();
       final requests = <Map<String, dynamic>>[];
       Map<String, dynamic>? cancellation;
+      var recallConfirmations = 0;
       final demo = DemoController(
         recorder: fixture.TestRecorder(),
         createPlayer: fixture.TestPlayer.new,
         client: MockClient((request) {
+          if (request.url.path.contains('/memory/recalls/')) {
+            recallConfirmations++;
+            return Future.value(http.Response('', 204));
+          }
           final body = jsonDecode(request.body) as Map<String, dynamic>;
           if (request.url.path.endsWith('/chat/cancel')) {
             cancellation = body;
@@ -47,7 +53,12 @@ void main() {
       });
       await demo.sendText('too early');
       expect(requests, hasLength(1));
-      oldReply.complete(http.Response('{"assistant_text":"discard"}', 200));
+      oldReply.complete(
+        http.Response(
+          '{"assistant_text":"discard","recall_receipt":"discarded-receipt"}',
+          200,
+        ),
+      );
       await old;
       expect(demo.busy, true);
       cancelReply.complete(
@@ -61,8 +72,50 @@ void main() {
         demo.messages.where((m) => m['role'] == 'assistant').single['content'],
         'new',
       );
+      expect(recallConfirmations, 0);
     },
   );
+
+  testWidgets('a recall receipt is sent after the accepted reply frame', (
+    tester,
+  ) async {
+    final confirmations = <String>[];
+    final demo = DemoController(
+      recorder: fixture.TestRecorder(),
+      createPlayer: fixture.TestPlayer.new,
+      client: MockClient((request) async {
+        if (request.url.path.endsWith('/chat/respond')) {
+          return http.Response(
+            '{"assistant_text":"I remember","recall_receipt":"receipt"}',
+            200,
+          );
+        }
+        confirmations.add(request.url.path);
+        return http.Response('', 204);
+      }),
+    );
+    addTearDown(demo.dispose);
+    await tester.pumpWidget(
+      ListenableBuilder(
+        listenable: demo,
+        builder: (context, _) => Text(
+          demo.messages
+                  .where((message) => message['role'] == 'assistant')
+                  .lastOrNull?['content'] ??
+              '',
+          textDirection: TextDirection.ltr,
+        ),
+      ),
+    );
+    await demo.sendText('Do you remember?');
+    expect(confirmations, isEmpty);
+    await tester.pumpAndSettle();
+    expect(find.text('I remember'), findsOneWidget);
+    expect(confirmations, ['/api/v1/memory/recalls/receipt/confirm']);
+    demo.confirmDisplayedRecall('receipt', isVisible: () => true);
+    await tester.pumpAndSettle();
+    expect(confirmations, hasLength(1));
+  });
 
   for (final fault in ['network', 'mismatched acknowledgement']) {
     test(

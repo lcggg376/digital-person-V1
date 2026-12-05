@@ -39,6 +39,10 @@ def problem(message, code="LEARNING_INVALID_ACTION", status=409):
     return DemoError(code, message, status, status == 409)
 
 
+def is_end_command(text):
+    return bool(text and text.strip().rstrip("。！! ") in END_COMMANDS)
+
+
 @dataclass(frozen=True)
 class StudyReply:
     content: dict
@@ -217,10 +221,13 @@ def _record_public(record, *, history=False):
     if record is None:
         return None
     record = deepcopy(record)
+    opening_pending = record.pop("opening_pending", False)
     if record.get("workflow") == "whole_document":
         state = record["state"]
         if record.get("rules_version") == "2.8":
             record["state"] = whole_document_session.present(state, history=history)
+            if opening_pending and not history and record["status"] == "active":
+                record["opening_pending"] = True
             _source_status(record["state"], record)
             return record
         if plan := state.get("plan"):
@@ -278,7 +285,9 @@ class LearningService:
         self.operation_hashes = {}
         self.plans = {}
         self.cancelled = OrderedDict()
-        self.whole_document_session = whole_document_session.Session(store, grader)
+        self.whole_document_session = whole_document_session.Session(
+            store, grader, getattr(harness_state, "personality_store", None)
+        )
 
     async def records(self, **values):
         result = await background(self.store.list_records, **values)
@@ -541,6 +550,7 @@ class LearningService:
         if action == "document-ask":
             from app.agent_harness.history import HistoryPair
             from app.agent_harness.runtime import Turn
+            from app.companion_turn import current_expression
 
             pairs = [HistoryPair.model_validate(item) for item in inputs.get("harness_history", [])]
             turn = Turn.start(
@@ -550,6 +560,9 @@ class LearningService:
                 learning_id=record_id,
                 revision=revision,
             )
+            expression = current_expression()
+            if expression is not None and expression.deadline is not None:
+                turn = replace(turn, deadline=expression.deadline)
             inputs["_harness_turn"] = turn
             deadline = turn.deadline
 
@@ -590,7 +603,7 @@ class LearningService:
             if inputs.get("retry_pending"):
                 raise problem("原答案重试只适用于 V2.8 整份资料学习", status=422)
         text = inputs.get("text")
-        if action == "text" and text and text.strip().rstrip("。！! ") in END_COMMANDS:
+        if action == "text" and is_end_command(text):
             action = "end"
         previous = await background(
             self.store.operation_applied, record_id, operation_id, fingerprint
@@ -668,21 +681,37 @@ class LearningService:
 
                     if action == "document-ask":
                         from app.agent_harness.runtime import answer
+                        from app.companion_turn import current_expression, expressing, memory_reply
+                        from app.personality import Scene
 
                         turn = inputs["_harness_turn"]
                         question = (inputs.get("text") or "").strip()
                         if not question:
                             raise problem("请输入问题", status=422)
-                        spoken = await answer(
-                            self.harness_state.harness_provider,
-                            self.harness_state.harness_key,
-                            self.repository,
-                            question,
-                            scope,
-                            replace(turn, title=record["document_name"]),
-                            mode="hybrid",
-                            locked=False,
-                        )
+                        expression = current_expression()
+                        if expression is not None and record["state"]["phase"] in {
+                            "types",
+                            "question",
+                            "pending_review",
+                            "feedback",
+                            "results",
+                        }:
+                            expression = replace(expression, scene=Scene.DOCUMENT_QA)
+                        with expressing(expression):
+                            spoken = await memory_reply(
+                                self.harness_state, operation_id, question, expression
+                            )
+                            if spoken is None:
+                                spoken = await answer(
+                                    self.harness_state.harness_provider,
+                                    self.harness_state.harness_key,
+                                    self.repository,
+                                    question,
+                                    scope,
+                                    replace(turn, title=record["document_name"]),
+                                    mode="hybrid",
+                                    locked=False,
+                                )
 
                         async def verify():
                             if (record["id"], operation_id) in self.cancelled:
@@ -702,11 +731,14 @@ class LearningService:
                             record["id"], revision, operation_id, action, inputs, fingerprint, save
                         )
                         return {**_reply(updated), "assessment_receipt": receipt}
-                    return _reply(
-                        await self.whole_document_session.act(
-                            record, scope, operation_id, action, inputs, save
-                        )
+                    updated = await self.whole_document_session.act(
+                        record, scope, operation_id, action, inputs, save
                     )
+                    response = _reply(updated)
+                    if action == "document-summary" and "summary" not in record["state"]:
+                        if opening := await background(self.store.pending_opening, record["id"]):
+                            response["opening"] = opening
+                    return response
                 if action in {
                     "document-ask",
                     "document-select",
@@ -1187,6 +1219,7 @@ class LearningService:
             stage,
             "简短复习可巩固的内容，说明题目跳过表示未验证，避免推断掌握状态。",
             needing_review,
+            scene="review",
         )
 
         def update(state):

@@ -262,22 +262,43 @@ async def planning(
     return {"title": title, "baseline": baseline, "stages": stages}
 
 
-async def narrative(mimo, repository, scope, stage, instruction, context=None):
+async def narrative(
+    mimo, repository, scope, stage, instruction, context=None, *, scene="study_intro"
+):
+    from app.companion_turn import expression_for
+
+    expression = await asyncio.to_thread(expression_for, scene)
     evidence = await retrieval(repository, scope, f"{stage['goal']} {instruction}")
-    result = await request(
-        mimo,
+    contract = (
         "返回 parts 数组（最多 6 项），每项包含 text、evidence_id、quote。"
         "引用资料时只写一条由同一段引文支持的事实，不把通用推断混进带引用的段落。"
         "自拟例子和通用知识必须明确标注并使用空 evidence_id、quote。无证据时说明材料不足。"
-        "不要在正文拼装页码或引用标签，不要自行指挥下一阶段或启动考核。",
-        {"goal": stage["goal"], "instruction": instruction, "learning_facts": context},
-        evidence,
+        "不要在正文拼装页码或引用标签，不要自行指挥下一阶段或启动考核。"
     )
+    facts = {"goal": stage["goal"], "instruction": instruction, "learning_facts": context}
+    prompt = expression.prompt(contract)
+    result = await request(mimo, prompt, facts, evidence)
+    parts = items(result.get("parts"), 1, 6)
+    blocked = [
+        part["text"]
+        for part in parts
+        if isinstance(part, dict)
+        and isinstance(part.get("text"), str)
+        and expression.blocked(part["text"])
+    ]
+    if blocked:
+        result = await request(
+            mimo, prompt + expression.rewrite("\n".join(blocked)), facts, evidence
+        )
+        parts = items(result.get("parts"), 1, 6)
     candidates, checks = [], []
     unsupported = False
-    for raw in items(result.get("parts"), 1, 6):
+    for raw in parts:
         raw = mapping(raw)
         text = value(raw.get("text"), 480)
+        if expression.blocked(text):
+            unsupported = True
+            continue
         try:
             source, quote = evidence.reference(raw)
         except DemoError:

@@ -187,6 +187,16 @@ CREATE TABLE IF NOT EXISTS learning_operations (
 );
 ALTER TABLE learning_operations ADD COLUMN IF NOT EXISTS request_hash TEXT;
 
+CREATE TABLE IF NOT EXISTS learning_openings (
+    id UUID PRIMARY KEY,
+    record_id UUID NOT NULL UNIQUE REFERENCES learning_records(id),
+    selected_date DATE NOT NULL,
+    daily_material TEXT NOT NULL,
+    personalization TEXT NOT NULL,
+    memory_ids UUID[] NOT NULL,
+    confirmed_at TIMESTAMPTZ
+);
+
 CREATE TABLE IF NOT EXISTS learning_topics (
     id UUID PRIMARY KEY,
     document_id UUID NOT NULL REFERENCES documents(id),

@@ -65,6 +65,7 @@ class KnowledgeRepository:
         from collections import Counter
 
         from app.knowledge.lexical import tokenize
+        from app.knowledge.user_memory import migrate_memory
 
         with self.transaction() as connection:
             connection.execute(
@@ -86,6 +87,7 @@ class KnowledgeRepository:
                         "SCHEMA_VERSION", "资料数据库版本不兼容，原数据已保留", 503
                     )
             connection.execute(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
+            migrate_memory(connection, self)
             missing = connection.execute(
                 "SELECT id,text FROM document_chunks WHERE token_count IS NULL"
             ).fetchall()
@@ -106,9 +108,16 @@ class KnowledgeRepository:
     def drop_test_schema(self):
         if not self.schema.startswith("knowledge_test_"):
             raise ValueError("Only isolated test schemas can be removed")
+        from app.knowledge.user_memory import memory_schema
+
         with self.transaction() as connection:
             connection.execute(
                 sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(self.schema))
+            )
+            connection.execute(
+                sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
+                    sql.Identifier(memory_schema(self))
+                )
             )
 
     @staticmethod

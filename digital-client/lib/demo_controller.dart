@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:http/http.dart' as http;
 import 'package:record/record.dart';
 import 'package:uuid/uuid.dart';
@@ -80,6 +81,7 @@ class DemoController extends ChangeNotifier {
   final _voiceStarting = <Future<void>>{};
   String cleanupError = '';
   final List<Map<String, String>> messages = [];
+  final _confirmedRecalls = <String>{};
   WebSocketChannel? socket;
   StreamSubscription<Uint8List>? capture;
   String? session, turn;
@@ -221,6 +223,7 @@ class DemoController extends ChangeNotifier {
     String? speechText,
     AnswerStatus? answerStatus,
     String? historyProof,
+    Object? recallReceipt,
   }) async {
     if (id == null) return;
     final question = messages
@@ -242,6 +245,14 @@ class DemoController extends ChangeNotifier {
         'turn_id': id,
         if (answerStatus != null) 'answer_status': answerStatus.wireValue,
       });
+      if (recallReceipt is String) {
+        final acceptedEpoch = epoch;
+        changed();
+        confirmDisplayedRecall(
+          recallReceipt,
+          isVisible: () => acceptedEpoch == epoch,
+        );
+      }
     }
     await journal?.finish(
       id,
@@ -254,6 +265,41 @@ class DemoController extends ChangeNotifier {
       answerStatus: answerStatus,
       historyProof: historyProof,
     );
+  }
+
+  void confirmDisplayedRecall(
+    Object? receipt, {
+    required bool Function() isVisible,
+  }) {
+    if (receipt is! String || receipt.isEmpty) return;
+    unawaited(_confirmRecallAfterFrame(receipt, isVisible));
+  }
+
+  Future<void> _confirmRecallAfterFrame(
+    String receipt,
+    bool Function() isVisible,
+  ) async {
+    await SchedulerBinding.instance.endOfFrame;
+    if (_closed ||
+        !foreground ||
+        inLibrary ||
+        !isVisible() ||
+        !_confirmedRecalls.add(receipt)) {
+      return;
+    }
+    try {
+      final response = await client
+          .post(Uri.parse(
+            '$api/api/v1/memory/recalls/${Uri.encodeComponent(receipt)}/confirm',
+          ))
+          .timeout(const Duration(seconds: 5));
+      if (response.statusCode != 204) _confirmedRecalls.remove(receipt);
+      if (_confirmedRecalls.length > 128) {
+        _confirmedRecalls.remove(_confirmedRecalls.first);
+      }
+    } catch (_) {
+      _confirmedRecalls.remove(receipt);
+    }
   }
 
   Future<bool> _checkScope(int current) async {
@@ -367,6 +413,7 @@ class DemoController extends ChangeNotifier {
         historyProof: scoped && result['history_proof'] is String
             ? result['history_proof'] as String
             : null,
+        recallReceipt: result['recall_receipt'],
       );
       if (current != epoch || _closed) return;
       status = '安静待机';
@@ -1039,6 +1086,7 @@ class DemoController extends ChangeNotifier {
                   journal?.scope != null && payload['history_proof'] is String
                   ? payload['history_proof'] as String
                   : null,
+              recallReceipt: payload['recall_receipt'],
             ),
           );
         }

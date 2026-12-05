@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:uuid/uuid.dart';
 
 import '../conversations/models.dart';
+import '../conversations/repository.dart';
 import '../demo_controller.dart';
 import '../library/controller.dart';
 import '../library/source_answer.dart';
@@ -56,6 +57,7 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
   final answer = TextEditingController();
   final answerFieldKey = GlobalKey();
   final followUp = TextEditingController();
+  final openingScroll = ScrollController();
   Map<String, dynamic>? record, reply;
   Map<String, dynamic> pastAssessments = {};
   String? error, activeOperation, activeAction, failedAction;
@@ -64,6 +66,9 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
   int epoch = 0;
   int? speechEpoch;
   String? speechContent, pendingNarration;
+  String? displayedOpeningId;
+  List<String> openingLines = const [];
+  bool confirmingOpening = false;
   String? mastery, masteryError;
   bool loadingMastery = false, savingMastery = false;
   int requestedHistory = 0;
@@ -89,6 +94,14 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
   bool get openingAssessment =>
       activeAction == 'document-assessment' || activeAction == 'cancel';
   bool get _denseStage => widget.stageMode && widget.denseDesktopStage;
+  bool get openingPending => record?['opening_pending'] == true;
+  WholeDocumentOpeningStorage? get openingStorage {
+    final repository = widget.demo.journal?.repository;
+    return repository is WholeDocumentOpeningStorage
+        ? repository as WholeDocumentOpeningStorage
+        : null;
+  }
+
   TextStyle? get _readingStyle =>
       _denseStage ? const TextStyle(fontSize: 14, height: 1.4) : null;
 
@@ -181,6 +194,7 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
     }
     answer.dispose();
     followUp.dispose();
+    openingScroll.dispose();
     super.dispose();
   }
 
@@ -354,11 +368,22 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
         widget.demo.learningVoiceContext != voiceContext)
       return;
     setState(() => reply = message);
+    confirmRecall(message);
     if (message['turn_id'] case final String id) {
       if (message['user_text'] case final String text) {
         unawaited(saveExchange(id, text, message, TurnSource.voice));
       }
     }
+  }
+
+  void confirmRecall(Map<String, dynamic> message) {
+    widget.demo.confirmDisplayedRecall(
+      message['recall_receipt'],
+      isVisible: () =>
+          mounted &&
+          identical(reply, message) &&
+          (phase == 'study' || phase == 'question'),
+    );
   }
 
   Future<void> prepareToLeave() async {
@@ -502,6 +527,17 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
         accept(next);
         if (!quiet) error = null;
       });
+      if (openingPending) {
+        final recordId = widget.recordId;
+        final id = displayedOpeningId ?? await readDisplayedOpening(recordId);
+        if (!mounted || current != epoch || recordId != widget.recordId) {
+          return;
+        }
+        if (id != null && openingPending) {
+          displayedOpeningId = id;
+          unawaited(confirmOpening(id));
+        }
+      }
       if (!quiet) await beginIfRequested();
     } catch (failure) {
       if (!mounted || current != epoch || busy) return;
@@ -522,7 +558,94 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
     if (phase == 'summary') {
       await run('document-summary', preparePlan: true);
     } else if (phase == 'plan') {
+      await continueOpening();
+    }
+  }
+
+  Future<void> continueOpening() async {
+    if (!canAct) return;
+    if (!openingPending) {
       await run('document-plan');
+      return;
+    }
+    final current = ++epoch;
+    setState(() {
+      busy = true;
+      activeAction = 'document-opening';
+      error = null;
+    });
+    try {
+      final response = await api.request('POST', '$path/opening/resume');
+      if (!mounted || current != epoch) return;
+      await presentOpening(learningMap(response['opening']));
+    } catch (failure) {
+      if (mounted && current == epoch) error = '$failure';
+    } finally {
+      if (mounted && current == epoch) {
+        setState(() {
+          busy = false;
+          activeAction = null;
+        });
+      }
+    }
+    if (mounted && current == epoch && error == null) {
+      await run('document-plan', preservePlayback: widget.stageMode);
+    }
+  }
+
+  Future<void> presentOpening(Map<String, dynamic> opening) async {
+    final id = opening['id'];
+    if (id is! String) return;
+    final storage = openingStorage;
+    final saved = await readDisplayedOpening(widget.recordId);
+    if (!mounted) return;
+    if (displayedOpeningId == id || saved == id) {
+      displayedOpeningId = id;
+      unawaited(confirmOpening(id));
+      return;
+    }
+    final lines = [
+      opening['daily_material'],
+      opening['personalization'],
+    ].whereType<String>().where((line) => line.isNotEmpty).toList();
+    setState(() => openingLines = lines);
+    if (openingScroll.hasClients && lines.isNotEmpty) openingScroll.jumpTo(0);
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    displayedOpeningId = id;
+    try {
+      await storage?.saveDisplayedOpening(widget.recordId, id);
+    } catch (_) {
+      // The in-memory receipt can still be delivered while the pane is open.
+    }
+    if (!mounted) return;
+    if (widget.stageMode) {
+      final summary = learningMap(data['summary'])['text'];
+      announce([...lines, if (summary is String) summary].join('\n'));
+    }
+    unawaited(confirmOpening(id));
+  }
+
+  Future<String?> readDisplayedOpening(String recordId) async {
+    try {
+      return await openingStorage?.displayedOpening(recordId);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> confirmOpening(String id) async {
+    if (confirmingOpening) return;
+    confirmingOpening = true;
+    try {
+      await api.request('POST', '$path/opening/$id/confirm');
+      if (!mounted) return;
+      setState(() => record?.remove('opening_pending'));
+      await openingStorage?.clearDisplayedOpening(widget.recordId, id);
+    } catch (_) {
+      // A later refresh can retry a receipt without re-presenting the opening.
+    } finally {
+      confirmingOpening = false;
     }
   }
 
@@ -593,7 +716,11 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
       }
       if (accepted && grading)
         playFeedback(outcome, operation, inputs['question_id']);
+      final opening = learningMap(outcome['opening']);
+      if (accepted && opening.isNotEmpty) await presentOpening(opening);
+      if (!mounted || current != epoch) return;
       if (accepted && isFollowUp) {
+        confirmRecall(message);
         if (widget.stageMode && widget.demo.textAutoSpeak) {
           announce(
             (message['speech_text'] ?? message['assistant_text']) as String?,
@@ -609,7 +736,9 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
       if (accepted && widget.stageMode) {
         switch (action) {
           case 'document-summary':
-            announce(learningMap(data['summary'])['text'] as String?);
+            if (opening.isEmpty) {
+              announce(learningMap(data['summary'])['text'] as String?);
+            }
           case 'document-plan':
             final titles = learningItems(learningMap(data['plan'])['readings'])
                 .map((entry) => entry['title'])
@@ -1207,6 +1336,7 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
   );
 
   List<Widget> _study() => [
+    if (!widget.stageMode) ..._opening(),
     ..._plan(data),
     TextButton(
       onPressed: available ? original : null,
@@ -1221,8 +1351,14 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
       ),
     if (phase == 'plan')
       FilledButton(
-        onPressed: canAct ? () => run('document-plan') : null,
-        child: Text(error == null ? '生成学习规划' : '重试规划'),
+        onPressed: canAct ? continueOpening : null,
+        child: Text(
+          openingPending
+              ? '继续首次开场'
+              : error == null
+              ? '生成学习规划'
+              : '重试规划',
+        ),
       ),
     if (phase == 'study') ...[
       if (reply?['assistant_text'] case final String text) _studyReply(text),
@@ -1247,6 +1383,11 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
       ),
       _startAssessment(),
     ],
+  ];
+
+  List<Widget> _opening() => [
+    if (phase == 'plan' || phase == 'study')
+      for (final line in openingLines) ReadingText(line, style: _readingStyle),
   ];
 
   Widget _studyReply(String text) => _card([
@@ -1419,6 +1560,7 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
     final label = switch (activeAction) {
       'cancel' => '正在停止',
       'document-summary' => '正在生成摘要',
+      'document-opening' => '正在继续开场',
       'document-plan' => '正在生成学习规划',
       'document-ask' => '正在回答',
       'document-assessment' => '正在根据《${record?['document_name']}》出题',
@@ -1467,6 +1609,7 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
           Expanded(
             child: ListView(
               key: ValueKey((phase, question['id'], reply)),
+              controller: openingScroll,
               padding: _denseStage
                   ? const EdgeInsets.fromLTRB(10, 6, 10, 3)
                   : const EdgeInsets.fromLTRB(12, 8, 12, 4),
@@ -1483,6 +1626,7 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
                     TextButton(onPressed: load, child: const Text('重新读取学习记录'))
                 else ...[
                   if (!available) const Text('来源已失效 · 可回看已保存的记录'),
+                  ..._opening(),
                   if (spokenReply is String && spokenReply.isNotEmpty)
                     _studyReply(spokenReply),
                   if (openingAssessment)
@@ -1578,6 +1722,7 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
     return Material(
       child: LayoutBuilder(
         builder: (context, constraints) => ListView(
+          controller: openingScroll,
           padding: const EdgeInsets.all(16),
           children: [
             Semantics(

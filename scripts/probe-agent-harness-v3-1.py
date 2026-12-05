@@ -523,12 +523,14 @@ def ask_study(client, app, repository, scope):
 
 
 def run(settings, fixtures, output, mode):
+    from fastapi.testclient import TestClient
+
     from app.knowledge.api import KnowledgeService
     from app.knowledge.files import KnowledgeFiles
     from app.knowledge.repository import KnowledgeRepository, project_connection
     from app.knowledge.worker import DocumentWorker
     from app.main import create_app
-    from fastapi.testclient import TestClient
+    from app.personality import PersonalityStore
 
     identity = uuid4().hex
     repository = KnowledgeRepository(project_connection(), schema=f"knowledge_test_{identity}")
@@ -538,6 +540,7 @@ def run(settings, fixtures, output, mode):
         worker = DocumentWorker(repository, service.files)
         app = create_app(settings)
         app.state.knowledge_service = service
+        app.state.personality_store = PersonalityStore(output / f"personality-{identity}.sqlite3")
         with (
             capture_diagnostics() as diagnostics,
             TestClient(app, raise_server_exceptions=False) as client,

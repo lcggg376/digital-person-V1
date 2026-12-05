@@ -22,6 +22,7 @@ from app.knowledge.repository import (
     KnowledgeRepository,
     project_connection,
 )
+from app.knowledge.user_memory import MemoryStore, MemoryWorker
 
 _STAGE_NAMES = {"parsing": "解析正文", "embedding": "向量化", "publishing": "发布索引"}
 
@@ -173,7 +174,14 @@ def main():
         daemon=True,
     )
     organizer.start()
-    print("资料 Worker 已启动（本机解析、向量化及按需整理）", flush=True)
+    memory = MemoryWorker(MemoryStore(repository), DeepSeekText(Settings()))
+    extractor = threading.Thread(
+        target=lambda: asyncio.run(memory.run(stop)),
+        name="user-memory-extraction",
+        daemon=True,
+    )
+    extractor.start()
+    print("资料 Worker 已启动（解析、向量化、按需整理及用户记忆提炼）", flush=True)
     try:
         while True:
             try:

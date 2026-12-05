@@ -21,6 +21,7 @@ import 'learning/page.dart';
 import 'learning/suggestion.dart';
 import 'learning/whole_document_page.dart';
 import 'learning/workspace_overview.dart';
+import 'personality_editor.dart';
 import 'reading_text.dart';
 import 'runtime_health/page.dart';
 import 'runtime_health/turn_activity.dart';
@@ -521,6 +522,15 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                         ),
                       ],
                     ),
+                  TextButton.icon(
+                    onPressed: () => Navigator.of(context).push<void>(
+                      MaterialPageRoute(
+                        builder: (_) => PersonalityEditor(library: library),
+                      ),
+                    ),
+                    icon: const Icon(Icons.edit_outlined),
+                    label: const Text('人格设定'),
+                  ),
                   TextButton.icon(
                     onPressed: showCredits,
                     icon: const Icon(Icons.info_outline),
