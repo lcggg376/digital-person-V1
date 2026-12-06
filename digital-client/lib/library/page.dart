@@ -4,9 +4,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../demo_controller.dart';
 import 'controller.dart';
+import 'debug_search.dart';
+import 'document_columns.dart';
 import 'learning_progress.dart';
 import 'learning_topics.dart';
+import 'metadata.dart';
 import 'organization_page.dart';
+import 'reindex.dart';
 import 'scope_dialog.dart';
 import 'source_answer.dart';
 import 'source_location.dart';
@@ -42,10 +46,20 @@ class LibraryPane extends StatefulWidget {
 }
 
 class _LibraryPaneState extends State<LibraryPane> {
+  static const _desktopBreakpoint = 900.0;
+  static const _workspaceMaxWidth = 1920.0;
+  static const _desktopGutter = 24.0;
+
   LibraryController get c => widget.controller;
+  double get _workspaceGutter =>
+      MediaQuery.sizeOf(context).width >= _desktopBreakpoint
+      ? _desktopGutter
+      : 16;
   bool showCleanup = false;
   bool _openingConversation = false;
   bool _showSearch = false;
+  bool _showDebug = false;
+  late List<double> _documentColumnShares;
   final _query = TextEditingController();
   Map<String, dynamic>? _searchScope;
   List<Map<String, dynamic>>? _hits;
@@ -56,6 +70,7 @@ class _LibraryPaneState extends State<LibraryPane> {
   @override
   void initState() {
     super.initState();
+    _documentColumnShares = LibraryDocumentColumns.restoreShares();
     if (widget.showProgress) _openInitialProgress();
   }
 
@@ -228,7 +243,7 @@ class _LibraryPaneState extends State<LibraryPane> {
       const {
         'queued': '待处理',
         'running': '处理中',
-        'ready': '可使用',
+        'ready': '就绪',
         'failed': '失败',
       }[value] ??
       '$value';
@@ -355,6 +370,11 @@ class _LibraryPaneState extends State<LibraryPane> {
       for (final key in ['display_name', 'subject', 'course', 'topic'])
         key: TextEditingController(text: c.selected?[key] ?? ''),
     };
+    final tags = TextEditingController(
+      text: readTags(c.selected?['tags']).join('，'),
+    );
+    var learningStatus =
+        c.selected?['learning_status'] as String? ?? 'not_started';
     var saving = false;
     var failure = '';
     try {
@@ -364,7 +384,7 @@ class _LibraryPaneState extends State<LibraryPane> {
           builder: (context, setDialogState) => AlertDialog(
             insetPadding: const EdgeInsets.all(12),
             scrollable: true,
-            title: const Text('名称与分类'),
+            title: const Text('编辑资料元数据'),
             content: SizedBox(
               width: 380,
               child: Column(
@@ -386,6 +406,12 @@ class _LibraryPaneState extends State<LibraryPane> {
                         ),
                       ),
                     ),
+                  LibraryMetadataFields(
+                    tags: tags,
+                    status: learningStatus,
+                    onStatus: (value) => learningStatus = value,
+                    enabled: !saving,
+                  ),
                   if (failure.isNotEmpty)
                     Text(
                       failure,
@@ -405,10 +431,18 @@ class _LibraryPaneState extends State<LibraryPane> {
                 onPressed: saving
                     ? null
                     : () async {
+                        final values = parseTags(tags.text);
+                        if (tagProblem(values) case final problem?) {
+                          setDialogState(() => failure = problem);
+                          return;
+                        }
                         setDialogState(() => saving = true);
-                        await c.saveMetadata(
-                          fields.map((key, value) => MapEntry(key, value.text)),
-                        );
+                        await c.saveMetadata({
+                          for (final entry in fields.entries)
+                            entry.key: entry.value.text,
+                          'tags': values,
+                          'learning_status': learningStatus,
+                        });
                         if (!dialog.mounted) return;
                         if (c.error.isEmpty) {
                           Navigator.pop(dialog);
@@ -427,6 +461,7 @@ class _LibraryPaneState extends State<LibraryPane> {
       );
     } finally {
       for (final field in fields.values) field.dispose();
+      tags.dispose();
     }
   }
 
@@ -585,16 +620,8 @@ class _LibraryPaneState extends State<LibraryPane> {
           ),
         ),
       ),
-    if (c.busy || c.loading) const LinearProgressIndicator(),
-    if (c.error.isNotEmpty || c.storageError.isNotEmpty)
-      Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        child: Text(
-          [c.error, c.storageError].where((s) => s.isNotEmpty).join('\n'),
-          style: TextStyle(color: Theme.of(context).colorScheme.error),
-        ),
-      ),
-    if (c.pendingUpload != null)
+    if (c.busy && !c.uploading || c.loading) const LinearProgressIndicator(),
+    if (c.pendingUpload != null && !c.uploading)
       Card(
         child: Padding(
           padding: const EdgeInsets.all(8),
@@ -696,23 +723,33 @@ class _LibraryPaneState extends State<LibraryPane> {
     );
   }
 
-  Widget documentColumns(
-    Widget title,
-    Widget format,
-    Widget status,
-    Widget metadata,
-    Widget arrow,
-  ) => Row(
-    children: [
-      Expanded(flex: 5, child: title),
-      const SizedBox(width: 12),
-      SizedBox(width: 76, child: format),
-      const SizedBox(width: 8),
-      SizedBox(width: 82, child: status),
-      const SizedBox(width: 12),
-      Expanded(flex: 3, child: metadata),
-      SizedBox(width: 44, child: arrow),
-    ],
+  Widget documentHeader() => DecoratedBox(
+    decoration: BoxDecoration(
+      color: Theme.of(context).colorScheme.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(8),
+    ),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
+      child: DefaultTextStyle(
+        style: Theme.of(context).textTheme.labelMedium!,
+        child: LibraryDocumentColumns(
+          shares: _documentColumnShares,
+          cells: [
+            for (final name in LibraryDocumentColumns.headings) Text(name),
+          ],
+          onResize: (shares) => setState(() => _documentColumnShares = shares),
+          onResizeEnd: () =>
+              LibraryDocumentColumns.saveShares(_documentColumnShares),
+          onReset: () {
+            setState(
+              () =>
+                  _documentColumnShares = LibraryDocumentColumns.defaultShares,
+            );
+            LibraryDocumentColumns.saveShares(_documentColumnShares);
+          },
+        ),
+      ),
+    ),
   );
 
   Widget documentStatus(dynamic value) {
@@ -723,6 +760,18 @@ class _LibraryPaneState extends State<LibraryPane> {
       _ => (LibraryStatusTone.neutral, Icons.schedule),
     };
     return LibraryStatusBadge(label: stateName(value), tone: tone, icon: icon);
+  }
+
+  Object? indexStatus(Map<String, dynamic> document) =>
+      switch (document['reindex_status']) {
+        'queued' || 'running' => 'running',
+        'failed' => 'failed',
+        _ => document['status'],
+      };
+
+  String tagLabel(Map<String, dynamic> document) {
+    final tags = readTags(document['tags']);
+    return tags.isEmpty ? '无标签' : tags.join('、');
   }
 
   Widget documentRow(Map<String, dynamic> document, {required bool tabular}) {
@@ -738,11 +787,14 @@ class _LibraryPaneState extends State<LibraryPane> {
     final metadata = classifications.isEmpty
         ? '未分类'
         : classifications.join(' / ');
-    final timestamp = timeLabel(document['created_at']);
+    final timestamp = timeLabel(
+      document['updated_at'] ?? document['created_at'],
+    );
+    final indexSummary = '${document['chunk_count'] ?? 0} 个片段';
+    final studyLabel = learningStatusLabel(document['learning_status']);
+    final updateLabel = '更新 ${timestamp.isEmpty ? '—' : timestamp}';
     final title = Text(
       name,
-      maxLines: tabular ? 1 : 2,
-      overflow: TextOverflow.ellipsis,
       style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
     );
     final caption = theme.textTheme.bodySmall?.copyWith(
@@ -769,6 +821,9 @@ class _LibraryPaneState extends State<LibraryPane> {
         switch (action) {
           case 'open':
             await c.select(document);
+          case 'edit':
+            await c.select(document);
+            if (mounted && c.selected?['id'] == id) await editMetadata();
           case 'study':
             await openLearningRecords(id);
           case 'organize':
@@ -782,6 +837,7 @@ class _LibraryPaneState extends State<LibraryPane> {
       },
       itemBuilder: (_) => [
         const PopupMenuItem(value: 'open', child: Text('查看资料')),
+        const PopupMenuItem(value: 'edit', child: Text('编辑元数据')),
         if (document['status'] == 'ready') ...[
           const PopupMenuItem(value: 'study', child: Text('查看学习进度')),
           const PopupMenuItem(value: 'organize', child: Text('知识整理')),
@@ -800,56 +856,40 @@ class _LibraryPaneState extends State<LibraryPane> {
       selected: c.selected?['id'] == document['id'],
       onTap: () => c.select(document),
       title: tabular
-          ? documentColumns(
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  title,
-                  if (originalName != null && originalName != name)
-                    Text(
-                      originalName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: caption,
-                    ),
-                ],
-              ),
-              Text(format, style: caption, overflow: TextOverflow.ellipsis),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Column(
+          ? LibraryDocumentColumns(
+              shares: _documentColumnShares,
+              cells: [
+                Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    documentStatus(document['status']),
-                    if (failure != null)
-                      Text(
-                        failure,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: caption,
-                      ),
+                    title,
+                    if (originalName != null && originalName != name)
+                      Text(originalName, style: caption),
+                    Text(tagLabel(document), style: caption),
                   ],
                 ),
-              ),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    phase,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: caption,
+                Text(format, style: caption),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      documentStatus(indexStatus(document)),
+                      Text(indexSummary, style: caption),
+                      if (failure != null) Text(failure, style: caption),
+                    ],
                   ),
-                  if (mark != null)
-                    Text(
-                      mark,
-                      style: caption,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                ],
-              ),
-              actions,
+                ),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(studyLabel, style: caption),
+                    if (progress != null) Text(mark ?? phase, style: caption),
+                    Text(updateLabel, style: caption),
+                  ],
+                ),
+                Align(alignment: Alignment.centerLeft, child: actions),
+              ],
             )
           : title,
       subtitle: tabular
@@ -861,9 +901,14 @@ class _LibraryPaneState extends State<LibraryPane> {
                 spacing: 8,
                 runSpacing: 3,
                 children: [
-                  documentStatus(document['status']),
+                  documentStatus(indexStatus(document)),
                   Text('$format · $metadata', style: caption),
-                  if (timestamp.isNotEmpty) Text(timestamp, style: caption),
+                  Text(indexSummary, style: caption),
+                  Text(studyLabel, style: caption),
+                  Text(tagLabel(document), style: caption),
+                  if (originalName != null && originalName != name)
+                    Text(originalName, style: caption),
+                  Text(updateLabel, style: caption),
                   if (failure != null) Text(failure, style: caption),
                   if (progress != null) Text(mark ?? phase, style: caption),
                 ],
@@ -871,6 +916,74 @@ class _LibraryPaneState extends State<LibraryPane> {
             ),
       trailing: tabular ? null : actions,
     );
+  }
+
+  Future<void> _pickUpload() async {
+    final file = await c.chooseDocument();
+    if (mounted && file != null) await _configureUpload(file);
+  }
+
+  Future<void> _configureUpload(SelectedDocument file) async {
+    if (c.busy || c.pendingUpload != null) return;
+    final tags = TextEditingController();
+    var status = 'not_started';
+    String? failure;
+    try {
+      final values = await showDialog<List<String>>(
+        context: context,
+        builder: (dialog) => StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: const Text('上传资料'),
+            scrollable: true,
+            content: SizedBox(
+              width: 360,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 12,
+                children: [
+                  Text(file.name),
+                  LibraryMetadataFields(
+                    tags: tags,
+                    status: status,
+                    onStatus: (value) => status = value,
+                  ),
+                  if (failure case final message?)
+                    Text(
+                      message,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  final values = parseTags(tags.text);
+                  if (tagProblem(values) case final problem?) {
+                    setDialogState(() => failure = problem);
+                    return;
+                  }
+                  Navigator.pop(dialog, values);
+                },
+                child: const Text('开始上传'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (mounted && values != null) {
+        await c.upload(file, tags: values, learningStatus: status);
+      }
+    } finally {
+      tags.dispose();
+    }
   }
 
   Widget importPanel() {
@@ -881,6 +994,7 @@ class _LibraryPaneState extends State<LibraryPane> {
     final canUpload =
         !c.busy &&
         c.pendingUpload == null &&
+        c.healthError == null &&
         c.capabilities['status']?['database'] != false;
     final formats =
         (c.capabilities['formats'] as List?)?.whereType<String>().toList() ??
@@ -897,6 +1011,8 @@ class _LibraryPaneState extends State<LibraryPane> {
           LibraryUploadTarget(
             library: c,
             enabled: canUpload,
+            onPick: _pickUpload,
+            onSelected: _configureUpload,
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
               child: Column(
@@ -920,10 +1036,8 @@ class _LibraryPaneState extends State<LibraryPane> {
                     textAlign: TextAlign.center,
                     style: hint,
                   ),
-                  if (c.busy && c.pendingUpload != null)
-                    Semantics(liveRegion: true, child: const Text('正在上传')),
                   FilledButton.tonalIcon(
-                    onPressed: canUpload ? c.chooseAndUpload : null,
+                    onPressed: canUpload ? _pickUpload : null,
                     style: FilledButton.styleFrom(
                       minimumSize: const Size(44, 44),
                     ),
@@ -934,6 +1048,10 @@ class _LibraryPaneState extends State<LibraryPane> {
               ),
             ),
           ),
+          if (c.uploading) ...[
+            const LinearProgressIndicator(semanticsLabel: '上传进度'),
+            Semantics(liveRegion: true, child: const Text('正在上传')),
+          ],
           Wrap(
             crossAxisAlignment: WrapCrossAlignment.center,
             spacing: 6,
@@ -942,13 +1060,14 @@ class _LibraryPaneState extends State<LibraryPane> {
               if (c.capabilities['limits']
                   case final Map<String, dynamic> limits)
                 TextButton(
-                  onPressed: () => showImportLimits(limits),
+                  onPressed: () => showImportLimits({
+                    ...limits,
+                    'file_bytes': c.maximumBytes,
+                  }),
                   child: const Text('查看导入限制'),
                 ),
             ],
           ),
-          if (c.capabilities['status']?['worker'] == false)
-            Text('文档处理服务暂未运行，导入的资料将等待处理。', style: hint),
         ],
       ),
     );
@@ -1038,51 +1157,17 @@ class _LibraryPaneState extends State<LibraryPane> {
           if (c.documents.isNotEmpty)
             LayoutBuilder(
               builder: (context, constraints) {
-                final tabular = constraints.maxWidth >= 480;
+                final tabular =
+                    constraints.maxWidth >=
+                    LibraryDocumentColumns.minimumTableWidth;
                 return Column(
                   children: [
-                    if (tabular)
-                      DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: Theme.of(context)
-                              .colorScheme
-                              .surfaceContainerLow,
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 9,
-                          ),
-                          child: DefaultTextStyle(
-                            style: Theme.of(context).textTheme.labelMedium!,
-                            child: documentColumns(
-                              const Text('资料名称'),
-                              const Text('格式'),
-                              const Text('处理状态'),
-                              const Text('学习进度'),
-                              const Text('操作'),
-                            ),
-                          ),
-                        ),
-                      ),
-                    if (tabular && c.documents.length > 5)
-                      SizedBox(
-                        height: 320,
-                        child: ListView.separated(
-                          primary: false,
-                          itemCount: c.documents.length,
-                          itemBuilder: (_, index) =>
-                              documentRow(c.documents[index], tabular: true),
-                          separatorBuilder: (_, _) => const Divider(height: 1),
-                        ),
-                      )
-                    else
-                      for (final document in c.documents) ...[
-                        documentRow(document, tabular: tabular),
-                        if (document != c.documents.last)
-                          const Divider(height: 1),
-                      ],
+                    if (tabular) documentHeader(),
+                    for (final document in c.documents) ...[
+                      documentRow(document, tabular: tabular),
+                      if (document != c.documents.last)
+                        const Divider(height: 1),
+                    ],
                   ],
                 );
               },
@@ -1113,6 +1198,27 @@ class _LibraryPaneState extends State<LibraryPane> {
 
   Widget _originalSearchPanel() {
     final theme = Theme.of(context);
+    if (_showDebug) {
+      return panel(
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 12,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('检索调试', style: theme.textTheme.titleMedium),
+                TextButton(
+                  onPressed: () => setState(() => _showDebug = false),
+                  child: const Text('返回原文检索'),
+                ),
+              ],
+            ),
+            LibraryDebugSearch(library: c),
+          ],
+        ),
+      );
+    }
     final scope = _searchScope;
     final hits = _hits;
     return panel(
@@ -1120,7 +1226,16 @@ class _LibraryPaneState extends State<LibraryPane> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: 12,
         children: [
-          Text('检索原文', style: theme.textTheme.titleMedium),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text('检索原文', style: theme.textTheme.titleMedium),
+              TextButton(
+                onPressed: () => setState(() => _showDebug = true),
+                child: const Text('检索调试'),
+              ),
+            ],
+          ),
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -1270,7 +1385,9 @@ class _LibraryPaneState extends State<LibraryPane> {
         spacing: 8,
         runSpacing: 4,
         children: [
-          documentStatus(document['status']),
+          documentStatus(indexStatus(document)),
+          Text(learningStatusLabel(document['learning_status'])),
+          Text(tagLabel(document)),
           Text(
             '${classification(document['subject'])} / ${classification(document['course'])} / ${classification(document['topic'])}',
           ),
@@ -1336,7 +1453,7 @@ class _LibraryPaneState extends State<LibraryPane> {
           ),
           TextButton(
             onPressed: c.busy ? null : editMetadata,
-            child: const Text('改名与分类'),
+            child: const Text('编辑元数据'),
           ),
           if (document['status'] == 'failed')
             TextButton(
@@ -1349,6 +1466,13 @@ class _LibraryPaneState extends State<LibraryPane> {
           ),
         ],
       ),
+      if (ready)
+        ReindexControl(
+          key: ValueKey(document['id']),
+          library: c,
+          documentId: document['id'] as String,
+          reindexStatus: document['reindex_status'] as String?,
+        ),
       if (body != null) ...[
         const Divider(height: 28),
         Text('原文', style: Theme.of(context).textTheme.titleMedium),
@@ -1442,9 +1566,12 @@ class _LibraryPaneState extends State<LibraryPane> {
       child: Center(
         heightFactor: 1,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1260),
+          constraints: const BoxConstraints(maxWidth: _workspaceMaxWidth),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            padding: EdgeInsets.symmetric(
+              horizontal: _workspaceGutter,
+              vertical: 12,
+            ),
             child: Row(
               children: [
                 Expanded(
@@ -1492,12 +1619,84 @@ class _LibraryPaneState extends State<LibraryPane> {
     );
   }
 
+  Widget healthBanner() {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final status = c.capabilities['status'];
+    final failed = c.healthError != null || status?['database'] == false;
+    final (icon, summary) = switch ((
+      failed,
+      status?['database'],
+      status?['worker'],
+    )) {
+      (true, _, _) => (Icons.error_outline, '知识库服务不可用'),
+      (_, true, false) => (Icons.schedule, '数据库正常 · 文档处理服务未就绪，新资料将排队'),
+      (_, true, true) => (Icons.check_circle_outline, '数据库与文档处理服务正常'),
+      _ => (Icons.hourglass_empty, '正在检查知识库服务'),
+    };
+    final errors = [
+      if (c.healthError ?? status?['message'] case final String message)
+        message,
+      if (c.refreshError case final message?) '资料读取失败：$message',
+      if (c.error.isNotEmpty) c.error,
+      if (c.storageError.isNotEmpty) c.storageError,
+    ];
+    final hasError = failed || errors.isNotEmpty;
+    final foreground = hasError
+        ? colors.onErrorContainer
+        : colors.onSurfaceVariant;
+    return ColoredBox(
+      color: hasError ? colors.errorContainer : colors.surfaceContainerLow,
+      child: Center(
+        heightFactor: 1,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: _workspaceMaxWidth),
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: _workspaceGutter,
+              vertical: 8,
+            ),
+            child: Row(
+              spacing: 8,
+              children: [
+                Icon(icon, color: foreground, size: 18),
+                Expanded(
+                  child: Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      ['健康检查 · $summary', ...errors.toSet()].join('\n'),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: foreground,
+                      ),
+                    ),
+                  ),
+                ),
+                if (failed ||
+                    c.refreshError != null ||
+                    status?['worker'] == false)
+                  TextButton(
+                    onPressed: c.loading ? null : c.refresh,
+                    child: const Text('重试检查'),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget wideOverview() => Align(
     alignment: Alignment.topCenter,
     child: ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 1260),
+      constraints: const BoxConstraints(maxWidth: _workspaceMaxWidth),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 20, 16, 16),
+        padding: const EdgeInsets.fromLTRB(
+          _desktopGutter,
+          20,
+          _desktopGutter,
+          16,
+        ),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -1508,7 +1707,7 @@ class _LibraryPaneState extends State<LibraryPane> {
                 children: [...notices(), ...listView(includeTools: true)],
               ),
             ),
-            const SizedBox(width: 16),
+            const SizedBox(width: 20),
             Expanded(
               child: ListView(
                 key: const PageStorageKey('library-search'),
@@ -1530,10 +1729,11 @@ class _LibraryPaneState extends State<LibraryPane> {
         children: [
           header(),
           const Divider(height: 1),
+          healthBanner(),
           Expanded(
             child: LayoutBuilder(
               builder: (context, constraints) {
-                if (constraints.maxWidth >= 900 &&
+                if (constraints.maxWidth >= _desktopBreakpoint &&
                     c.selected == null &&
                     !showCleanup) {
                   return wideOverview();
@@ -1576,32 +1776,58 @@ class _LibraryPaneState extends State<LibraryPane> {
                   );
                 }
                 final split =
-                    constraints.maxWidth >= 900 &&
+                    constraints.maxWidth >= _desktopBreakpoint &&
                     c.selected != null &&
                     !showCleanup;
                 if (split) {
-                  return Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      SizedBox(
-                        width: 380,
-                        child: ListView(
-                          key: const PageStorageKey('library-list'),
-                          padding: const EdgeInsets.all(12),
-                          children: [...notices(), ...listView()],
+                  final width = constraints.maxWidth.clamp(
+                    0.0,
+                    _workspaceMaxWidth,
+                  );
+                  return Align(
+                    alignment: Alignment.topCenter,
+                    child: SizedBox(
+                      width: width,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: _desktopGutter,
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            SizedBox(
+                              width: ((width - 2 * _desktopGutter) * .30).clamp(
+                                320.0,
+                                520.0,
+                              ),
+                              child: ListView(
+                                key: const PageStorageKey('library-list'),
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 12,
+                                ),
+                                children: [...notices(), ...listView()],
+                              ),
+                            ),
+                            const SizedBox(width: 20),
+                            const VerticalDivider(width: 1),
+                            Expanded(
+                              child: ListView(
+                                key: ValueKey(
+                                  'detail_${c.selected?['id']}_${c.content?['offset']}',
+                                ),
+                                padding: const EdgeInsets.fromLTRB(
+                                  20,
+                                  20,
+                                  0,
+                                  20,
+                                ),
+                                children: details(),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                      const VerticalDivider(width: 1),
-                      Expanded(
-                        child: ListView(
-                          key: ValueKey(
-                            'detail_${c.selected?['id']}_${c.content?['offset']}',
-                          ),
-                          padding: const EdgeInsets.all(20),
-                          children: details(),
-                        ),
-                      ),
-                    ],
+                    ),
                   );
                 }
                 return ListView(

@@ -331,6 +331,19 @@ class PersonalityStore:
         with closing(self._connect()) as connection, connection:
             return self._read(connection)
 
+    def reset(self, version: int) -> PersonalitySnapshot:
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            previous = self._read(connection)
+            if version != previous.version:
+                raise PersonalityConflict
+            updated = DEFAULT_PERSONALITY.model_copy(update={"version": previous.version + 1})
+            connection.execute(
+                "UPDATE personality_snapshot SET snapshot = ? WHERE id = 1",
+                (updated.model_dump_json(),),
+            )
+            return updated
+
     def save(self, change: UpdatePersonality) -> PersonalitySnapshot:
         with closing(self._connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")

@@ -12,21 +12,29 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.formparsers import MultiPartException
 
 from app.knowledge.answer import _run_local, _vectorize
+from app.knowledge.contracts import LearningStatus
 from app.knowledge.files import KnowledgeFiles
-from app.knowledge.limits import LIMITS
+from app.knowledge.limits import LIBRARY_FILE_BYTES, LIMITS
 from app.knowledge.organization_store import OrganizationStore
 from app.knowledge.parsing import validate_docx
-from app.knowledge.repository import KnowledgeError, KnowledgeRepository, project_connection
+from app.knowledge.repository import (
+    KnowledgeError,
+    KnowledgeRepository,
+    MetadataValidationError,
+    clean_tags,
+    project_connection,
+)
 from app.knowledge.retrieval import search_hybrid
 from app.knowledge.sources import SourceAnchor, source_statuses
 
 router = APIRouter(prefix="/api/v1/knowledge", tags=["knowledge"])
 _service_lock = threading.Lock()
+_tag_list = TypeAdapter(list[str])
 FORMATS = {
     "pdf": "pdf",
     "docx": "docx",
@@ -35,6 +43,10 @@ FORMATS = {
     "html": "html",
     "htm": "html",
 }
+
+
+def _library_file_limit():
+    return min(LIMITS.file_bytes, LIBRARY_FILE_BYTES)
 
 
 class KnowledgeBodyLimit:
@@ -73,7 +85,7 @@ class KnowledgeBodyLimit:
         )
         if not is_upload:
             return await self.app(scope, receive, no_store)
-        maximum = LIMITS.file_bytes + 65536
+        maximum = _library_file_limit() + 65536
         headers = dict(scope.get("headers", []))
         try:
             declared = int(headers.get(b"content-length", b"0"))
@@ -114,7 +126,17 @@ class KnowledgeService:
     def __init__(self, repository, files):
         self.repository, self.files = repository, files
 
-    def accept(self, stream, name, mime, request_id, *, import_document=None):
+    def accept(
+        self,
+        stream,
+        name,
+        mime,
+        request_id,
+        *,
+        import_document=None,
+        file_limit=None,
+        metadata=None,
+    ):
         if not name or len(name) > 255 or "/" in name or "\\" in name or ":" in name:
             raise KnowledgeError("INVALID_FILE", "文件名称无效，请使用本地文件名", 400)
         format = FORMATS.get(Path(name).suffix.lower().lstrip("."))
@@ -133,12 +155,13 @@ class KnowledgeService:
             raise KnowledgeError("INVALID_FILE", "声明类型与文件扩展名不一致", 400)
         temporary = self.files.upload_path()
         digest, size = hashlib.sha256(), 0
+        file_limit = LIMITS.file_bytes if file_limit is None else file_limit
         try:
             with temporary.open("xb") as target:
                 while chunk := stream.read(256 * 1024):
                     size += len(chunk)
-                    if size > LIMITS.file_bytes:
-                        raise KnowledgeError("FILE_TOO_LARGE", "文件大小超过 20 MiB 限制", 413)
+                    if size > file_limit:
+                        raise KnowledgeError("FILE_TOO_LARGE", "文件超过单份上传大小限制", 413)
                     digest.update(chunk)
                     target.write(chunk)
             with temporary.open("rb") as source:
@@ -176,6 +199,7 @@ class KnowledgeService:
                 size,
                 digest.hexdigest(),
                 commit_file=lambda identity: self.files.commit(temporary, identity, format),
+                **(metadata or {}),
             )
         except OSError as error:
             raise KnowledgeError(
@@ -215,7 +239,7 @@ def capabilities(request: Request):
     return {
         "formats": ["pdf", "docx", "markdown", "html"],
         "extensions": list(FORMATS),
-        "limits": asdict(LIMITS),
+        "limits": {**asdict(LIMITS), "file_bytes": _library_file_limit()},
         "status": status,
         "limitations": [
             "仅提取可读取文字，不支持扫描 OCR、图片理解或复杂公式识别",
@@ -227,14 +251,32 @@ def capabilities(request: Request):
 
 @router.post("/documents", status_code=201)
 async def upload(
-    requestId: UUID = Form(...), file: UploadFile = File(...), current=Depends(service)
+    requestId: UUID = Form(...),
+    file: UploadFile = File(...),
+    tags: str = Form("[]"),
+    learning_status: LearningStatus = Form("not_started"),
+    current=Depends(service),
 ):
     try:
         return await run_in_threadpool(
-            current.accept, file.file, file.filename, file.content_type, requestId
+            current.accept,
+            file.file,
+            file.filename,
+            file.content_type,
+            requestId,
+            metadata=upload_metadata(tags, learning_status),
+            file_limit=_library_file_limit(),
         )
     finally:
         await file.close()
+
+
+def upload_metadata(tags, learning_status):
+    try:
+        tag_values = _tag_list.validate_json(tags)
+    except ValidationError as error:
+        raise MetadataValidationError("标签格式无效", "tags") from error
+    return {"tags": clean_tags(tag_values), "learning_status": learning_status}
 
 
 @router.get("/imports/{request_id}")
@@ -251,16 +293,26 @@ def documents(
     limit: int = Query(20, ge=1, le=100),
     current=Depends(service),
 ):
+    from app.knowledge.reindex_api import reindex_statuses
+
     current.repository.recover_expired()
-    return current.repository.list_documents(
+    result = current.repository.list_documents(
         subject=subject, course=course, topic=topic, offset=offset, limit=limit
     )
+    statuses = reindex_statuses(current.repository, [item["id"] for item in result["items"]])
+    for item in result["items"]:
+        item["reindex_status"] = statuses.get(item["id"])
+    return result
 
 
 @router.get("/documents/{identity}")
 def document(identity: UUID, current=Depends(service)):
+    from app.knowledge.reindex_api import reindex_statuses
+
     current.repository.recover_expired()
-    return current.repository.get_document(identity)
+    result = current.repository.get_document(identity)
+    statuses = reindex_statuses(current.repository, [identity])
+    return {**result, "reindex_status": statuses.get(identity)}
 
 
 @router.get("/documents/{identity}/content")
@@ -334,10 +386,9 @@ def validate_scope(scope: Scope, current=Depends(service)):
     return current.repository.validate_scope(scope.model_dump())
 
 
-class OriginalTextSearch(BaseModel):
+class SearchQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     query: str = Field(min_length=1, max_length=512)
-    scope: Scope
 
     @field_validator("query")
     @classmethod
@@ -346,6 +397,14 @@ class OriginalTextSearch(BaseModel):
             raise ValueError("Invalid query")
         value.encode("utf-8")
         return value
+
+
+class OriginalTextSearch(SearchQuery):
+    scope: Scope
+
+
+class SearchDebugQuery(SearchQuery):
+    scope: Scope | None = None
 
 
 def _search_original_text(repository, query, scope):
@@ -383,6 +442,30 @@ async def search_original_text(query: OriginalTextSearch, current=Depends(servic
     )
 
 
+def _search_chunks(repository, query, scope, *, verify_citations=False):
+    if scope is None:
+        scope = repository.ready_scope()
+    if not scope["documents"]:
+        return {"items": []}
+    return {
+        "items": search_hybrid(
+            repository, query, _vectorize(query), scope, similarity_floor=0.65,
+            return_chunks=True, verify_citations=verify_citations,
+        )
+    }
+
+
+@router.post("/search/debug")
+async def search_debug(query: SearchDebugQuery, current=Depends(service)):
+    return await _run_local(
+        _search_chunks,
+        current.repository,
+        query.query,
+        query.scope.model_dump() if query.scope else None,
+        local_timeout=20,
+    )
+
+
 @router.get("/documents/{identity}/chapters")
 def chapters(identity: UUID, current=Depends(service)):
     return current.repository.chapters(identity)
@@ -394,6 +477,8 @@ class Metadata(BaseModel):
     subject: str | None = None
     course: str | None = None
     topic: str | None = None
+    tags: list[str] | None = None
+    learning_status: LearningStatus | None = None
 
 
 @router.patch("/documents/{identity}")

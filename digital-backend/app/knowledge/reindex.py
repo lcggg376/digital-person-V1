@@ -105,6 +105,9 @@ def rebuild(repository, document_id, embed=None, *, parse_version=None,
                     "INSERT INTO document_chunk_terms(chunk_id,term,frequency) VALUES(%s,%s,%s)",
                     terms,
                 )
+        connection.execute(
+            "UPDATE documents SET updated_at=clock_timestamp() WHERE id=%s", [document_id]
+        )
         if record_publish is not None:
             record_publish(connection, len(chunks))
     return len(chunks)

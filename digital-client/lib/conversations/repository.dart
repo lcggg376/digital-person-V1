@@ -344,6 +344,47 @@ class DriftConversationRepository
     return (record: _conversation(record), turns: await turns(id));
   });
 
+  static const _historyTurnColumns =
+      '''SELECT t.payload, c.title AS conversation_title,
+      c.learning_document_id FROM turns t JOIN conversations c ON c.id=t.conversation_id''';
+
+  Map<String, Object?> _historyTurn(QueryRow row) => {
+    ...(TurnRecord.fromJson(
+      Map<String, dynamic>.from(jsonDecode(row.read<String>('payload')) as Map),
+    ).toJson()..remove('historyProof')),
+    'conversation_title': row.read<String>('conversation_title'),
+    'learning_document_id': row.readNullable<String>('learning_document_id'),
+  };
+
+  Future<({List<Map<String, Object?>> records, int total})>
+  readHistoryTurnPage({required int page, required int perPage}) {
+    RangeError.checkValueInInterval(page, 1, 10000000, 'page');
+    RangeError.checkValueInInterval(perPage, 1, 100, 'perPage');
+    return _db.transaction(() async {
+      final total = (await _rows('SELECT COUNT(*) AS total FROM turns')).single
+          .read<int>('total');
+      final rows = await _rows(
+        '$_historyTurnColumns '
+        "ORDER BY json_extract(t.payload,'\$.createdAt') DESC,t.id LIMIT ? OFFSET ?",
+        [perPage, (page - 1) * perPage],
+      );
+      return (records: rows.map(_historyTurn).toList(), total: total);
+    });
+  }
+
+  Future<Map<String, Object?>?> readHistoryTurn(String id) async {
+    final row = (await _rows('$_historyTurnColumns WHERE t.id=?', [
+      id,
+    ])).singleOrNull;
+    return row == null ? null : _historyTurn(row);
+  }
+
+  Future<int> countHistoryTurns(int start, int end) async => (await _rows(
+    "SELECT COUNT(*) AS total FROM turns WHERE json_extract(payload,'\$.createdAt')>=? "
+    "AND json_extract(payload,'\$.createdAt')<?",
+    [start, end],
+  )).single.read<int>('total');
+
   @override
   Future<ConversationRecord> create({String? id}) => _db.transaction(() async {
     id ??= const Uuid().v4();

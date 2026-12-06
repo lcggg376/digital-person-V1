@@ -505,7 +505,7 @@ async function rebuildSelected(page, documentIds) {
 
 async function observeIngestion(page, adminId) {
   const response = await page.request.post('/api/v1/admin/jobs/ingestion', {
-    headers: { Origin: new URL(page.url()).origin, 'Idempotency-Key': randomUUID() },
+    headers: { Origin: new URL(page.url()).origin, 'Idempotency-Key': randomUUID(), 'X-Admin-Request': '1' },
     multipart: { file: { name: 'admin-probe-concurrent.md', mimeType: 'text/markdown',
       buffer: Buffer.from('# 并行入库\n\n整体评测时仍可处理本份固定资料。\n') } },
   });
@@ -736,4 +736,8 @@ async function run() {
   }
 }
 
-run().catch((error) => { console.error(error); process.exitCode = 1; });
+module.exports = { browserExecutable, fixture, waitForLegacyHome };
+
+if (require.main === module) {
+  run().catch((error) => { console.error(error); process.exitCode = 1; });
+}

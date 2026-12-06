@@ -6,6 +6,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+LearningStatus = Literal["not_started", "in_progress", "completed"]
+
 
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -41,12 +43,16 @@ class SourceBlock(Contract):
 
 class DocumentRecord(Contract):
     id: UUID
+    original_name: str
     display_name: str = Field(min_length=1, max_length=255)
     format: Literal["pdf", "docx", "markdown", "html"]
     file_size: int = Field(ge=0)
     subject: str
     course: str
     topic: str
+    tags: list[str] = Field(default_factory=list)
+    learning_status: LearningStatus = "not_started"
+    chunk_count: int = Field(default=0, ge=0)
     generation: int = Field(default=1, ge=1)
     status: Literal["queued", "running", "ready", "failed"] = "queued"
     active_parse_version: UUID | None = None

@@ -27,7 +27,7 @@ from app.admin.common import (
 from app.admin.job_store import job_counts
 from app.agent_harness.diagnostics import SUCCESS
 from app.api.routes import runtime_health as legacy_health
-from app.companion_mood import LOCAL_USER
+from app.companion_mood import LOCAL_USER, ROLE
 from app.knowledge.api import (
     Metadata,
     OrganizationRequest,
@@ -41,7 +41,9 @@ from app.knowledge.organization_store import (
     OrganizationStore,
     _public_suggestion,
 )
+from app.knowledge.reindex_api import reindex_statuses
 from app.knowledge.repository import (
+    _ACTIVE_CHUNK_COUNT,
     CLEANUP_WAITING_FOR_INGESTION,
     PROJECT_ROOT,
     KnowledgeError,
@@ -143,7 +145,7 @@ def _audited(repository, action, object_type, object_id=None, *, request_id=None
         raise
 
 
-_DOCUMENT_FIELDS = ("display_name", "subject", "course", "topic")
+_DOCUMENT_FIELDS = ("display_name", "subject", "course", "topic", "learning_status", "chunk_count")
 
 
 @router.get("/documents")
@@ -154,15 +156,17 @@ def documents(
     course: str | None = None,
     topic: str | None = None,
     status: str | None = None,
+    learning_status: str | None = None,
 ):
     filters, values = _select_filters(
-        {"d.subject": subject, "d.course": course, "d.topic": topic, "d.status": status}
+        {"d.subject": subject, "d.course": course, "d.topic": topic,
+         "d.status": status, "d.learning_status": learning_status}
     )
     with repository.transaction() as connection:
         connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        return page.read(
+        result = page.read(
             connection,
-            """SELECT d.*, j.id AS job_id, j.stage FROM documents d
+            f"""SELECT d.*, j.id AS job_id, j.stage, {_ACTIVE_CHUNK_COUNT} FROM documents d
                LEFT JOIN ingestion_jobs j ON j.document_id=d.id AND j.generation=d.generation
                WHERE d.deleted_at IS NULL"""
             + filters,
@@ -172,11 +176,16 @@ def documents(
             descending=True,
             project=repository.public,
         )
+    statuses = reindex_statuses(repository, [item["id"] for item in result["items"]])
+    for item in result["items"]:
+        item["reindex_status"] = statuses.get(item["id"])
+    return result
 
 
 @router.get("/documents/{identity}")
 def document(identity: UUID, repository: Repository):
-    return repository.get_document(identity)
+    row = repository.get_document(identity)
+    return {**row, "reindex_status": reindex_statuses(repository, [identity]).get(identity)}
 
 
 @router.get("/documents/{identity}/content")
@@ -826,9 +835,15 @@ def update_personality(values: UpdatePersonality, request: Request, repository: 
 
 @router.get("/mood/current")
 async def mood(request: Request, response: Response):
-    snapshot = await request.app.state.companion_turns.current()
+    turns = request.app.state.companion_turns
+    snapshot = await turns.current()
+    history = getattr(turns.store, "history", None)
+    events = await run_in_threadpool(history, (LOCAL_USER, ROLE)) if history else []
     response.headers["Cache-Control"] = "no-store"
-    return {"id": "current", "comfort": snapshot.comfort / 10, "energy": snapshot.energy / 10}
+    return {
+        "id": "current", "comfort": snapshot.comfort / 10,
+        "energy": snapshot.energy / 10, "events": events,
+    }
 
 
 def _assets():

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  Alert, Box, Button, Card, CardContent, Chip, LinearProgress, Stack, Typography,
+  Alert, Box, Button, Card, CardContent, Chip, LinearProgress, Stack, Tooltip, Typography,
 } from '@mui/material';
 import {
   DataTable, List, RecordContextProvider, Title, TopToolbar, useDataProvider, useGetOne,
@@ -16,6 +16,9 @@ export const statusLabels = {
   rejected: '已拒绝', interrupted: '已中断', healthy: '正常', ok: '正常',
   unavailable: '不可用', unconfigured: '未配置', degraded: '异常',
   deleted: '已删除', missing: '缺失', mismatch: '版本不匹配',
+  working: '处理中', done: '已完成', unknown: '待确认', processing: '处理中',
+  streaming: '生成中', waiting: '等待中', active: '进行中', finished: '已完成',
+  recorded: '已记录', expired: '已过期', skipped: '已跳过', not_run: '未执行',
 };
 
 const statusColors = {
@@ -26,13 +29,33 @@ const statusColors = {
 
 export function Status({ value }) {
   if (value == null || value === '') return '—';
-  return <Chip size="small" variant="outlined" color={statusColors[value] ?? 'default'} label={statusLabels[value] ?? value} />;
+  return <Tooltip title={String(value)}><Chip size="small" variant="outlined" color={statusColors[value] ?? 'default'} label={statusLabels[value] ?? '其他状态'} /></Tooltip>;
+}
+
+export const enumLabels = {
+  ...statusLabels,
+  markdown: 'Markdown', html: 'HTML', pdf: 'PDF', docx: 'Word',
+  not_started: '没学', in_progress: '在学', assessment: '考核', study: '学习',
+  chat: '闲聊', text: '文字', voice: '语音', document_qa: '资料问答', self_study: '自学追问',
+  whole_document: '整份资料', guided: '引导学习', study_intro: '学习开场', review: '复习',
+  quote: '用户原话', preference: '学习偏好', feeling: '学习感受',
+  manual: '人工维护', agent: '智能体生成', model: '角色模型', motion: '动作', expression: '表情',
+  controlled: '受控模式', real: '真实模式', legacy: '既有记录',
+  answered: '已回答', partial: '部分回答', insufficient_evidence: '依据不足', clarification: '待澄清',
+  mastered: '已掌握', partially_mastered: '部分掌握', not_mastered: '未掌握',
+  correct: '正确', partially_correct: '部分正确', incorrect: '不正确',
+  knowledge_ingestion: '资料入库', knowledge_rebuild: '重建索引', overall_evaluation: '整体评测',
+};
+
+export function EnumValue({ value, labels = enumLabels }) {
+  if (value == null || value === '') return '—';
+  return <Tooltip title={String(value)}><Box component="span">{labels[value] ?? '其他'}</Box></Tooltip>;
 }
 
 export function TextValue({ value }) {
   if (value == null || value === '') return '—';
   if (typeof value === 'boolean') return value ? '是' : '否';
-  if (typeof value !== 'object') return String(value);
+  if (typeof value !== 'object') return Object.hasOwn(enumLabels, value) ? <EnumValue value={value} /> : String(value);
   if (Array.isArray(value) && value.length === 0) return '—';
   if (Array.isArray(value) && value.every((item) => typeof item !== 'object')) return value.join('、');
   return (
@@ -166,10 +189,10 @@ export function RecordTable({ fields, resource, onRowClick = undefined }) {
   );
 }
 
-export function ResourceList({ resource, title, fields, filters, actions, sort, children }) {
+export function ResourceList({ resource, title, fields, filters, actions, sort, children, queryOptions }) {
   return (
     <List resource={resource} title={title} exporter={false} actions={actions ?? false} filters={filters}
-      sort={sort ?? { field: 'id', order: 'ASC' }} queryOptions={{ retry: false, placeholderData: undefined, onError: undefined }}
+      sort={sort ?? { field: 'id', order: 'ASC' }} queryOptions={{ retry: false, placeholderData: undefined, onError: undefined, ...queryOptions }}
       empty={false} error={false}>
       {children ?? <RecordTable resource={resource} fields={fields} />}
     </List>

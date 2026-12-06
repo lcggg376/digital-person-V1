@@ -34,6 +34,9 @@ export function createAdminDataProvider({
       if (value !== null && value !== undefined && value !== '') search.set(name, String(value));
     }
     const headers = { Accept: 'application/json' };
+    if (api === adminApi && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+      headers['X-Admin-Request'] = '1';
+    }
     let body;
     if (data instanceof FormData) {
       body = data;
@@ -84,8 +87,9 @@ export function createAdminDataProvider({
 
   async function getList(resource, { pagination, sort, filter, signal } = {}) {
     if (resource === 'conversation-source-status') return citationStatuses(filter?.anchors ?? [], signal);
-    if (resource === 'conversations') {
-      return listResult(await conversations.listConversations({
+    if (resource === 'conversations' || resource === 'conversation-turns') {
+      const read = resource === 'conversations' ? conversations.listConversations : conversations.listTurns;
+      return listResult(await read({
         page: pagination?.page ?? 1,
         perPage: pagination?.perPage ?? 20,
       }), 'data');
@@ -106,8 +110,9 @@ export function createAdminDataProvider({
 
   async function getOne(resource, { id, signal, meta }) {
     let data;
-    if (resource === 'conversations') {
-      data = await conversations.readConversation(String(id));
+    if (resource === 'conversations' || resource === 'conversation-turns') {
+      const read = resource === 'conversations' ? conversations.readConversation : conversations.readTurn;
+      data = await read(String(id));
       if (data?.error) throw errorFor(data.error.code === 'NOT_FOUND' ? 404 : 503, data.error);
     } else if (['document-content', 'document-chapters'].includes(resource)) {
       const part = resource === 'document-content' ? 'content' : 'chapters';
@@ -121,7 +126,7 @@ export function createAdminDataProvider({
 
   async function getMany(resource, { ids, signal }) {
     if (ids.length === 0) return { data: [] };
-    if (resource === 'conversations') {
+    if (resource === 'conversations' || resource === 'conversation-turns') {
       const results = await Promise.all(ids.map((id) => getOne(resource, { id, signal })));
       return { data: results.map(({ data }) => data) };
     }
@@ -141,11 +146,13 @@ export function createAdminDataProvider({
     getList(resource, { ...params, filter: { ...filter, [target]: id } })
   );
 
-  function submitJob({ type, file, document_ids, modules, model_mode }, key) {
+  function submitJob({ type, file, document_ids, modules, model_mode, tags, learning_status }, key) {
     switch (type) {
       case 'knowledge_ingestion': {
         const data = new FormData();
         data.set('file', file.rawFile ?? file);
+        if (tags?.length) data.set('tags', JSON.stringify(tags));
+        if (learning_status) data.set('learning_status', learning_status);
         return request('/jobs/ingestion', { method: 'POST', data, key });
       }
       case 'knowledge_rebuild':
@@ -199,6 +206,7 @@ export function createAdminDataProvider({
 
   return {
     request,
+    countLocalTurns: (since, until) => conversations.countTurns(since, until),
     retryIngestion: (id, key) => request(`/jobs/${segment(id)}/retry`, { method: 'POST', key }),
     retryCleanup: (id) => request(`/deletion-cleanups/${segment(id)}/retry`, { method: 'POST' }),
     stopOrganization: (id) => request(`/organization-jobs/${segment(id)}/stop`, { method: 'POST' }),

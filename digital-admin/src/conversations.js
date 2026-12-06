@@ -30,5 +30,8 @@ export function browserConversations() {
   return {
     async listConversations(params) { return (await open()).listConversations(params); },
     async readConversation(id) { return (await open()).readConversation(id); },
+    async listTurns(params) { return (await open()).listTurns(params); },
+    async readTurn(id) { return (await open()).readTurn(id); },
+    async countTurns(since, until) { return (await open()).countTurns(since, until); },
   };
 }

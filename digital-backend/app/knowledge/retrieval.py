@@ -16,7 +16,8 @@ _RRF_K = 60
 
 
 def search_hybrid(
-    repository, query, vector, scope, *, mode="hybrid", limit=12, similarity_floor=None
+    repository, query, vector, scope, *, mode="hybrid", limit=12, similarity_floor=None,
+    return_chunks=False, verify_citations=False,
 ):
     if mode not in {"vector", "keyword", "hybrid"} or not 1 <= limit <= 100:
         raise KnowledgeError("INVALID_SEARCH", "检索方式或结果数量无效", 422)
@@ -38,7 +39,10 @@ def search_hybrid(
         connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         bounds = repository._scope_bounds(connection, scope)
         positions, originals, chapter_paths, allowed = {}, {}, {}, []
+        names = {}
         for document, blocks, start, end in bounds:
+            if return_chunks:
+                names[document["id"]] = document["original_name"]
             chapters = [
                 chapter
                 for chapter in repository._chapters(blocks, document["format"])
@@ -125,7 +129,7 @@ def search_hybrid(
                 ORDER BY src.ordinal""",
             [*args, chosen],
         ).fetchall()
-        by_chunk, invalid_chunks = {}, set()
+        by_chunk, invalid_chunks, chunk_texts = {}, set(), {}
         for row in sources:
             original = originals[row["block_id"]]
             block_text, chunk_text = original["text"], row.pop("chunk_text")
@@ -147,6 +151,8 @@ def search_hybrid(
             row["chapter_path"] = chapter_paths[row["block_id"]]
             row["score"] = scores[row["id"]]
             by_chunk.setdefault(row["id"], []).append(row)
+            if return_chunks:
+                chunk_texts[row["id"]] = chunk_text
         # A short section may contain many original blocks. Keep the section's
         # retrieval rank but put its most query-relevant source first, and
         # interleave sections so one long section cannot consume all evidence.
@@ -159,21 +165,58 @@ def search_hybrid(
             )
             for row in rows:
                 row.pop("ordinal")
-        result = [
-            row
-            for batch in zip_longest(
-                *(
-                    by_chunk.get(identity, [])
-                    for identity in chosen
-                    if identity not in invalid_chunks
-                )
-            )
-            for row in batch
-            if row is not None
+        accepted = [
+            by_chunk[identity]
+            for identity in chosen
+            if identity in by_chunk and identity not in invalid_chunks
         ]
+        if return_chunks:
+            fields = (
+                "document_id", "parse_version", "block_id", "display_name", "locator", "score",
+            )
+            result = [
+                {
+                    **{key: row[key] for key in fields},
+                    "original_name": names[row["document_id"]],
+                    "chapter_path": row["chapter_path"] or row["locator"].get("heading_path", []),
+                    "chunk_id": row["id"],
+                    "text": chunk_texts[row["id"]],
+                }
+                for row, *_ in accepted
+            ]
+        else:
+            result = [row for batch in zip_longest(*accepted) for row in batch if row is not None]
     # The consistent snapshot may predate a concurrent deletion. Recheck in a
     # fresh transaction before returning any evidence to callers.
     repository.validate_scope(scope)
+    if return_chunks and verify_citations and result:
+        # Check the exact anchors against the currently published original blocks.
+        # The caller gets one explicit result per cited slice, even if the source
+        # became unavailable after ranking.
+        anchors_by_chunk = [
+            [
+                {
+                    **{
+                        key: row[key]
+                        for key in (
+                            "document_id", "parse_version", "block_id", "locator",
+                            "start_offset", "end_offset",
+                        )
+                    },
+                    "quote": row["text"],
+                }
+                for row in rows
+            ]
+            for rows in accepted
+        ]
+        with repository.transaction() as connection:
+            statuses = iter(source_statuses(
+                connection, [anchor for group in anchors_by_chunk for anchor in group]
+            ))
+        for hit, anchors in zip(result, anchors_by_chunk, strict=True):
+            hit["citations"] = [
+                {**anchor, "status": next(statuses)["status"]} for anchor in anchors
+            ]
     return result
 
 

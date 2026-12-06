@@ -33,7 +33,11 @@ class LibraryController extends ChangeNotifier {
         final value = jsonDecode(saved);
         if (value['version'] != 1) throw const FormatException('查询记录版本无法识别');
         pendingUpload = value['upload'];
-        if (pendingUpload != null) uploadName = value['uploadName'] as String?;
+        if (pendingUpload != null) {
+          uploadName = value['uploadName'] as String?;
+          _uploadTags = List<String>.from(value['uploadTags'] ?? []);
+          _uploadLearningStatus = value['uploadLearningStatus'] as String?;
+        }
         pendingDeletions.addAll(List<String>.from(value['deletions'] ?? []));
       }
     } catch (_) {
@@ -51,8 +55,12 @@ class LibraryController extends ChangeNotifier {
   Map<String, dynamic>? selected, content;
   String? pendingUpload;
   String? uploadName;
+  List<String> _uploadTags = [];
+  String? _uploadLearningStatus;
+  bool uploading = false;
   final pendingDeletions = <String>{};
   String error = '', storageError = '';
+  String? healthError, refreshError;
   int total = 0, offset = 0, cleanupTotal = 0, cleanupOffset = 0;
   bool busy = false,
       loading = false,
@@ -65,7 +73,10 @@ class LibraryController extends ChangeNotifier {
       _contentRevision = 0,
       _learningSummaryRevision = 0;
   int get maximumBytes =>
-      capabilities['limits']?['file_bytes'] ?? 20 * 1024 * 1024;
+      (capabilities['limits']?['file_bytes'] as int? ?? 5 * 1024 * 1024).clamp(
+        0,
+        5 * 1024 * 1024,
+      );
   void changed() {
     if (!_closed) notifyListeners();
   }
@@ -78,6 +89,9 @@ class LibraryController extends ChangeNotifier {
           'version': 1,
           'upload': pendingUpload,
           if (uploadName != null) 'uploadName': uploadName,
+          if (pendingUpload != null) 'uploadTags': _uploadTags,
+          if (_uploadLearningStatus != null)
+            'uploadLearningStatus': _uploadLearningStatus,
           'deletions': pendingDeletions.toList(),
         }),
       );
@@ -181,7 +195,15 @@ class LibraryController extends ChangeNotifier {
     if (!quiet) error = '';
     changed();
     try {
-      capabilities = await request('GET', 'capabilities');
+      try {
+        capabilities = await request('GET', 'capabilities');
+        healthError = null;
+      } catch (e) {
+        healthError = '$e';
+        return;
+      } finally {
+        changed();
+      }
       final list = await request(
         'GET',
         'documents',
@@ -200,8 +222,9 @@ class LibraryController extends ChangeNotifier {
       if (!quiet && documents.any((row) => row['status'] == 'ready')) {
         unawaited(refreshLearningSummaries());
       }
+      refreshError = null;
     } catch (e) {
-      error = '$e';
+      refreshError = '$e';
     } finally {
       loading = false;
       _refreshing = false;
@@ -300,62 +323,77 @@ class LibraryController extends ChangeNotifier {
     await refresh();
   }
 
-  Future<void> chooseAndUpload({bool resume = false}) async {
+  Future<SelectedDocument?> chooseDocument() async {
     try {
-      final file = await platform.pickDocument(maximumBytes);
-      if (file != null) await upload(file, resume: resume);
+      return await platform.pickDocument(maximumBytes);
     } catch (e) {
       error = '$e';
       changed();
+      return null;
     }
   }
 
-  Future<void> upload(SelectedDocument file, {bool resume = false}) => _run(
-    () async {
-      if (file.bytes.length > maximumBytes)
-        throw const LibraryException('文件超过上传大小限制', 413);
-      if (pendingUpload != null && !resume)
-        throw const LibraryException('请先查询上次上传结果，避免重复提交', 409);
-      pendingUpload ??= const Uuid().v4();
-      uploadName = file.name;
-      _savePending();
-      changed();
-      final req = http.MultipartRequest('POST', uri('documents'))
-        ..fields['requestId'] = pendingUpload!
-        ..files.add(
-          http.MultipartFile.fromBytes('file', file.bytes, filename: file.name),
-        );
-      try {
-        await _decode(
-          await client.send(req).timeout(const Duration(seconds: 120)),
-        );
-      } catch (e) {
-        if (e is LibraryException && [400, 413, 422].contains(e.status)) {
-          pendingUpload = null;
-          uploadName = null;
-          _savePending();
-          rethrow;
-        }
-        throw LibraryException('上传结果未确认，可查询结果或重试同次上传：$e', 503);
+  Future<void> chooseAndUpload({bool resume = false}) async {
+    final file = await chooseDocument();
+    if (file != null) await upload(file, resume: resume);
+  }
+
+  Future<void> upload(
+    SelectedDocument file, {
+    bool resume = false,
+    List<String> tags = const [],
+    String? learningStatus,
+  }) => _run(() async {
+    if (file.bytes.length > maximumBytes)
+      throw const LibraryException('文件超过上传大小限制', 413);
+    if (pendingUpload != null && !resume)
+      throw const LibraryException('请先查询上次上传结果，避免重复提交', 409);
+    if (pendingUpload == null) {
+      pendingUpload = const Uuid().v4();
+      _uploadTags = List.of(tags);
+      _uploadLearningStatus = learningStatus;
+    }
+    uploadName = file.name;
+    uploading = true;
+    _savePending();
+    changed();
+    final req = http.MultipartRequest('POST', uri('documents'))
+      ..fields['requestId'] = pendingUpload!
+      ..fields['tags'] = jsonEncode(_uploadTags)
+      ..files.add(
+        http.MultipartFile.fromBytes('file', file.bytes, filename: file.name),
+      );
+    if (_uploadLearningStatus case final status?) {
+      req.fields['learning_status'] = status;
+    }
+    try {
+      await _decode(
+        await client.send(req).timeout(const Duration(seconds: 120)),
+      );
+    } catch (e) {
+      if (e is LibraryException && [400, 413, 422].contains(e.status)) {
+        endUploadQuery();
+        rethrow;
       }
-      pendingUpload = null;
-      uploadName = null;
-      _savePending();
-      offset = 0;
-      await refresh();
-    },
-  ).then((_) {});
+      throw LibraryException('上传结果未确认，可查询结果或重试同次上传：$e', 503);
+    } finally {
+      uploading = false;
+    }
+    endUploadQuery();
+    offset = 0;
+    await refresh();
+  }).then((_) {});
   Future<void> queryUpload() => _run(() async {
     if (pendingUpload == null) return;
     await request('GET', 'imports/$pendingUpload');
-    pendingUpload = null;
-    uploadName = null;
-    _savePending();
+    endUploadQuery();
     await refresh();
   }).then((_) {});
   void endUploadQuery() {
     pendingUpload = null;
     uploadName = null;
+    _uploadTags = [];
+    _uploadLearningStatus = null;
     _savePending();
     changed();
   }

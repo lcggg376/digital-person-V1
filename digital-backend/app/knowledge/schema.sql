@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS documents (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     deleted_at TIMESTAMPTZ, cleanup_pending BOOLEAN NOT NULL DEFAULT FALSE, cleanup_error TEXT
 );
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS tags TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS learning_status TEXT NOT NULL DEFAULT 'not_started'
+    CHECK (learning_status IN ('not_started','in_progress','completed'));
 CREATE INDEX IF NOT EXISTS documents_list ON documents(updated_at DESC) WHERE deleted_at IS NULL;
 CREATE TABLE IF NOT EXISTS ingestion_jobs (
     id UUID PRIMARY KEY, document_id UUID NOT NULL REFERENCES documents(id),

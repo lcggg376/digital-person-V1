@@ -11,13 +11,20 @@ import {
   BackButton, Panel, ReadProblem, Readout, RecordPage, ResourceList,
   SourceButton, Status, field, statusField,
 } from './workspace.jsx';
+import { DocumentMetadataInputs } from './documentMetadata.jsx';
 
-const jobLabels = { knowledge_ingestion: '知识摄取', knowledge_rebuild: '知识重建', overall_evaluation: '整体评测' };
+const submitLabels = { knowledge_ingestion: '知识摄取', knowledge_rebuild: '知识重建', overall_evaluation: '整体评测' };
+const jobLabels = { ...submitLabels, knowledge_organization: '知识整理', memory_extraction: '记忆提炼', deletion_cleanup: '删除清理' };
+const stageLabels = {
+  queued: '排队中', starting: '正在准备', parsing: '解析文件', embedding: '生成检索向量',
+  publishing: '发布索引', ready: '索引可用', rebuilding: '重建索引', evaluation: '运行评测',
+  interrupted: '已中断', cleanup: '清理原件和索引', working: '提炼中', done: '已完成', stopped: '已停止',
+};
 const jobStatuses = {
   queued: '排队中', running: '运行中', succeeded: '成功', partially_succeeded: '部分成功', failed: '失败', cancelled: '已取消',
 };
 const choices = (labels) => Object.entries(labels).map(([id, name]) => ({ id, name }));
-export const moduleLabels = { knowledge_pipeline: '知识管线', agent: 'Agent', learning: '学习', voice: '语音', personality: '人格' };
+export const moduleLabels = { knowledge_pipeline: '知识管线', agent: '智能体', learning: '学习', voice: '语音', personality: '人格' };
 const active = (job) => job && ['queued', 'running'].includes(job.status);
 const evaluationPath = () => queryPath('/admin/jobs/create', { type: 'overall_evaluation' });
 export const evaluationAction = <SourceButton to={evaluationPath()}>发起整体评测</SourceButton>;
@@ -25,8 +32,12 @@ export const rebuildPath = () => queryPath('/admin/jobs/create', { type: 'knowle
 export const ingestionPath = queryPath('/admin/jobs/create', { type: 'knowledge_ingestion' });
 
 const jobFields = [
-  field('id', '任务号'), field('type', '类型', ({ type }) => jobLabels[type] ?? type), statusField(),
-  field('stage', '阶段', undefined, true), field('created_at', '创建时间'), field('updated_at', '最后更新时间'),
+  field('id', '任务号'), field('type', '类型', ({ type }) => <span title={type}>{jobLabels[type] ?? '其他任务'}</span>), statusField(),
+  field('stage', '阶段', ({ stage }) => stage
+    ? <span title={stage}>{stageLabels[stage] ?? jobStatuses[stage] ?? moduleLabels[stage] ?? '执行中'}</span> : '—', true),
+  ...[['created_at', '创建时间'], ['updated_at', '最后更新时间']].map(([key, label]) => (
+    field(key, label, (record) => record[key] ? new Date(record[key]).toLocaleString('zh-CN') : '—')
+  )),
 ];
 
 export function JobsList() {
@@ -36,6 +47,7 @@ export function JobsList() {
       <SelectInput key="status" source="status" label="状态" choices={choices(jobStatuses)} alwaysOn />,
     ]}
     sort={{ field: 'created_at', order: 'DESC' }}
+    queryOptions={{ refetchInterval: (query) => query.state.data?.data?.some(active) ? 2000 : false }}
     actions={<TopToolbar><SourceButton to={ingestionPath}>导入资料</SourceButton>{evaluationAction}</TopToolbar>} />;
 }
 
@@ -71,7 +83,7 @@ export function JobCreate() {
   const isRebuild = type === 'knowledge_rebuild';
   const isEvaluation = type === 'overall_evaluation';
   const defaults = isEvaluation ? { modules: Object.keys(moduleLabels), model_mode: 'controlled' } : {};
-  if (!(type in jobLabels)) return <Alert severity="error">未识别的任务类型。<SourceButton to={listPath('jobs')}>返回任务中心</SourceButton></Alert>;
+  if (!(type in submitLabels)) return <Alert severity="error">未识别的任务类型。<SourceButton to={listPath('jobs')}>返回任务中心</SourceButton></Alert>;
 
   return <Stack spacing={2}>
     <Title title={jobLabels[type]} />
@@ -91,10 +103,13 @@ export function JobCreate() {
             notify('任务已受理');
             navigate(recordPath('jobs', record.id), { replace: true, state: { trail: location.state?.trail ?? [] } });
           }}>
-          {type === 'knowledge_ingestion' && <FileInput source="file" label="本地资料" accept={accept}
-            maxSize={20 * 1024 * 1024} validate={required('请选择资料文件')}>
-            <FileField source="src" title="title" />
-          </FileInput>}
+          {type === 'knowledge_ingestion' && <>
+            <FileInput source="file" label="本地资料" accept={accept} helperText="支持 PDF、DOCX、Markdown 和 HTML，单份最多 5 MiB"
+              maxSize={5 * 1024 * 1024} validate={required('请选择资料文件')}>
+              <FileField source="src" title="title" />
+            </FileInput>
+            <DocumentMetadataInputs />
+          </>}
           {isEvaluation && <>
             <CheckboxGroupInput source="modules" label="评测模块" choices={choices(moduleLabels)}
               validate={(values) => values?.length ? undefined : '至少选择一个模块'} />
@@ -146,7 +161,8 @@ function JobItems({ job }) {
         {docId && ['succeeded', 'ready'].includes(item.status) && <SourceButton size="small" to={recordPath('documents', docId)}>查看资料</SourceButton>}
       </Stack>;
     })}
-    {total > perPage && <Pagination count={Math.ceil(total / perPage)} page={page} onChange={(_, next) => setPage(next)} />}
+    {total > perPage && <Pagination count={Math.ceil(total / perPage)} page={page} onChange={(_, next) => setPage(next)}
+      getItemAriaLabel={(type, number) => ({ first: '第一页', last: '最后一页', previous: '上一页', next: '下一页' }[type] ?? `第 ${number} 页`)} />}
     {canRetryItems && selected.length > 0 && <Button component={RouteLink} to={rebuildPath()}
       state={{ ...withCurrent(location.state, location), documentIds: selected }}>
       重建所选失败资料（{selected.length}）
@@ -182,7 +198,45 @@ function IngestionRetry({ job, canWrite }) {
   </Panel>;
 }
 
-function JobResult({ job, canWrite }) {
+function OtherRetry({ job, canWrite, refetch }) {
+  const provider = useDataProvider();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const notify = useNotify();
+  const target = job.target ?? {};
+  const supported = ['overall_evaluation', 'knowledge_organization', 'memory_extraction', 'deletion_cleanup'];
+  if (!job.can_retry || job.status !== 'failed' || !supported.includes(job.type)) return null;
+  return <Panel title="重新发起任务">
+    <ManagedForm label="重新发起" replayable={job.type !== 'deletion_cleanup'} allowPristine disabled={!canWrite}
+      send={async (_, key) => {
+        switch (job.type) {
+          case 'overall_evaluation':
+            return (await provider.create('jobs', {
+              data: { type: job.type, modules: target.modules, model_mode: target.model_mode },
+              meta: { idempotencyKey: key },
+            })).data;
+          case 'knowledge_organization':
+            return (await provider.create('organization-jobs', {
+              data: { document_id: target.document_id, chapter_id: target.chapter_id },
+              meta: { idempotencyKey: key },
+            })).data;
+          case 'memory_extraction':
+            return provider.request(`/jobs/${encodeURIComponent(job.id)}/retry-memory`, { method: 'POST', key });
+          default:
+            return provider.retryCleanup(target.document_id);
+        }
+      }}
+      accepted={(record) => {
+        notify('任务已受理');
+        if (!record?.id || record.id === job.id) refetch();
+        else navigate(recordPath('jobs', record.id), {
+          state: { ...withCurrent(location.state, location), originalJobId: job.id },
+        });
+      }} />
+  </Panel>;
+}
+
+function JobResult({ job, canWrite, refetch }) {
   const location = useLocation();
   const result = job.result ?? {};
   const counters = job.progress ?? {};
@@ -190,30 +244,37 @@ function JobResult({ job, canWrite }) {
   const docId = result.document_id;
   const originalId = job.retry_of ?? location.state?.originalJobId;
   const error = job.error;
+  const total = counters.total;
+  const finished = counters.completed ?? (Number.isInteger(counters.succeeded) && Number.isInteger(counters.failed)
+    ? counters.succeeded + counters.failed : null);
+  const determinate = Number.isInteger(finished) && Number.isInteger(total) && total > 0;
   return <>
     {error && <ActionFeedback error={{ message: error.message ?? error.reason ?? '任务未完成' }} />}
     <Panel title="执行结果">
+      {(active(job) || determinate) && <LinearProgress aria-label="任务进度"
+        variant={determinate ? 'determinate' : 'indeterminate'}
+        value={determinate ? Math.min(100, 100 * finished / total) : undefined} />}
+      {determinate && <Typography>已完成 {finished} / {total}，成功 {counters.succeeded}，失败 {counters.failed}</Typography>}
+      {Number.isInteger(counters.block_count) && <Typography>正文块 {counters.block_count}</Typography>}
+      {Number.isInteger(counters.chunk_count) && <Typography>索引片段 {counters.chunk_count}</Typography>}
       <Readout record={job} fields={[
-        field('progress', '进度'), field('target', '目标'), field('result', '结果'),
+        field('progress', '进度明细'), field('target', '任务目标'), field('result', '结果明细'),
       ]} />
-      {Number.isInteger(counters.total) && <Typography>
-        已完成 {counters.completed ?? (counters.succeeded ?? 0) + (counters.failed ?? 0)} / {counters.total}
-        {Number.isInteger(counters.succeeded) && `，成功 ${counters.succeeded}`}
-        {Number.isInteger(counters.failed) && `，失败 ${counters.failed}`}
-      </Typography>}
       {active(job) && <Typography color="text.secondary">正在更新任务状态</Typography>}
       {job.status === 'succeeded' && docId && <SourceButton to={recordPath('documents', docId)}>查看资料</SourceButton>}
       {reportId && <SourceButton to={recordPath('evaluation-reports', reportId)}>查看评测报告</SourceButton>}
       {originalId && <SourceButton to={recordPath('jobs', originalId)}>查看原失败任务</SourceButton>}
+      {job.type === 'knowledge_organization' && <SourceButton to={recordPath('organization-jobs', job.id)}>查看整理明细</SourceButton>}
     </Panel>
     {['knowledge_rebuild', 'overall_evaluation'].includes(job.type) && <JobItems key={job.id} job={job} />}
     {job.type === 'knowledge_ingestion' && job.status === 'failed' && <IngestionRetry key={job.id} job={job} canWrite={canWrite} />}
+    <OtherRetry key={job.id} job={job} canWrite={canWrite} refetch={refetch} />
   </>;
 }
 
 export function JobShow() {
   return <RecordPage resource="jobs" title="任务详情" fields={jobFields}
     queryOptions={{ refetchInterval: (query) => active(query.state.data) ? 2000 : false }}>
-    {(job, { error, isFetching }) => <JobResult job={job} canWrite={!error && !isFetching} />}
+    {(job, { error, isFetching, refetch }) => <JobResult job={job} canWrite={!error && !isFetching} refetch={refetch} />}
   </RecordPage>;
 }

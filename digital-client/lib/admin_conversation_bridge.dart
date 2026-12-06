@@ -44,6 +44,43 @@ void main() {
       }).toJS;
     }).toJS,
   );
+  bridge.setProperty(
+    'listTurns'.toJS,
+    ((_PageRequest request) {
+      return _read((repository) async {
+        final result = await repository.readHistoryTurnPage(
+          page: request.page?.toDartInt ?? 1,
+          perPage: request.perPage?.toDartInt ?? 25,
+        );
+        return {'data': result.records, 'total': result.total};
+      }).toJS;
+    }).toJS,
+  );
+  bridge.setProperty(
+    'readTurn'.toJS,
+    ((JSString id) {
+      return _read((repository) async {
+        final turn = await repository.readHistoryTurn(id.toDart);
+        if (turn == null) {
+          throw const ConversationHistoryError('NOT_FOUND', '回合不存在');
+        }
+        return turn;
+      }).toJS;
+    }).toJS,
+  );
+  bridge.setProperty(
+    'countTurns'.toJS,
+    ((JSNumber since, JSNumber until) {
+      return _read(
+        (repository) async => {
+          'total': await repository.countHistoryTurns(
+            since.toDartInt,
+            until.toDartInt,
+          ),
+        },
+      ).toJS;
+    }).toJS,
+  );
   globalContext.setProperty('xiaoqiAdminConversations'.toJS, bridge);
 }
 

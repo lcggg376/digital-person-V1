@@ -5,6 +5,13 @@ import 'package:web/web.dart' as web;
 
 import 'types.dart';
 
+const _documentColumnsKey = 'xiaoqi.knowledge.document-columns.v1';
+
+String? readDocumentColumnLayout() =>
+    web.window.localStorage.getItem(_documentColumnsKey);
+void writeDocumentColumnLayout(String value) =>
+    web.window.localStorage.setItem(_documentColumnsKey, value);
+
 LibraryPendingStorage pendingStorage() => LibraryPendingStorage(
   read: () => web.window.localStorage.getItem('xiaoqi.knowledge.pending.v1'),
   write: (value) =>

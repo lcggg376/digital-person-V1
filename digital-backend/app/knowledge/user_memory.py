@@ -185,6 +185,36 @@ class MemoryStore:
     def _table(self, table):
         return sql.Identifier(memory_schema(self.repository), table)
 
+    def _lock_user(self, connection, user_id):
+        connection.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+            [f"{memory_schema(self.repository)}:{user_id}"],
+        )
+
+    def _reset_at(self, connection):
+        return connection.execute(
+            sql.SQL("SELECT reset_at FROM {}").format(self._table("memory_activation"))
+        ).fetchone()["reset_at"]
+
+    def reset(self, connection, user_id):
+        self._lock_user(connection, user_id)
+        connection.execute(sql.SQL("""UPDATE {} SET enabled_at=clock_timestamp(),
+            reset_at=clock_timestamp()""").format(self._table("memory_activation")))
+        connection.execute(
+            sql.SQL("""UPDATE {} SET status='cancelled',claim=NULL,lease_until=NULL
+                WHERE user_id=%s AND status IN ('queued','working')""").format(
+                self._table("memory_jobs")
+            ), [user_id],
+        )
+        for name in ("pending_explicit_recalls", "memory_deliveries", "memory_inputs"):
+            connection.execute(
+                sql.SQL("DELETE FROM {} WHERE user_id=%s").format(self._table(name)), [user_id]
+            )
+        return connection.execute(
+            sql.SQL("DELETE FROM {} WHERE user_id=%s").format(self._table("memory_items")),
+            [user_id],
+        ).rowcount
+
     def capture(self, user_id, record_id, turn_id, text, *, delivered_at=None):
         if not text.strip() or _UNSAFE_TEXT.search(text):
             return False
@@ -196,6 +226,10 @@ class MemoryStore:
                 [record_id],
             ).fetchone()
             if row is None:
+                return False
+            self._lock_user(connection, user_id)
+            reset_at = self._reset_at(connection)
+            if reset_at and delivered_at < reset_at:
                 return False
             if row["status"] == "finished":
                 completion = connection.execute(
@@ -288,6 +322,7 @@ class MemoryStore:
     def stage_explicit(self, user_id, turn_id, memory_id):
         receipt = uuid5(UUID(str(turn_id)), "companion-explicit-recall")
         with self.repository.transaction() as connection:
+            self._lock_user(connection, user_id)
             connection.execute(
                 sql.SQL("""INSERT INTO {} (user_id, receipt_id, memory_id, created_at)
                     SELECT %s,%s,id,%s FROM {} WHERE id=%s AND user_id=%s
@@ -312,6 +347,7 @@ class MemoryStore:
 
     def confirm_explicit(self, user_id, receipt):
         with self.repository.transaction() as connection:
+            self._lock_user(connection, user_id)
             row = connection.execute(
                 sql.SQL(
                     "DELETE FROM {} WHERE user_id=%s AND receipt_id=%s RETURNING memory_id"
@@ -329,6 +365,7 @@ class MemoryStore:
             with self.repository.transaction() as owned:
                 return self.confirm(user_id, delivery_id, ids, connection=owned)
 
+        self._lock_user(connection, user_id)
         confirmed_at = self.clock()
         count = 0
         for identity in sorted(set(ids), key=str):
@@ -353,6 +390,7 @@ class MemoryStore:
         now = self.clock()
         jobs, inputs = self._table("memory_jobs"), self._table("memory_inputs")
         with self.repository.transaction() as connection:
+            self._lock_user(connection, LOCAL_USER)
             connection.execute(
                 sql.SQL("DELETE FROM {} WHERE created_at<%s").format(
                     self._table("pending_explicit_recalls")
@@ -380,7 +418,7 @@ class MemoryStore:
             connection.execute(
                 sql.SQL("""DELETE FROM {} AS i WHERE delivered_at<%s OR EXISTS
                     (SELECT 1 FROM {} AS j WHERE j.user_id=i.user_id AND j.record_id=i.record_id
-                     AND j.status IN ('done','failed'))""").format(inputs, jobs),
+                     AND j.status IN ('done','failed','cancelled'))""").format(inputs, jobs),
                 [now - timedelta(days=30)],
             )
             return connection.execute(
@@ -403,6 +441,7 @@ class MemoryStore:
             ).fetchone()
             if not record:
                 return {}
+            reset_at = self._reset_at(connection)
             turns = connection.execute(
                 sql.SQL("""SELECT turn_id,expression FROM {} WHERE user_id=%s AND record_id=%s
                     AND delivered_at<=%s ORDER BY delivered_at DESC,turn_id LIMIT 48""").format(
@@ -412,6 +451,8 @@ class MemoryStore:
             ).fetchall()
         sources = {}
         for answer in record["state"]["assessment"]["results"].values():
+            if reset_at and datetime.fromisoformat(answer["graded_at"]) < reset_at:
+                continue
             if answer.get("answer") and answer.get("submission_operation_id"):
                 sources[f"answer:{answer['submission_operation_id']}"] = answer["answer"]
         sources.update({f"turn:{turn['turn_id']}": turn["expression"] for turn in turns})
@@ -422,6 +463,7 @@ class MemoryStore:
         jobs = self._table("memory_jobs")
         status = ("failed" if job["attempts"] >= 3 else "queued") if failed else "done"
         with self.repository.transaction() as connection:
+            self._lock_user(connection, job["user_id"])
             accepted = connection.execute(
                 sql.SQL("""UPDATE {} SET status=%s,claim=NULL,lease_until=NULL,ready_at=%s
                     WHERE user_id=%s AND record_id=%s AND status='working' AND claim=%s
@@ -437,13 +479,8 @@ class MemoryStore:
             ).fetchone()
             if not accepted:
                 return False
-            if memories:
-                connection.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
-                    [f"{memory_schema(self.repository)}:{job['user_id']}"],
-                )
-                for item in memories[:5]:
-                    self._publish(connection, job, item, now)
+            for item in memories[:5]:
+                self._publish(connection, job, item, now)
             if status != "queued":
                 connection.execute(
                     sql.SQL("DELETE FROM {} WHERE user_id=%s AND record_id=%s").format(

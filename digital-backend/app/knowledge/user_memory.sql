@@ -3,6 +3,7 @@ CREATE TABLE IF NOT EXISTS memory_activation (
     enabled_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
 INSERT INTO memory_activation(singleton) VALUES (TRUE) ON CONFLICT DO NOTHING;
+ALTER TABLE memory_activation ADD COLUMN IF NOT EXISTS reset_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS memory_inputs (
     user_id TEXT NOT NULL,
@@ -17,13 +18,22 @@ CREATE TABLE IF NOT EXISTS memory_jobs (
     user_id TEXT NOT NULL,
     record_id UUID NOT NULL,
     completed_at TIMESTAMPTZ NOT NULL,
-    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','working','done','failed')),
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','working','done','failed','cancelled')),
     attempts SMALLINT NOT NULL DEFAULT 0,
     claim UUID,
     lease_until TIMESTAMPTZ,
     ready_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (user_id,record_id)
 );
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_jobs'::regclass
+        AND conname = 'memory_jobs_status_check' AND pg_get_constraintdef(oid) NOT LIKE '%cancelled%') THEN
+        ALTER TABLE memory_jobs DROP CONSTRAINT memory_jobs_status_check;
+        ALTER TABLE memory_jobs ADD CONSTRAINT memory_jobs_status_check
+            CHECK (status IN ('queued','working','done','failed','cancelled'));
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS memory_jobs_ready ON memory_jobs(ready_at)
     WHERE status IN ('queued','working');
 

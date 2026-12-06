@@ -18,11 +18,15 @@ class LibraryUploadTarget extends StatefulWidget {
     super.key,
     required this.library,
     required this.enabled,
+    required this.onPick,
+    required this.onSelected,
     required this.child,
   });
 
   final LibraryController library;
   final bool enabled;
+  final VoidCallback onPick;
+  final Future<void> Function(SelectedDocument) onSelected;
   final Widget child;
 
   @override
@@ -57,7 +61,7 @@ class _LibraryUploadTargetState extends State<LibraryUploadTarget> {
         try {
           final selected = await file;
           if (mounted && identical(library, widget.library))
-            await library.upload(selected);
+            await widget.onSelected(selected);
         } catch (error) {
           if (mounted && identical(library, widget.library)) {
             library.error = '$error';
@@ -87,7 +91,7 @@ class _LibraryUploadTargetState extends State<LibraryUploadTarget> {
         child: InkWell(
           excludeFromSemantics: true,
           borderRadius: BorderRadius.circular(12),
-          onTap: widget.enabled ? widget.library.chooseAndUpload : null,
+          onTap: widget.enabled ? widget.onPick : null,
           child: widget.child,
         ),
       ),

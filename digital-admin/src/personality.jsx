@@ -1,8 +1,8 @@
 import { useRef, useState } from 'react';
-import { Alert, Button, Stack, Typography } from '@mui/material';
-import { BooleanInput, CheckboxGroupInput, FormDataConsumer, SelectInput, TextInput, required, useDataProvider, useNotify } from 'react-admin';
+import { Alert, Box, Button, Stack, Tab, Tabs, Typography } from '@mui/material';
+import { BooleanInput, CheckboxGroupInput, Confirm, FormDataConsumer, SelectInput, TextInput, required, useDataProvider, useGetOne, useNotify } from 'react-admin';
 import { ManagedForm } from './forms.jsx';
-import { Panel, Readout, RecordPage, SourceButton, field } from './workspace.jsx';
+import { Panel, ReadProblem, Readout, RecordPage, SourceButton, field } from './workspace.jsx';
 import { listPath } from './routes.js';
 
 const categories = { identity: '身份与来历', speech: '说话方式', boundary: '表达边界', learning: '学习陪伴' };
@@ -78,10 +78,75 @@ function PersonalityEntries({ snapshot, refetch, stale }) {
   </Panel>;
 }
 
+function Preview({ version }) {
+  const [expanded, setExpanded] = useState(false);
+  const [mode, setMode] = useState('teaching');
+  const query = useGetOne('personality-preview', { id: 'current', meta: { version } }, {
+    enabled: expanded, retry: false,
+  });
+  return <Panel title="注入预览">
+    <Button onClick={() => setExpanded(!expanded)}>{expanded ? '收起预览' : '查看注入后的提示词'}</Button>
+    {expanded && <>
+      <Tabs value={mode} onChange={(_, value) => setMode(value)} aria-label="人格注入场景">
+        <Tab value="teaching" label="教学（自学追问）" />
+        <Tab value="chat" label="闲聊" />
+      </Tabs>
+      {query.isPending && <Typography role="status">正在读取预览</Typography>}
+      {query.error && <ReadProblem error={query.error} onRetry={query.refetch} />}
+      {query.data && <Box component="pre" lang="zh-CN" sx={{ m: 0, p: 2, bgcolor: 'action.hover',
+        borderRadius: 2, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 360, overflow: 'auto' }}>
+        {query.data[mode]}
+      </Box>}
+    </>}
+  </Panel>;
+}
+
+function PersonalityReset({ version, stale, reload }) {
+  const provider = useDataProvider();
+  const notify = useNotify();
+  const [step, setStep] = useState(0);
+  const [expected, setExpected] = useState(version);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const pending = useRef(false);
+  const reset = async () => {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      await provider.request('/personality/current/reset', { method: 'POST', data: { confirmed: true, version: expected } });
+      notify('已恢复默认人格');
+    } catch (failure) {
+      setError(failure);
+    } finally {
+      setStep(0);
+      await reload();
+      pending.current = false;
+      setBusy(false);
+    }
+  };
+  return <Stack spacing={1}>
+    <Button color="warning" sx={{ alignSelf: 'flex-start' }} disabled={stale || busy} onClick={() => {
+      setExpected(version); setError(null); setStep(1);
+    }}>重置人格</Button>
+    {error && <Alert severity="error">{error.message}</Alert>}
+    <Confirm isOpen={step !== 0} loading={busy}
+      title={step === 1 ? '恢复默认人格？' : '再次确认重置人格'}
+      content={step === 1 ? '将恢复初始设定并移除当前自定义条目。' : '确认后，新的回合将使用默认人格。'}
+      confirm={step === 1 ? '继续确认' : '确认恢复默认'} cancel="取消" confirmColor="warning"
+      onConfirm={step === 1 ? () => setStep(2) : reset} onClose={() => { if (!busy) setStep(0); }} />
+  </Stack>;
+}
+
 export function PersonalityShow() {
   return <RecordPage resource="personality" id="current" fallback="/admin/" title="人格设定"
     fields={[field('name', '角色'), field('version', '当前版本')]}
     actions={() => <SourceButton to={listPath('companion-assets')}>查看角色资源</SourceButton>}>
-    {(snapshot, query) => <PersonalityEntries snapshot={snapshot} refetch={query.refetch} stale={Boolean(query.error) || query.isFetching} />}
+    {(snapshot, query) => <>
+      <Preview version={snapshot.version} />
+      <PersonalityEntries snapshot={snapshot} refetch={query.refetch} stale={Boolean(query.error) || query.isFetching} />
+      <PersonalityReset version={snapshot.version} reload={query.refetch} stale={Boolean(query.error) || query.isFetching} />
+    </>}
   </RecordPage>;
 }

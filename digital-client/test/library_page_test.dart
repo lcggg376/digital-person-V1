@@ -59,7 +59,7 @@ void main() {
         expect(find.text('处理状态'), findsNothing);
         expect(find.text('DOCX · 未分类'), findsOneWidget);
       }
-      expect(find.text('可使用'), findsOneWidget);
+      expect(find.text('就绪'), findsOneWidget);
       expect(find.byType(TextField), wide ? findsOneWidget : findsNothing);
       expect(document.dy, greaterThan(import.dy));
       expect(find.text('导入资料'), findsOneWidget);
@@ -75,6 +75,57 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('desktop columns resize in sync and long filenames wrap', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 960);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final filename = '${List.filled(12, '很长的资料文件名称').join()}.md';
+    final controller = LibraryController(api: 'http://local')
+      ..documents = [
+        {
+          'id': 'long-file',
+          'display_name': filename,
+          'format': 'markdown',
+          'status': 'ready',
+        },
+      ]
+      ..total = 1;
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: LibraryPane(controller: controller, onClose: () {}),
+        ),
+      ),
+    );
+
+    final title = find.text(filename);
+    final header = find.text('格式');
+    final cell = find.text('MARKDOWN');
+    final divider = find.bySemanticsLabel('调整资料名称与格式列宽');
+    final before = tester.getTopLeft(header).dx;
+    expect(tester.getSize(title).height, greaterThan(36));
+    expect(tester.getTopLeft(cell).dx, closeTo(before, 1));
+
+    await tester.drag(divider, const Offset(-100, 0));
+    await tester.pumpAndSettle();
+    final after = tester.getTopLeft(header).dx;
+    expect(after, lessThan(before - 50));
+    expect(tester.getTopLeft(cell).dx, closeTo(after, 1));
+    expect(tester.getSize(title).height, greaterThan(36));
+
+    await tester.tap(divider);
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tap(divider);
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(header).dx, closeTo(before, 1));
+    expect(tester.getTopLeft(cell).dx, closeTo(before, 1));
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('opening the library from learning results shows progress', (
     tester,
@@ -270,6 +321,9 @@ void main() {
       final asked = <Map<String, dynamic>>[];
       final studied = <(String, String)>[];
       final client = MockClient((request) async {
+        if (request.url.path.endsWith('/reindex')) {
+          return http.Response('{"job":null}', 200);
+        }
         if (request.url.path.endsWith('/chapters')) {
           return http.Response(
             jsonEncode({
@@ -357,7 +411,7 @@ void main() {
           request.url.path.endsWith('/capabilities')
               ? {
                   'limits': {
-                    'file_bytes': 20 * 1024 * 1024,
+                    'file_bytes': 5 * 1024 * 1024,
                     'pdf_pages': 123,
                     'unpacked_bytes': 48 * 1024 * 1024,
                     'characters': 321000,
@@ -389,6 +443,7 @@ void main() {
     await tester.tap(find.text('查看导入限制'));
     await tester.pumpAndSettle();
 
+    expect(find.text('单文件大小：5 MiB'), findsOneWidget);
     expect(find.text('PDF 页数：123 页'), findsOneWidget);
     expect(find.text('DOCX 总解包量：48 MiB'), findsOneWidget);
     expect(find.text('正文长度：321000 字符'), findsOneWidget);
@@ -429,6 +484,9 @@ void main() {
                 storage: LibraryPendingStorage(read: () => null, write: (_) {}),
                 client: MockClient((req) async {
                   if (req.method == 'DELETE') deletes++;
+                  if (req.url.path.endsWith('/reindex')) {
+                    return http.Response('{"job":null}', 200);
+                  }
                   if (req.url.path.endsWith('/content'))
                     return http.Response(
                       jsonEncode({

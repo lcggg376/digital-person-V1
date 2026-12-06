@@ -42,6 +42,7 @@ test('ingestion submits the file with its request key and returns the accepted t
 
   expect(submission.path).toBe('/api/v1/admin/jobs/ingestion');
   expect(submission.headers['Idempotency-Key']).toBe('same-upload-key');
+  expect(submission.headers['X-Admin-Request']).toBe('1');
   expect(submission.headers['Content-Type']).toBeUndefined();
   expect(submission.body.get('file').name).toBe('guide.md');
   expect(result).toEqual({ data: task });

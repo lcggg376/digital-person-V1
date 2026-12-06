@@ -4,6 +4,7 @@ export const resources = new Set([
   'learning-progress', 'learning-records', 'personality', 'companion-assets',
   'memories', 'memory-jobs', 'mood', 'runtime-health', 'runtime-turns',
   'audit-events', 'evaluation-reports', 'backups',
+  'conversation-turns', 'questions', 'learning-plans', 'search-debug', 'external-materials',
 ]);
 
 export const listPath = (resource) => `/admin/${resource}`;

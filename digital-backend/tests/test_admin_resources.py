@@ -26,6 +26,7 @@ from app.personality import PersonalityStore
 repository = repository_fixture
 
 ORIGIN = "http://127.0.0.1:8000"
+ADMIN_HEADERS = {"Origin": ORIGIN, "X-Admin-Request": "1"}
 ADMIN = "/api/v1/admin"
 KNOWLEDGE = "/api/v1/knowledge"
 LEARNING = "/api/v1/learning"
@@ -36,7 +37,7 @@ def _client(repository, tmp_path, **settings):
     app = create_app(Settings(_env_file=None, **settings))
     app.state.knowledge_service = KnowledgeService(repository, KnowledgeFiles(tmp_path))
     app.state.personality_store = PersonalityStore(tmp_path / "personality.sqlite3")
-    return TestClient(app, base_url=ORIGIN, headers={"Origin": ORIGIN})
+    return TestClient(app, base_url=ORIGIN, headers=ADMIN_HEADERS)
 
 
 def _upload(client, name):
@@ -253,7 +254,7 @@ def test_cleanup_views_agree_on_existing_waiting_and_failed_records(repository, 
 
 def test_companion_assets_support_read_only_reference_queries():
     app = create_app(Settings(_env_file=None))
-    with TestClient(app, base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
+    with TestClient(app, base_url=ORIGIN, headers=ADMIN_HEADERS) as client:
         target = f"{ADMIN}/companion-assets"
         items = client.get(target, params={"kind": "daily_material"}).json()["items"]
         assert items
@@ -486,14 +487,63 @@ def test_mood_projects_the_same_current_state_and_disables_cache():
 
     app = create_app(Settings(_env_file=None))
     app.state.companion_turns.current = current
-    with TestClient(app, base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
+    app.state.companion_turns.store = None
+    with TestClient(app, base_url=ORIGIN, headers=ADMIN_HEADERS) as client:
         target = f"{ADMIN}/mood/current"
         response = client.get(target)
         mood = {"comfort": -0.2, "energy": 0.7}
         assert response.headers["cache-control"] == "no-store"
-        assert response.json() == {"id": "current", **mood}
+        assert response.json() == {"id": "current", **mood, "events": []}
         assert client.get("/api/v1/companion/mood").json() == mood
         assert client.patch(target, json={"comfort": 1}).status_code == 405
+
+
+def test_personality_preview_tracks_saved_entry_and_confirmed_reset(repository, tmp_path):
+    with _client(repository, tmp_path) as client:
+        path = f"{ADMIN}/personality/current"
+        old = client.get(path).json()
+        entry = next(entry for entry in old["entries"] if entry["category"] == "speech")
+        marker = "先提示一个可核对的简单例子。"
+        updated = client.put(path, json={
+            "id": entry["id"], "body": marker, "version": old["version"],
+            "category": "speech", "enabled": True,
+        })
+        assert updated.status_code == 200
+        preview = client.get(f"{ADMIN}/personality-preview/current").json()
+        assert marker in preview["chat"] and marker in preview["teaching"]
+        assert preview["version"] == updated.json()["version"]
+        assert client.post(path + "/reset", json={"version": preview["version"]}).status_code == 422
+        assert client.post(path + "/reset", json={"confirmed": True,
+                           "version": old["version"]}).status_code == 409
+        reset = client.post(
+            path + "/reset", json={"confirmed": True, "version": preview["version"]}
+        )
+        assert reset.status_code == 200
+        assert marker not in client.get(f"{ADMIN}/personality-preview/current").json()["chat"]
+        audit = client.get(f"{ADMIN}/audit-events", params={"action": "personality.reset"}).json()
+        assert {event["status"] for event in audit["items"]} == {"failed", "unknown", "succeeded"}
+
+
+def test_memory_reset_is_confirmed_audited_and_idempotent(repository, tmp_path):
+    identity = uuid4()
+    schema = sql.Identifier(memory_schema(repository))
+    with repository.transaction() as connection:
+        connection.execute(sql.SQL("""INSERT INTO {}.memory_items
+            (id,user_id,record_id,source_id,kind,body,summarized,scope,preference_key,
+            fingerprint,search_terms,recorded_at,anchor_at)
+            VALUES (%s,%s,%s,'source','quote','先画图',FALSE,'','',
+            'reset-fixture',''::tsvector,clock_timestamp(),clock_timestamp())""").format(schema),
+            [identity, LOCAL_USER, uuid4()])
+    with _client(repository, tmp_path) as client:
+        target = f"{ADMIN}/memories/reset"
+        headers = {"Idempotency-Key": str(uuid4())}
+        assert client.post(target, json={}, headers=headers).status_code == 422
+        first = client.post(target, json={"confirmed": True}, headers=headers)
+        assert first.json()["removed"] == 1
+        assert client.post(target, json={"confirmed": True}, headers=headers).json() == first.json()
+        assert client.get(f"{ADMIN}/memories/{identity}").status_code == 404
+        audit = client.get(f"{ADMIN}/audit-events", params={"action": "memory.reset"}).json()
+        assert audit["total"] == 1 and audit["items"][0]["status"] == "succeeded"
 
 
 def test_health_distinguishes_configuration_worker_and_observed_failure(

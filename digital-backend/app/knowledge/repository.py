@@ -20,6 +20,8 @@ CLEANUP_WAITING_FOR_INGESTION = "已移出资料库，等待旧处理任务停�
 _RECORD_STAGE_DURATION = """stage_ms=stage_ms || CASE WHEN stage_started_at IS NULL
     THEN '{}'::jsonb ELSE jsonb_build_object(stage, GREATEST(0,
     (EXTRACT(EPOCH FROM (clock_timestamp()-stage_started_at))*1000)::bigint)) END"""
+_ACTIVE_CHUNK_COUNT = """(SELECT count(*) FROM document_chunks c
+    WHERE c.document_id=d.id AND c.parse_version=d.active_parse_version) AS chunk_count"""
 
 
 class KnowledgeError(DemoError):
@@ -31,6 +33,17 @@ class MetadataValidationError(KnowledgeError):
     def __init__(self, message, field=None):
         super().__init__("INVALID_METADATA", message, 422)
         self.field = field
+
+
+def clean_tags(values):
+    if not isinstance(values, list) or any(
+        not isinstance(tag, str) or len(tag.strip()) > 40 or "\x00" in tag for tag in values
+    ):
+        raise MetadataValidationError("标签应为不超过 40 字的文本", "tags")
+    tags = list(dict.fromkeys(tag.strip() for tag in values if tag.strip()))
+    if len(tags) > 10:
+        raise MetadataValidationError("最多填写 10 个标签", "tags")
+    return tags
 
 
 def project_connection() -> dict:
@@ -136,16 +149,42 @@ class KnowledgeRepository:
         )
 
     def import_document(
-        self, request_id: UUID, name: str, format: str, size: int, digest: str, *, commit_file=None
+        self,
+        request_id: UUID,
+        name: str,
+        format: str,
+        size: int,
+        digest: str,
+        *,
+        commit_file=None,
+        tags=None,
+        learning_status="not_started",
     ):
         with self.transaction() as connection:
             return self.import_document_in(
-                connection, request_id, name, format, size, digest, commit_file=commit_file
+                connection,
+                request_id,
+                name,
+                format,
+                size,
+                digest,
+                commit_file=commit_file,
+                tags=tags,
+                learning_status=learning_status,
             )
 
     def import_document_in(
-        self, connection, request_id: UUID, name: str, format: str, size: int, digest: str, *,
+        self,
+        connection,
+        request_id: UUID,
+        name: str,
+        format: str,
+        size: int,
+        digest: str,
+        *,
         commit_file=None,
+        tags=None,
+        learning_status="not_started",
     ):
         if not name.strip() or len(name) > 255 or format not in ("pdf", "docx", "markdown", "html"):
             raise KnowledgeError("INVALID_FILE", "文件名称或格式无效", 400)
@@ -168,9 +207,10 @@ class KnowledgeRepository:
             return self._import_result(connection, existing)
         document_id, job_id = uuid4(), uuid4()
         connection.execute(
-            """INSERT INTO documents(id,original_name,display_name,format,file_size,sha256)
-               VALUES(%s,%s,%s,%s,%s,%s)""",
-            [document_id, name, name, format, size, digest],
+            """INSERT INTO documents
+               (id,original_name,display_name,format,file_size,sha256,tags,learning_status)
+               VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
+            [document_id, name, name, format, size, digest, tags or [], learning_status],
         )
         connection.execute(
             """INSERT INTO ingestion_jobs(id,document_id,generation,attempt,status)
@@ -210,8 +250,11 @@ class KnowledgeRepository:
             return self._import_result(connection, record)
 
     @staticmethod
-    def _document(connection, document_id, *, lock=False, include_deleted=False):
-        query = "SELECT * FROM documents WHERE id=%s"
+    def _document(
+        connection, document_id, *, lock=False, include_deleted=False, count_chunks=False,
+    ):
+        fields = f"d.*,{_ACTIVE_CHUNK_COUNT}" if count_chunks else "d.*"
+        query = f"SELECT {fields} FROM documents d WHERE d.id=%s"
         if not include_deleted:
             query += " AND deleted_at IS NULL"
         if lock:
@@ -223,7 +266,7 @@ class KnowledgeRepository:
 
     def get_document(self, document_id: UUID):
         with self.transaction() as connection:
-            row = self._document(connection, document_id)
+            row = self._document(connection, document_id, count_chunks=True)
             job = connection.execute(
                 "SELECT id,stage FROM ingestion_jobs WHERE document_id=%s AND generation=%s",
                 [document_id, row["generation"]],
@@ -249,7 +292,7 @@ class KnowledgeRepository:
                 f"SELECT count(*) AS count FROM documents WHERE {where}", values
             ).fetchone()["count"]
             rows = connection.execute(
-                f"SELECT * FROM documents WHERE {where} "
+                f"SELECT d.*,{_ACTIVE_CHUNK_COUNT} FROM documents d WHERE {where} "
                 f"ORDER BY created_at DESC,id LIMIT %s OFFSET %s",
                 [*values, limit, offset],
             ).fetchall()
@@ -261,10 +304,20 @@ class KnowledgeRepository:
             }
 
     def update_metadata(self, document_id: UUID, changes: dict, *, record_change=None):
-        if not changes or set(changes) - {"display_name", "subject", "course", "topic"}:
-            raise MetadataValidationError("名称或分类字段无效")
+        if not changes or set(changes) - {
+            "display_name", "subject", "course", "topic", "tags", "learning_status",
+        }:
+            raise MetadataValidationError("资料信息字段无效")
         cleaned = {}
         for key, value in changes.items():
+            if key == "tags":
+                cleaned[key] = clean_tags(value)
+                continue
+            if key == "learning_status":
+                if value not in ("not_started", "in_progress", "completed"):
+                    raise MetadataValidationError("学习状态无效", key)
+                cleaned[key] = value
+                continue
             if not isinstance(value, str) or len(value.strip()) > (
                 255 if key == "display_name" else 100
             ):
@@ -814,6 +867,17 @@ class KnowledgeRepository:
         with self.transaction() as connection:
             bounds = self._scope_bounds(connection, scope)
             return {"valid": True, "documents": [self.public(item[0]) for item in bounds]}
+
+    def ready_scope(self):
+        with self.transaction() as connection:
+            documents = connection.execute(
+                """SELECT id AS document_id, active_parse_version AS parse_version
+                   FROM documents WHERE status='ready' AND deleted_at IS NULL
+                   AND active_parse_version IS NOT NULL ORDER BY id LIMIT 1001"""
+            ).fetchall()
+        if len(documents) > 1000:
+            raise KnowledgeError("SCOPE_INVALID", "可检索资料超过 1000 份，请缩小检索范围", 422)
+        return {"documents": documents}
 
     def search_hybrid(self, query, vector, scope, *, mode="hybrid", limit=12):
         from app.knowledge.retrieval import search_hybrid

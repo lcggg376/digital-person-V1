@@ -1,12 +1,12 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Alert, Button, Stack, Typography } from '@mui/material';
-import { SelectInput, TextInput, Title, TopToolbar, useDataProvider, useGetList, useGetOne, useNotify } from 'react-admin';
+import { Confirm, SelectInput, TextInput, Title, TopToolbar, useDataProvider, useGetList, useGetOne, useNotify, useRefresh } from 'react-admin';
 import { ActionFeedback, writeResultUnknown } from './forms.jsx';
 import { evaluationAction, moduleLabels } from './jobs.jsx';
 import { anchorKey, listPath, listWithFilter, recordPath, sourceAnchor } from './routes.js';
 import {
-  Panel, ReadProblem, Readout, RecordPage, ResourceList, SourceButton, SourceReference, Status,
-  TextValue, field, statusField,
+  EnumValue, Panel, ReadProblem, Readout, RecordPage, ResourceList, SourceButton, SourceReference, Status,
+  TextValue, field, statusField, statusLabels,
 } from './workspace.jsx';
 
 export function Dashboard() {
@@ -77,6 +77,22 @@ function ConversationMessages({ record }) {
 export const ConversationShow = () => <RecordPage resource="conversations" title="会话详情" fields={conversationFields}
   actions={(record) => record.learning_record_id && <SourceButton to={recordPath('learning-records', record.learning_record_id)}>查看学习记录</SourceButton>}>
   {(record) => <ConversationMessages record={record} />}
+</RecordPage>;
+
+const turnFields = [
+  field('conversation_title', '所属会话', undefined, true), field('source', '输入方式', undefined, true),
+  { ...statusField(), disableSort: true },
+  field('createdAt', '回合时间', ({ createdAt }) => createdAt ? new Date(createdAt).toLocaleString('zh-CN') : '—', true),
+];
+
+export const ConversationTurnsList = () => <ResourceList resource="conversation-turns" title="会话记录" fields={[
+  turnFields[0], field('userText', '用户输入', ({ userText }) => <Typography noWrap sx={{ maxWidth: 380 }}>{userText}</Typography>, true),
+  ...turnFields.slice(1),
+]} actions={<TopToolbar><SourceButton to={listPath('conversations')}>按会话查看</SourceButton></TopToolbar>} />;
+
+export const ConversationTurnShow = () => <RecordPage resource="conversation-turns" title="回合详情" fields={turnFields}
+  actions={(record) => <SourceButton to={recordPath('conversations', record.conversationId)}>查看完整会话</SourceButton>}>
+  {(record) => <ConversationMessages record={{ ...record, turns: [record] }} />}
 </RecordPage>;
 
 const progressFields = [field('document_name', '资料'), field('phase', '学习环节', undefined, true), field('graded_count', '已评阅题数', undefined, true),
@@ -182,8 +198,54 @@ export const HealthShow = () => <RecordPage resource="runtime-health" id="curren
   </Panel>}
 </RecordPage>;
 
-export const MoodShow = () => <RecordPage resource="mood" id="current" title="小七心情" fields={[field('comfort', '舒适度'), field('energy', '劲头')]}
-  fallback={listPath('memories')} />;
+export const MoodShow = () => <RecordPage resource="mood" id="current" title="心情" fields={[field('comfort', '舒服度'), field('energy', '精力')]}
+  fallback="/admin/">
+  {(record) => <Panel title="最近情绪事件">
+    {!record.events?.length && <Typography color="text.secondary">暂无带时间的情绪事件</Typography>}
+    {record.events?.map((event) => <Readout key={event.id} record={event} fields={[
+      field('delivered_at', '记录时间'), field('comfort', '舒服度'), field('energy', '精力'),
+    ]} />)}
+  </Panel>}
+</RecordPage>;
+
+function MemoryReset() {
+  const provider = useDataProvider();
+  const notify = useNotify();
+  const refresh = useRefresh();
+  const key = useRef();
+  const pending = useRef(false);
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const reset = async () => {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      key.current ??= crypto.randomUUID();
+      const result = await provider.request('/memories/reset', { method: 'POST', key: key.current, data: { confirmed: true } });
+      key.current = undefined;
+      setOpen(false);
+      notify(`已重置长期记忆，清除 ${result.removed} 条`);
+      refresh();
+    } catch (failure) {
+      setError(failure);
+      setOpen(false);
+      if (!writeResultUnknown(failure)) key.current = undefined;
+    } finally {
+      pending.current = false;
+      setBusy(false);
+    }
+  };
+  return <Stack alignItems="flex-end" spacing={1}>
+    <Button color="warning" onClick={() => setOpen(true)} disabled={busy}>{key.current ? '核对重置结果' : '重置长期记忆'}</Button>
+    {error && <Alert severity="error">{writeResultUnknown(error) ? '重置结果待确认，可核对原请求。' : error.message}</Alert>}
+    <Confirm isOpen={open} loading={busy} title="重置长期记忆？" confirm="确认重置" cancel="取消"
+      content="清除当前长期记忆，取消未完成的记忆提炼。已有学习记录和心情保留。"
+      confirmColor="warning" onConfirm={reset} onClose={() => { if (!busy) setOpen(false); }} />
+  </Stack>;
+}
 
 const reportFields = [field('name', '报告'), field('job_id', '任务号'), field('source', '来源', ({ source }) => source === 'legacy' ? '既有报告' : '后台评测'), field('created_at', '生成时间')];
 export const ReportsList = () => <ResourceList resource="evaluation-reports" title="评测报告" fields={reportFields}
@@ -226,16 +288,34 @@ export const ReportShow = () => <RecordPage resource="evaluation-reports" title=
   }}
 </RecordPage>;
 
+const auditActions = {
+  'document.update': '编辑资料', 'document.delete': '删除资料', 'deletion.cleanup': '清理已删除资料',
+  'cleanup.retry': '重试删除清理', 'learning-topic.create': '新建学习主题', 'learning-topic.update': '编辑学习主题',
+  'organization.submit': '提交知识整理', 'organization.stop': '停止知识整理', 'organization.review': '审核整理建议',
+  'ingestion.submit': '提交资料入库', 'ingestion.retry': '重试资料入库', 'rebuild.submit': '重建资料索引',
+  'evaluation.submit': '提交评测', 'memory_extract.retry': '重试记忆提炼', 'memory.reset': '重置长期记忆',
+  'personality.update': '更新人格', 'personality.reset': '重置人格',
+  'learning-plan.generate': '生成计划草案', 'learning-plan.save': '保存学习计划', 'health.probe': '运行深度探针',
+};
+const auditObjects = {
+  documents: '资料', job: '后台任务', 'learning-topics': '学习主题', 'deletion-cleanups': '删除清理',
+  'organization-jobs': '知识整理任务', 'organization-suggestions': '整理建议', personality: '人格',
+  memory: '长期记忆', 'learning-plans': '学习计划', health: '项目健康',
+};
+
 export const simpleResources = {
   'companion-assets': { title: '角色资源', fields: [field('name', '资源'), field('kind', '类型'), field('path', '位置', undefined, true)] },
-  memories: { title: '长期记忆', fields: [field('body', '记忆', ({ body }) => <Typography noWrap sx={{ maxWidth: 420 }}>{body}</Typography>, true), field('kind', '类型'), field('recorded_at', '保存时间')],
+  memories: { title: '长期记忆', actions: <TopToolbar><MemoryReset /></TopToolbar>, fields: [field('body', '记忆', ({ body }) => <Typography noWrap sx={{ maxWidth: 420 }}>{body}</Typography>, true), field('kind', '类型'), field('recorded_at', '保存时间')],
     detail: [field('body', '记忆正文'), field('record_id', '来源记录'), field('source_id', '来源标识'), field('source_available', '来源可用'), field('deliveries', '回忆记录')] },
   'memory-jobs': { title: '记忆提炼', fields: [field('record_id', '学习记录'), statusField(), field('attempts', '尝试次数'), field('completed_at', '学习完成时间')],
     detail: [field('ready_at', '可执行时间'), field('source_available', '来源可用')] },
   'runtime-turns': { title: '回合诊断', fields: [field('id', '回合 ID'), field('mode', '模式'), statusField(), field('elapsed_ms', '耗时（毫秒）')],
     detail: [field('started_at', '开始时间'), field('steps', '阶段'), field('model_calls', '模型调用'), field('tool_calls', '工具调用'),
       field('input_tokens', '输入 Token'), field('output_tokens', '输出 Token'), field('usage_calls', '已采集用量调用数')] },
-  'audit-events': { title: '审计日志', fields: [field('created_at', '时间'), field('actor', '操作人', () => '本机用户', true), field('action', '操作'), field('object_type', '对象类型'), field('object_id', '对象 ID'), statusField('status', '结果'), field('task_id', '任务号')],
+  'audit-events': { title: '审计日志', fields: [field('created_at', '时间'), field('actor', '操作人', () => '本机用户', true),
+    field('action', '操作', ({ action }) => <EnumValue value={action} labels={auditActions} />),
+    field('object_type', '对象类型', ({ object_type: type }) => <EnumValue value={type} labels={auditObjects} />),
+    field('object_id', '对象标识'), statusField('status', '结果'), field('task_id', '任务号')],
     filters: [['object_id', '对象 ID'], ['action', '操作'], ['status', '结果'], ['task_id', '任务号']],
     detail: [field('request_id', '请求标识'), field('changed_fields', '变更字段'), field('fields', '明细')] },
   backups: { title: '备份状态', fields: [field('id', '备份'), field('created_at', '时间'), field('file_count', '文件数')],
@@ -255,13 +335,21 @@ function AuditLinks({ record }) {
     {record.task_id && <SourceButton to={recordPath(type === 'organization-jobs' ? type : 'jobs', record.task_id)}>查看任务</SourceButton>}
     {record.object_id && target && <SourceButton to={recordPath(target, record.object_id)}>查看操作对象</SourceButton>}
     {type === 'personality' && <SourceButton to="/admin/personality/current">查看人格设定</SourceButton>}
+    {type === 'memory' && <SourceButton to={listPath('memories')}>查看长期记忆</SourceButton>}
+    {type === 'health' && <SourceButton to="/admin/runtime-health/current/show">查看项目健康</SourceButton>}
+    {type === 'learning-plans' && <SourceButton to={listPath('learning-plans')}>查看学习计划</SourceButton>}
   </>;
 }
 
-export function simpleRoutes(resource, { title, fields, filters = [], detail = [] }) {
+export function simpleRoutes(resource, { title, fields, filters = [], detail = [], actions }) {
   function ListPage() {
-    return <ResourceList resource={resource} title={title} fields={fields}
-      filters={filters.map(([source, label]) => <TextInput key={source} source={source} label={label} alwaysOn />)} />;
+    return <ResourceList resource={resource} title={title} fields={fields} actions={actions}
+      filters={filters.map(([source, label]) => {
+        const choices = source === 'action' ? auditActions : source === 'status' ? statusLabels : null;
+        return choices ? <SelectInput key={source} source={source} label={label} alwaysOn
+          choices={Object.entries(choices).map(([id, name]) => ({ id, name }))} />
+          : <TextInput key={source} source={source} label={label} alwaysOn />;
+      })} />;
   }
   function ShowPage() {
     return <RecordPage resource={resource} title={`${title}详情`} fields={[...fields, ...detail]} actions={(record) => <>

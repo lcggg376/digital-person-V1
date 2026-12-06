@@ -3,15 +3,18 @@ from threading import Event
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
+from psycopg import sql
 from test_knowledge_reindex import vectors
 from test_knowledge_repository import repository as existing_repository
 
+from app.companion_mood import LOCAL_USER
 from app.core.config import Settings
 from app.knowledge.api import KnowledgeService
 from app.knowledge.embedding import make_chunks
 from app.knowledge.files import KnowledgeFiles
 from app.knowledge.parsing import parse_document
 from app.knowledge.repository import KnowledgeError
+from app.knowledge.user_memory import MemoryStore, memory_schema
 from app.main import create_app
 
 repository = existing_repository
@@ -22,15 +25,17 @@ def admin_client(repository, directory):
     app.state.knowledge_service = KnowledgeService(repository, KnowledgeFiles(directory))
     app.state.admin_report_root = directory / "reports"
     origin = "http://127.0.0.1:8000"
-    return TestClient(app, base_url=origin, headers={"Origin": origin})
+    return TestClient(app, base_url=origin, headers={"Origin": origin, "X-Admin-Request": "1"})
 
 
 def test_admin_ingestion_returns_existing_job_identity_and_persistent_receipt(repository, tmp_path):
     key = str(uuid4())
     payload = {"file": ("sample.md", b"# Sample\n\nText for indexing.", "text/markdown")}
+    metadata = {"tags": '["复习", "索引"]', "learning_status": "in_progress"}
     client = admin_client(repository, tmp_path)
     submission = client.post(
-        "/api/v1/admin/jobs/ingestion", files=payload, headers={"Idempotency-Key": key}
+        "/api/v1/admin/jobs/ingestion", files=payload, data=metadata,
+        headers={"Idempotency-Key": key},
     )
     assert submission.status_code == 202, submission.text
     submitted = submission.json()
@@ -38,20 +43,98 @@ def test_admin_ingestion_returns_existing_job_identity_and_persistent_receipt(re
     assert location == f"/api/v1/admin/jobs/{submitted['id']}"
     document = repository.get_document(UUID(submitted["target"]["document_id"]))
     assert str(document["job_id"]) == submitted["id"]
+    assert document["tags"] == ["复习", "索引"]
+    assert document["learning_status"] == "in_progress"
+    (row,) = client.get("/api/v1/admin/documents").json()["items"]
+    assert row["tags"] == document["tags"] and row["chunk_count"] == 0
 
     reopened = admin_client(repository, tmp_path)
     assert reopened.get(location).json() == submitted
     replay = reopened.post(
-        "/api/v1/admin/jobs/ingestion", files=payload, headers={"Idempotency-Key": key}
+        "/api/v1/admin/jobs/ingestion", files=payload, data=metadata,
+        headers={"Idempotency-Key": key},
     )
     assert replay.status_code == 202, replay.text
     assert replay.json()["id"] == submitted["id"]
     conflict = reopened.post(
         "/api/v1/admin/jobs/ingestion",
-        files={"file": ("sample.md", b"Different content", "text/markdown")},
+        files=payload,
+        data={**metadata, "learning_status": "completed"},
         headers={"Idempotency-Key": key},
     )
     assert conflict.status_code == 409, conflict.text
+
+
+def test_admin_debug_matches_indexed_chunk_and_verifies_original(repository, tmp_path, monkeypatch):
+    from app.knowledge import api
+
+    original = tmp_path / "orbits.md"
+    original.write_text("# 轨道\n\n火星探测器传回新数据。", encoding="utf-8")
+    document = repository.import_document(
+        uuid4(), original.name, "markdown", original.stat().st_size, "a" * 64
+    )
+    owner = uuid4()
+    ingestion = repository.claim(owner)
+    parsed = parse_document(original, "markdown", document["id"], uuid4())
+    chunks = make_chunks(parsed.blocks)
+    embeddings = vectors(chunks)
+    repository.publish(ingestion["id"], owner, parsed, chunks, embeddings)
+    monkeypatch.setattr(api, "_vectorize", lambda query: embeddings[0])
+
+    client = admin_client(repository, tmp_path)
+    response = client.post("/api/v1/admin/search/debug", json={"query": "火星"})
+    assert response.status_code == 200, response.text
+    hit = response.json()["items"][0]
+    assert hit["original_name"] == original.name
+    assert "火星探测器传回新数据" in hit["text"]
+    assert hit["score"] > 0
+    assert all(citation["status"] == "available" for citation in hit["citations"])
+    assert hit["citations"][0]["quote"] in hit["text"]
+    with repository.transaction() as connection:
+        audit_count = connection.execute("SELECT count(*) AS n FROM admin_audit_events").fetchone()
+        assert audit_count["n"] == 0
+
+
+def test_job_center_includes_organization_memory_and_cleanup_attempts(repository, tmp_path):
+    document = repository.import_document(uuid4(), "notes.md", "markdown", 5, "b" * 64)
+    organization_id, record_id, version = uuid4(), uuid4(), uuid4()
+    with repository.transaction() as connection:
+        connection.execute(
+            """INSERT INTO organization_jobs (id,document_id,parse_version,status)
+               VALUES (%s,%s,%s,'stopped')""",
+            [organization_id, document["id"], version],
+        )
+        connection.execute(
+            """INSERT INTO learning_records
+               (id,document_id,parse_version,document_name,status,state,workflow,rules_version)
+               VALUES (%s,%s,%s,'notes.md','finished','{}','whole_document','2.8')""",
+            [record_id, document["id"], version],
+        )
+        connection.execute(
+            sql.SQL("""INSERT INTO {}.memory_jobs
+                       (user_id,record_id,completed_at,ready_at,status,attempts)
+                       VALUES (%s,%s,clock_timestamp(),clock_timestamp(),'failed',3)""")
+            .format(sql.Identifier(memory_schema(repository))),
+            [LOCAL_USER, record_id],
+        )
+    client = admin_client(repository, tmp_path)
+    path = "/api/v1/admin/jobs"
+    cancelled = client.get(path, params={"type": "knowledge_organization", "status": "cancelled"})
+    assert cancelled.is_success, cancelled.text
+    assert [row["id"] for row in cancelled.json()["items"]] == [str(organization_id)]
+    assert client.get(f"{path}/{record_id}").json()["can_retry"] is True
+    retry = client.post(
+        f"{path}/{record_id}/retry-memory", headers={"Idempotency-Key": str(uuid4())},
+    )
+    assert retry.status_code == 202, retry.text
+    assert retry.json()["status"] == "queued"
+    with repository.transaction() as connection:
+        MemoryStore(repository).reset(connection, LOCAL_USER)
+    assert client.get(f"{path}/{record_id}").json()["status"] == "cancelled"
+    repository.delete(document["id"])
+    cleanup = client.get(f"{path}/{document['id']}").json()
+    assert cleanup["type"] == "deletion_cleanup"
+    assert cleanup["target"]["document_name"] == "notes.md"
 
 
 def test_retry_receipt_survives_rollback_and_replays_attempt_after_second_failure(
@@ -217,6 +300,69 @@ def test_batch_rebuild_preserves_anchors_and_distinguishes_retryable_failures(
     assert second_page == {"items": [items[1]], "total": 3}
     assert [repository.content(identity)["items"] for identity in documents[:2]] == existing
     assert loads == [1]
+
+
+def test_library_reindex_reuses_pending_job_and_preserves_index_on_failure(repository, tmp_path):
+    from app.admin.job_store import JobStore
+    from app.admin.job_worker import AdminJobWorker
+
+    original = tmp_path / "original.md"
+    original.write_text("# Index\n\nOriginal content for the library.", encoding="utf-8")
+    document = repository.import_document(
+        uuid4(), original.name, "markdown", original.stat().st_size, "a" * 64
+    )
+    owner = uuid4()
+    ingestion = repository.claim(owner)
+    parsed = parse_document(original, "markdown", document["id"], uuid4())
+    chunks = make_chunks(parsed.blocks)
+    repository.publish(ingestion["id"], owner, parsed, chunks, vectors(chunks))
+
+    client = admin_client(repository, tmp_path)
+    original_updated_at = repository.get_document(document["id"])["updated_at"]
+    documents_endpoint = "/api/v1/knowledge/documents"
+    endpoint = f"{documents_endpoint}/{document['id']}/reindex"
+    assert client.get(endpoint).json() == {"job": None}
+    key = {"request_id": str(uuid4())}
+    submitted = client.post(endpoint, json=key)
+    assert submitted.status_code == 202, submitted.text
+    job = submitted.json()["job"]
+    assert job["status"] == "queued"
+    assert client.post(endpoint, json={"request_id": str(uuid4())}).json()["job"] == job
+    (row,) = client.get(documents_endpoint).json()["items"]
+    assert row["reindex_status"] == "queued"
+
+    class Embedder:
+        def embed(self, texts):
+            assert client.get(endpoint).json()["job"]["status"] == "running"
+            return vectors(texts)
+
+    worker = AdminJobWorker(JobStore(repository), Settings(), embedding_factory=Embedder)
+    assert worker.run_once()
+    reopened = admin_client(repository, tmp_path)
+    completed = reopened.get(endpoint).json()["job"]
+    assert completed["id"] == job["id"] and completed["status"] == "succeeded"
+    assert reopened.post(endpoint, json=key).json()["job"] == completed
+    published_updated_at = repository.get_document(document["id"])["updated_at"]
+    assert published_updated_at > original_updated_at
+
+    def indexed_chunks():
+        with repository.transaction() as connection:
+            return connection.execute("SELECT id, text FROM document_chunks ORDER BY id").fetchall()
+
+    previous_index = indexed_chunks()
+    repeat = reopened.post(endpoint, json={"request_id": str(uuid4())}).json()["job"]
+    assert repeat["id"] != job["id"] and repeat["status"] == "queued"
+
+    class InvalidEmbedder(Embedder):
+        def embed(self, texts):
+            return super().embed(texts) * 0
+
+    worker.embedding_factory = InvalidEmbedder
+    assert worker.run_once()
+    failed = reopened.get(endpoint).json()["job"]
+    assert failed["status"] == "failed" and failed["error"]["code"] == "INVALID_EMBEDDING"
+    assert indexed_chunks() == previous_index
+    assert repository.get_document(document["id"])["updated_at"] == published_updated_at
 
 
 def test_expired_evaluation_cannot_publish_over_successor(repository, tmp_path, monkeypatch):

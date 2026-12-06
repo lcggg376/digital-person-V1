@@ -9,7 +9,7 @@ from threading import Lock
 from typing import Literal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -25,12 +25,14 @@ from app.admin.job_store import (
     EVALUATION_SUBMIT,
     INGEST_RETRY,
     INGEST_SUBMIT,
+    MEMORY_RETRY,
     REBUILD_SUBMIT,
     JobStore,
     migrate_jobs,
 )
 from app.admin.job_worker import REPORT_ROOT
-from app.knowledge.api import service
+from app.knowledge.api import _library_file_limit, service, upload_metadata
+from app.knowledge.contracts import LearningStatus
 from app.knowledge.repository import PROJECT_ROOT, KnowledgeError
 
 router = APIRouter(tags=["admin jobs"])
@@ -46,7 +48,10 @@ _LEGACY_REPORTS = {
 }
 
 EvaluationModule = Literal["knowledge_pipeline", "agent", "learning", "voice", "personality"]
-JobType = Literal["knowledge_ingestion", "knowledge_rebuild", "overall_evaluation"]
+JobType = Literal[
+    "knowledge_ingestion", "knowledge_rebuild", "overall_evaluation",
+    "knowledge_organization", "memory_extraction", "deletion_cleanup",
+]
 JobStatus = Literal["queued", "running", "succeeded", "partially_succeeded", "failed", "cancelled"]
 
 
@@ -148,6 +153,8 @@ async def ingest(
     request: Request,
     response: Response,
     file: UploadFile = File(...),
+    tags: str = Form("[]"),
+    learning_status: LearningStatus = Form("not_started"),
     current=Depends(service),
     store=Depends(jobs),
 ):
@@ -162,6 +169,8 @@ async def ingest(
                     file.content_type,
                     uuid4(),
                     import_document=partial(store.ingest, key),
+                    file_limit=_library_file_limit(),
+                    metadata=upload_metadata(tags, learning_status),
                 )
 
         job = await run_in_threadpool(receive_file)
@@ -175,6 +184,14 @@ def retry(job_id: UUID, request: Request, response: Response, store=Depends(jobs
     key = request_key(request)
     with audit_rejection(store, INGEST_RETRY, key, job_id=job_id):
         job = store.retry(key, job_id)
+    return accepted(response, job)
+
+
+@router.post("/jobs/{job_id}/retry-memory", status_code=202)
+def retry_memory(job_id: UUID, request: Request, response: Response, store=Depends(jobs)):
+    key = request_key(request)
+    with audit_rejection(store, MEMORY_RETRY, key, job_id=job_id):
+        job = store.retry_memory(key, job_id)
     return accepted(response, job)
 
 

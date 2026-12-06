@@ -11,7 +11,11 @@ from starlette.exceptions import HTTPException
 
 from app.admin import common as admin_common
 from app.admin import jobs as admin_jobs
+from app.admin import learning as admin_learning
+from app.admin import monitoring as admin_monitoring
+from app.admin import people as admin_people
 from app.admin import resources as admin_resources
+from app.admin import search as admin_search
 from app.admin.deployment import ADMIN_API, LocalAdminBoundary, ReleaseFiles, is_admin_api
 from app.agent_harness.history import DeliveredProofs
 from app.agent_harness.provider import DeepSeekAgent
@@ -25,6 +29,7 @@ from app.demo import router as demo_router
 from app.knowledge.active_turns import ActiveTurns
 from app.knowledge.api import KnowledgeBodyLimit
 from app.knowledge.api import router as knowledge_router
+from app.knowledge.reindex_api import router as reindex_router
 from app.knowledge.repository import KnowledgeError, KnowledgeRepository, project_connection
 from app.learning.api import router as learning_router
 from app.learning.catalog_api import router as learning_catalog_router
@@ -137,7 +142,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             CORSMiddleware,
             allow_origins=settings.cors_origins,
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-            allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
+            allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Admin-Request"],
             expose_headers=["Location"],
         )
 
@@ -146,6 +151,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(realtime_router)
     application.include_router(speech_router)
     application.include_router(knowledge_router)
+    application.include_router(reindex_router)
     application.include_router(learning_router)
     application.include_router(learning_catalog_router)
     application.include_router(personality_router)
@@ -154,6 +160,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(admin_common.router, prefix=ADMIN_API)
     application.include_router(admin_jobs.router, prefix=ADMIN_API)
     application.include_router(admin_resources.router, prefix=ADMIN_API)
+    application.include_router(admin_people.router, prefix=ADMIN_API)
+    application.include_router(admin_learning.router, prefix=ADMIN_API)
+    application.include_router(admin_monitoring.router, prefix=ADMIN_API)
+    application.include_router(admin_search.router, prefix=ADMIN_API)
     if settings.release_origin:
         application.mount("/admin", ReleaseFiles(settings.admin_build), name="admin")
         application.mount("/", ReleaseFiles(settings.learning_build), name="learning")

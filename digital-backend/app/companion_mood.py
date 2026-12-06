@@ -134,6 +134,11 @@ class PostgresMoodStore:
                         PRIMARY KEY (user_id, role_id, turn_id)
                     )
                 """)
+                connection.execute(f"""ALTER TABLE {self.schema}.mood_delivery
+                    ADD COLUMN IF NOT EXISTS delivered_at timestamptz""")
+                connection.execute(f"""CREATE INDEX IF NOT EXISTS mood_delivery_recent
+                    ON {self.schema}.mood_delivery (user_id,role_id,delivered_at DESC)
+                    WHERE delivered_at IS NOT NULL""")
             self._ready = True
 
     def read(self, identity, turn_id=None):
@@ -161,10 +166,24 @@ class PostgresMoodStore:
         anchor = MoodAnchor(Mood(row["comfort"], row["energy"]), row["changed_at"]) if row else None
         return anchor, Mood(**sent) if sent else None
 
+    def history(self, identity, limit=50):
+        with self.repository.transaction() as connection:
+            exists = connection.execute("""SELECT EXISTS(SELECT FROM pg_attribute
+                WHERE attrelid=to_regclass(%s) AND attname='delivered_at' AND NOT attisdropped)
+                AS available""", (f"{self.schema}.mood_delivery",)).fetchone()
+            if not exists["available"]:
+                return []
+            return connection.execute(f"""SELECT turn_id AS id,comfort/10.0 AS comfort,
+                energy/10.0 AS energy,delivered_at FROM {self.schema}.mood_delivery
+                WHERE user_id=%s AND role_id=%s AND delivered_at IS NOT NULL
+                ORDER BY delivered_at DESC,turn_id LIMIT %s""", (*identity, limit)).fetchall()
+
     def deliver(self, identity, turn_id, mood, changed_at):
         with self.repository.transaction() as connection:
             inserted = connection.execute(
-                f"INSERT INTO {self.schema}.mood_delivery VALUES (%s,%s,%s,%s,%s) "
+                f"INSERT INTO {self.schema}.mood_delivery "
+                "(user_id,role_id,turn_id,comfort,energy,delivered_at) "
+                "VALUES (%s,%s,%s,%s,%s,clock_timestamp()) "
                 "ON CONFLICT DO NOTHING",
                 (*identity, turn_id, mood.comfort, mood.energy),
             ).rowcount

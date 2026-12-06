@@ -107,6 +107,11 @@ class LocalAdminBoundary:
             and not self._write_allowed(headers, scope, admin)
         ):
             code, message = "ORIGIN_FORBIDDEN", "当前来源不可执行此操作，请从本机站点重新打开"
+        elif (
+            admin and transport == "http" and scope.get("method") not in _SAFE_METHODS
+            and headers.getlist("x-admin-request") != ["1"]
+        ):
+            code, message = "ADMIN_REQUEST_REQUIRED", "缺少管理请求标识，请从管理后台提交"
         if code is None:
             await self.app(scope, receive, send)
         elif transport == "websocket":

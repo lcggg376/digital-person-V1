@@ -22,12 +22,16 @@
 | 会话 `conversations` | 当前浏览器会话库列表和话轮 | 只读 |
 | 学习进度 `learning-progress` | `GET /learning-progress`、`GET /learning-progress/{document_id}` | 只读 |
 | 学习记录 `learning-records` | `GET /learning-records`、`GET /learning-records/{id}` | 只读 |
-| 人格 `personality` | `GET /personality/current` | `PUT /personality/current` |
+| 题目与作答 `questions` | `GET /questions`、`GET /questions/{id}` | 只读 |
+| 学习计划 `learning-plans` | `GET /learning-plans/{id}` | `POST /learning-plans/{id}/draft`、`PUT /learning-plans/{id}` |
+| 人格 `personality` | `GET /personality/current`、`GET /personality-preview/current` | `PUT /personality/current`、`POST /personality/current/reset` |
 | 角色资源 `companion-assets` | `GET /companion-assets`、`GET /companion-assets/{id}` | 只读 |
-| 长期记忆 `memories` | `GET /memories`、`GET /memories/{id}` | 只读 |
+| 长期记忆 `memories` | `GET /memories`、`GET /memories/{id}` | `POST /memories/reset` |
 | 记忆提炼 `memory-jobs` | `GET /memory-jobs`、`GET /memory-jobs/{id}` | 只读 |
 | 小七心情 `mood` | `GET /mood/current` | 只读 |
+| 检索调试 | `POST /search/debug` | 只读 |
 | 运行体检 `runtime-health` | `GET /runtime-health/current` | 只读 |
+| 项目监控 | `GET /monitoring/dashboard`、`GET /monitoring/health` | `POST /monitoring/health/probe` |
 | 回合诊断 `runtime-turns` | `GET /runtime-turns`、`GET /runtime-turns/{id}` | 只读 |
 | 审计日志 `audit-events` | `GET /audit-events`、`GET /audit-events/{id}` | 只读 |
 | 评测报告 `evaluation-reports` | `GET /evaluation-reports`、`GET /evaluation-reports/{id}` | 只读 |
@@ -40,7 +44,7 @@
 - **THEN** 列表返回匹配记录及总数，详情和关联读取沿用稳定 ID 及同一份读取限制
 
 #### Scenario: 直接尝试未开放的写入
-- **WHEN** 用户向管理接口直接尝试删除会话或学习记录、编辑评测报告或变更记忆或心情
+- **WHEN** 用户向管理接口直接尝试删除会话或学习记录、编辑评测报告、修改单条长期记忆或变更心情
 - **THEN** 管理接口拒绝操作，相关记录内容和状态保持原值
 
 ### Requirement: 管理接口稳定返回可处理的错误
@@ -129,7 +133,7 @@
 
 ### Requirement: 复用人格编辑并只读展示角色及记忆状态
 
-后台 SHALL 使用现有字段、校验和版本冲突规则读取及编辑人格设定，管理端和学习端设置读取同一已保存设定。角色资源 SHALL 提供 Live2D 模型、动作、表情和每日生活素材的只读清单。长期记忆 SHALL 显示已有记忆条目、可用来源及回忆记录。记忆提炼 SHALL 显示既有任务、所属学习记录、状态和尝试次数。心情 SHALL 显示小七当前舒适度和劲头。除人格设定之外，上述资源只提供读取。
+后台 SHALL 使用现有字段、校验和版本冲突规则读取及编辑人格设定，管理端和学习端设置读取同一已保存设定。角色资源 SHALL 提供 Live2D 模型、动作、表情和每日生活素材的只读清单。长期记忆 SHALL 显示已有记忆条目、可用来源及回忆记录，并允许通过独立入口确认后重置。记忆提炼 SHALL 显示既有任务、所属学习记录、状态和尝试次数。心情 SHALL 显示小七当前舒适度和劲头。角色资源、记忆提炼和心情 SHALL 只提供读取。
 
 #### Scenario: 从另一入口更新后检测人格版本冲突
 - **WHEN** 用户打开后台人格编辑，随后从学习端设置保存同一人格的新版本，再提交后台旧版本
@@ -162,3 +166,27 @@
 #### Scenario: 只审计管理入口写操作并保留对象标识
 - **WHEN** 用户分别在学习端和后台修改资料元数据，之后在后台删除该资料
 - **THEN** 管理审计可查到后台写入和删除的结果，资料删除后仍能按对象 ID 查这些记录，学习端操作未混入后台审计
+
+### Requirement: 中文运营资源页
+
+后台 SHALL 在同站 `/admin` 提供仪表盘及十四个资源入口。只读资源 SHALL 只展示和查询真实数据。外部资料 SHALL 明示未实现。所有后台写入 SHALL 要求 `X-Admin-Request: 1` 并记录审计。
+
+#### Scenario: 缺少管理请求头
+- **WHEN** 在正确本机来源提交缺少管理请求头的写入
+- **THEN** BFF 拒绝写入，已有记录保持原值
+
+### Requirement: 实际运营工作流
+
+后台 SHALL 支持有确认的长期记忆与人格重置、教学和闲聊人格注入预览、人工确认且检查版本的学习计划保存，以及真实片段和引用校验。
+
+#### Scenario: 并发提交计划
+- **WHEN** 用户试图保存基于旧版当前计划的草案
+- **THEN** 系统反馈冲突并保留当前计划
+
+### Requirement: 真实监控和任务进度
+
+仪表盘 SHALL 用 ECharts 呈现六项实际监控，每 10 秒刷新且隐藏时暂停。后台任务 SHALL 在任务中心轮询并显示状态、进度、失败原因和适用的重试。
+
+#### Scenario: 浏览器返回仪表盘
+- **WHEN** 用户从后台标签切回仪表盘
+- **THEN** 页面主动读取实际指标并恢复轮询

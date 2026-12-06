@@ -24,17 +24,24 @@ def test_upload_query_preview_metadata_and_confirmed_deletion(repository, tmp_pa
     capability = client.get(base + "/capabilities")
     assert capability.status_code == 200
     assert capability.headers["cache-control"] == "no-store"
+    assert capability.json()["limits"]["file_bytes"] == 5 * 1024 * 1024
     key = str(uuid4())
     payload = "# 生物\n\n细胞膜控制物质进出细胞。".encode()
     response = client.post(
         base + "/documents",
-        data={"requestId": key},
+        data={
+            "requestId": key,
+            "tags": '[" 复习 ", "复习", "细胞"]',
+            "learning_status": "in_progress",
+        },
         files={"file": ("生物.md", BytesIO(payload), "text/markdown")},
     )
     assert response.status_code == 201, response.text
     document = response.json()
     assert document["status"] == "queued"
     assert document["file_size"] == len(payload)
+    assert document["tags"] == ["复习", "细胞"]
+    assert document["learning_status"] == "in_progress"
     assert client.get(base + "/imports/" + key).json()["id"] == document["id"]
     again = client.post(
         base + "/documents",
@@ -42,22 +49,38 @@ def test_upload_query_preview_metadata_and_confirmed_deletion(repository, tmp_pa
         files={"file": ("生物.md", payload, "text/markdown")},
     )
     assert again.json()["id"] == document["id"]
+    assert again.json()["tags"] == document["tags"]
+    queued = client.get(base + "/documents").json()["items"][0]
+    assert queued["chunk_count"] == 0
+    assert queued["original_name"] == "生物.md"
     assert DocumentWorker(repository, files).run_once()
     detail = client.get(base + "/documents/" + document["id"]).json()
     assert detail["status"] == "ready"
     assert detail["stage"] == "ready"
     assert detail["job_id"] == document["job_id"]
     assert detail["active_parse_version"]
+    assert detail["chunk_count"] > 0
     assert (
         client.patch(
             base + "/documents/" + document["id"],
-            json={"display_name": "细胞结构", "subject": "生物"},
+            json={
+                "display_name": "细胞结构",
+                "subject": "生物",
+                "tags": [],
+                "learning_status": "completed",
+            },
         ).status_code
         == 200
     )
     listing = client.get(base + "/documents", params={"subject": "生物"}).json()
     assert listing["total"] == 1
-    assert listing["items"][0]["display_name"] == "细胞结构"
+    material = listing["items"][0]
+    assert material["display_name"] == "细胞结构"
+    assert material["original_name"] == "生物.md"
+    assert material["learning_status"] == "completed"
+    assert material["tags"] == []
+    assert material["updated_at"] > detail["updated_at"]
+    assert material["chunk_count"] == detail["chunk_count"]
     content = client.get(base + "/documents/" + document["id"] + "/content").json()
     assert content["items"][1]["locator"]["heading_path"] == ["生物"]
     assert "text" not in listing["items"][0]
@@ -145,10 +168,22 @@ def test_original_search_returns_only_versioned_matches(repository, tmp_path, mo
     assert client.post(
         base + "/search", json={"query": "exampleNotFound", "scope": scope}
     ).json() == {"items": []}
+    debug = client.post(base + "/search/debug", json={"query": "BUDGET42"})
+    assert debug.status_code == 200, debug.text
+    [hit] = debug.json()["items"]
+    expected = next(chunk for chunk in chunks if "BUDGET42" in chunk.text)
+    assert hit["chunk_id"] == str(expected.id)
+    assert hit["text"] == expected.text
+    assert hit["score"] > 0
+    assert hit["display_name"] == hit["original_name"] == "预算.md"
+    assert hit["chapter_path"] == ["条件"]
     assert client.delete(base + "/documents/" + created["id"]).status_code == 200
     stale = client.post(base + "/search", json={"query": "BUDGET42", "scope": scope})
     assert stale.status_code == 404
-    assert calls == ["BUDGET42", "exampleNotFound"]
+    assert client.post(
+        base + "/search/debug", json={"query": "BUDGET42"}
+    ).json() == {"items": []}
+    assert calls == ["BUDGET42", "exampleNotFound", "BUDGET42"]
 
 
 def test_source_name_collision_reflects_rename_outside_requested_batch(repository, tmp_path):
@@ -265,6 +300,14 @@ def test_invalid_file_and_body_budget_are_rejected_with_safe_errors(repository, 
         headers={"content-length": "999999999", "content-type": "application/octet-stream"},
     )
     assert response.status_code == 413
+    response = client.post(
+        base + "/documents",
+        data={"requestId": str(uuid4())},
+        files={"file": ("oversized.md", b"x" * (5 * 1024 * 1024 + 1), "text/markdown")},
+    )
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "FILE_TOO_LARGE"
+    assert client.get(base + "/documents").json()["total"] == 0
 
 
 def test_chunked_upload_limit_uses_same_error_contract_without_accepting_file(

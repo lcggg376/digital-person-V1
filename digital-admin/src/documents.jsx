@@ -1,15 +1,28 @@
 import { useEffect, useState } from 'react';
-import { Alert, Button, Checkbox, LinearProgress, Stack, Typography } from '@mui/material';
-import { Confirm, TextInput, TopToolbar, required, useDataProvider, useGetOne, useListContext, useNotify } from 'react-admin';
+import { Alert, Button, Checkbox, Chip, LinearProgress, Stack, Typography } from '@mui/material';
+import { Confirm, SelectInput, TextInput, TopToolbar, required, useDataProvider, useGetOne, useListContext, useNotify } from 'react-admin';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { ActionFeedback, ManagedForm, writeResultUnknown } from './forms.jsx';
 import { ingestionPath, rebuildPath } from './jobs.jsx';
 import { editPath, listPath, listWithFilter, queryPath, recordPath, withCurrent } from './routes.js';
-import { Panel, ReadProblem, Readout, RecordPage, RecordTable, ResourceList, SourceButton, field, statusField } from './workspace.jsx';
+import { Panel, ReadProblem, Readout, RecordPage, RecordTable, ResourceList, SourceButton, Status, field } from './workspace.jsx';
+import { DocumentMetadataInputs, studyChoices, studyStates } from './documentMetadata.jsx';
 
-const documentFields = [field('display_name', '资料名称'), field('format', '格式', undefined, true), field('subject', '学科'),
-  field('course', '课程'), field('topic', '主题'), statusField()];
-const metadataFields = ['display_name', 'subject', 'course', 'topic'];
+const metadataFields = [field('display_name', '资料名称'), field('subject', '学科'), field('course', '课程'), field('topic', '主题')];
+const formats = { markdown: 'Markdown 文档', html: '网页', pdf: 'PDF 文档', docx: 'Word 文档' };
+const qualityLabels = { partial: '部分可用', reliable: '可靠', failed: '解析失败' };
+const rebuildLabels = { queued: '重建排队中', running: '索引重建中', failed: '重建失败' };
+const documentFields = [metadataFields[0],
+  field('format', '格式', ({ format }) => <span title={format}>{formats[format] ?? '未知格式'}</span>, true),
+  field('tags', '标签', undefined, true),
+  field('learning_status', '学习状态', ({ learning_status: value }) => <span title={value}>{studyStates[value] ?? '未标记'}</span>),
+  field('status', '索引状态', ({ status, reindex_status: rebuild }) => rebuildLabels[rebuild]
+    ? <Chip label={rebuildLabels[rebuild]} title={`索引 ${status} / 重建 ${rebuild}`} size="small"
+      color={rebuild === 'failed' ? 'error' : 'info'} />
+    : <span title={status}><Status value={status} /></span>),
+  field('chunk_count', '片段数'),
+  field('updated_at', '更新时间', ({ updated_at: value }) => value ? new Date(value).toLocaleString('zh-CN') : '—'),
+];
 
 function DocumentRows() {
   const [selected, setSelected] = useState([]);
@@ -41,7 +54,9 @@ export function DocumentsList() {
   const filters = ['subject', 'course', 'topic'].map((name, index) => (
     <TextInput key={name} source={name} label={['学科', '课程', '主题'][index]} alwaysOn />
   ));
-  return <ResourceList resource="documents" title="资料库" filters={filters}
+  filters.push(<SelectInput key="learning_status" source="learning_status" label="学习状态" choices={studyChoices} alwaysOn />);
+  return <ResourceList resource="documents" title="知识库" filters={filters}
+    sort={{field: 'updated_at', order: 'DESC'}}
     actions={<TopToolbar><SourceButton to={ingestionPath}>导入资料</SourceButton></TopToolbar>}>
     <DocumentRows />
   </ResourceList>;
@@ -150,6 +165,7 @@ function DocumentActions({ record }) {
     <SourceButton to={editPath('documents', record.id)}>编辑资料</SourceButton>
     {record.status === 'ready' && <Button component={Link} to={rebuildPath()}
       state={{ ...withCurrent(location.state, location), documentIds: [String(record.id)] }}>重建此资料</Button>}
+    {record.job_id && <SourceButton to={recordPath('jobs', record.job_id)}>查看入库任务</SourceButton>}
     <SourceButton to={listWithFilter('learning-topics', { document_id: record.id })}>资料主题</SourceButton>
     <SourceButton to={listWithFilter('organization-jobs', { document_id: record.id })}>整理任务</SourceButton>
     <SourceButton to={listWithFilter('organization-suggestions', { document_id: record.id })}>整理建议</SourceButton>
@@ -167,7 +183,10 @@ export function DocumentShow() {
     {(record) => <>
       <Panel title="原件与索引"><Readout record={record} fields={[
         field('original_name', '原文件名'), field('file_size', '大小（字节）'), field('active_parse_version', '解析版本'),
-        field('created_at', '创建时间'), field('quality', '解析质量'), field('error', '处理错误'),
+        ...metadataFields.slice(1), field('created_at', '创建时间'),
+        field('quality', '解析质量', ({ quality }) => quality
+          ? <span title={quality}>{qualityLabels[quality] ?? '待核对'}</span> : '—'),
+        field('error', '处理错误'),
       ]} /></Panel>
       {record.status === 'ready'
         ? <DocumentContent key={`${record.id}${search}`} document={record} />
@@ -188,15 +207,20 @@ function DocumentEditForm({ record, refetch, stale }) {
       if (result.error) throw result.error;
     }} send={(values) => provider.update('documents', {
       id: record.id,
-      data: Object.fromEntries(metadataFields.map((name) => [name, values[name] ?? null])),
+      data: {
+        ...Object.fromEntries(metadataFields.map(({ source }) => [source, values[source] ?? null])),
+        tags: values.tags ?? [],
+        learning_status: values.learning_status ?? 'not_started',
+      },
     })} accepted={() => {
       notify('资料信息已保存');
       navigate(recordPath('documents', record.id), { state: location.state });
     }}>
-      {documentFields.slice(0, 1).concat(documentFields.slice(2, 5)).map(({ source, label }) => (
+      {metadataFields.map(({ source, label }) => (
         <TextInput key={source} source={source} label={label} fullWidth
           validate={source === 'display_name' ? required('请输入资料名称') : undefined} />
       ))}
+      <DocumentMetadataInputs />
     </ManagedForm>
   </Panel>;
 }

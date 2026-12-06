@@ -6,17 +6,20 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from app.admin.common import find_receipt, input_fingerprint, record_audit, save_receipt
-from app.knowledge.repository import KnowledgeError
+from app.companion_mood import LOCAL_USER
+from app.knowledge.repository import CLEANUP_WAITING_FOR_INGESTION, KnowledgeError
+from app.knowledge.user_memory import MemoryStore, memory_schema
 
 INGESTION = "knowledge_ingestion"
 REBUILD = "knowledge_rebuild"
 EVALUATION = "overall_evaluation"
 INGEST_SUBMIT = "ingestion.submit"
 INGEST_RETRY = "ingestion.retry"
+MEMORY_RETRY = "memory_extract.retry"
 REBUILD_SUBMIT = "rebuild.submit"
 EVALUATION_SUBMIT = "evaluation.submit"
 
-_JOBS_VIEW = """
+_BASE_JOBS = """
     WITH jobs AS (
         SELECT j.id, 'knowledge_ingestion'::text AS type,
                CASE j.status WHEN 'ready' THEN 'succeeded'
@@ -40,10 +43,65 @@ _JOBS_VIEW = """
         FROM ingestion_jobs j JOIN documents d ON d.id = j.document_id
         UNION ALL
         SELECT id, type, status, stage, created_at, updated_at, target, progress, result, error,
-               false AS can_retry
+               status IN ('failed', 'partially_succeeded') AS can_retry
         FROM admin_jobs
+"""
+
+_OTHER_JOBS = """
+        UNION ALL
+        SELECT j.id, 'knowledge_organization',
+               CASE j.status WHEN 'stopped' THEN 'cancelled' ELSE j.status END,
+               j.status, j.created_at, j.created_at,
+               jsonb_build_object('document_id', j.document_id, 'document_name', d.display_name,
+                                  'chapter_id', j.chapter_id, 'parse_version', j.parse_version),
+               jsonb_build_object('total', j.total_batches, 'verified_count', j.verified_count,
+                                  'candidate_count', j.candidate_count),
+               CASE WHEN j.status = 'succeeded'
+                    THEN jsonb_build_object('document_id', j.document_id) END,
+               CASE WHEN j.status IN ('failed', 'stopped')
+                    THEN jsonb_build_object('message', coalesce(j.message, '整理任务未完成')) END,
+               j.status = 'failed' AND d.deleted_at IS NULL AND d.status = 'ready'
+                   AND d.active_parse_version = j.parse_version
+        FROM organization_jobs j JOIN documents d ON d.id=j.document_id
+        UNION ALL
+        SELECT j.record_id, 'memory_extraction',
+               CASE j.status WHEN 'working' THEN 'running'
+                             WHEN 'done' THEN 'succeeded' ELSE j.status END,
+               j.status, j.completed_at, j.ready_at,
+               jsonb_build_object('record_id', j.record_id, 'document_id', r.document_id),
+               jsonb_build_object('attempts', j.attempts), NULL::jsonb,
+               CASE WHEN j.status = 'failed'
+                    THEN jsonb_build_object('message', '长期记忆提炼未完成') END,
+               j.status = 'failed' AND coalesce(r.status = 'finished', false)
+                   AND (a.reset_at IS NULL OR j.completed_at >= a.reset_at)
+        FROM {}.memory_jobs j LEFT JOIN learning_records r ON r.id=j.record_id
+        CROSS JOIN {}.memory_activation a
+        WHERE j.user_id = {}
+        UNION ALL
+        SELECT d.id, 'deletion_cleanup',
+               CASE WHEN NOT d.cleanup_pending THEN 'succeeded'
+                    WHEN d.cleanup_error IS NULL OR d.cleanup_error = {} THEN 'queued'
+                    ELSE 'failed' END,
+               CASE WHEN d.cleanup_pending THEN 'cleanup' ELSE 'succeeded' END,
+               d.deleted_at, d.updated_at,
+               jsonb_build_object('document_id', d.id, 'document_name', d.display_name),
+               NULL::jsonb, NULL::jsonb,
+               CASE WHEN d.cleanup_pending AND d.cleanup_error IS NOT NULL
+                    THEN jsonb_build_object('message', d.cleanup_error) END,
+               d.cleanup_pending AND d.cleanup_error IS NOT NULL AND d.cleanup_error <> {}
+        FROM documents d WHERE d.deleted_at IS NOT NULL
     )
 """
+
+
+def _jobs_view(repository):
+    return sql.SQL(_BASE_JOBS) + sql.SQL(_OTHER_JOBS).format(
+        sql.Identifier(memory_schema(repository)),
+        sql.Identifier(memory_schema(repository)),
+        sql.Literal(LOCAL_USER),
+        sql.Literal(CLEANUP_WAITING_FOR_INGESTION),
+        sql.Literal(CLEANUP_WAITING_FOR_INGESTION),
+    )
 
 _SCHEMA = """
     CREATE TABLE IF NOT EXISTS admin_jobs (
@@ -75,6 +133,8 @@ _SCHEMA = """
         error jsonb,
         UNIQUE (job_id, position)
     );
+    CREATE INDEX IF NOT EXISTS admin_job_items_document
+        ON admin_job_items(document_id, parse_version);
     CREATE TABLE IF NOT EXISTS admin_evaluation_reports (
         id uuid PRIMARY KEY,
         job_id uuid NOT NULL UNIQUE REFERENCES admin_jobs(id),
@@ -99,19 +159,19 @@ def job_counts(repository):
             "SELECT to_regclass('admin_jobs') IS NOT NULL AS present"
         ).fetchone()
         source = (
-            _JOBS_VIEW
+            _jobs_view(repository)
             if present["present"]
-            else """
+            else sql.SQL("""
             WITH jobs AS (
                 SELECT CASE WHEN status = 'interrupted' THEN 'failed' ELSE status END AS status,
                        coalesce(finished_at, started_at, created_at) AS updated_at
                 FROM ingestion_jobs
             )
-        """
+        """)
         )
         return connection.execute(
             source
-            + """
+            + sql.SQL("""
             SELECT count(*) FILTER (WHERE status = 'queued') AS queued,
                    count(*) FILTER (WHERE status = 'running') AS running,
                    count(*) FILTER (
@@ -119,7 +179,7 @@ def job_counts(repository):
                          AND updated_at >= clock_timestamp() - interval '7 days'
                    ) AS failed
             FROM jobs
-            """
+            """)
         ).fetchone()
 
 
@@ -127,10 +187,9 @@ class JobStore:
     def __init__(self, repository):
         self.repository = repository
 
-    @staticmethod
-    def _get(connection, job_id):
+    def _get(self, connection, job_id):
         job = connection.execute(
-            _JOBS_VIEW + "SELECT * FROM jobs WHERE id = %s", [job_id]
+            _jobs_view(self.repository) + sql.SQL("SELECT * FROM jobs WHERE id = %s"), [job_id]
         ).fetchone()
         if job is None:
             raise KnowledgeError("ADMIN_JOB_NOT_FOUND", "找不到管理任务", 404)
@@ -174,11 +233,12 @@ class JobStore:
         )
         with self.repository.transaction() as connection:
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            view = _jobs_view(self.repository)
             count = connection.execute(
-                sql.SQL(_JOBS_VIEW + "SELECT count(*) AS total FROM jobs") + where, values
+                view + sql.SQL("SELECT count(*) AS total FROM jobs") + where, values
             ).fetchone()["total"]
             rows = connection.execute(
-                sql.SQL(_JOBS_VIEW + "SELECT * FROM jobs") + where + ordering,
+                view + sql.SQL("SELECT * FROM jobs") + where + ordering,
                 [*values, per_page, (page - 1) * per_page],
             ).fetchall()
         return {"items": rows, "total": count}
@@ -201,6 +261,31 @@ class JobStore:
             ).fetchall()
         return {"items": rows, "total": total}
 
+    def rebuild_jobs(self, document_ids, *, job_id=None):
+        if not document_ids:
+            return {}
+        with self.repository.transaction() as connection:
+            if not connection.execute(
+                "SELECT to_regclass('admin_job_items') IS NOT NULL AS present"
+            ).fetchone()["present"]:
+                return {}
+            return self._rebuild_jobs(connection, document_ids, job_id=job_id)
+
+    @staticmethod
+    def _rebuild_jobs(connection, document_ids, *, job_id=None):
+        rows = connection.execute(
+            """SELECT DISTINCT ON (i.document_id) i.document_id, j.id, i.status, j.stage, i.error
+               FROM admin_job_items i
+               JOIN admin_jobs j ON j.id=i.job_id
+               JOIN documents d ON d.id=i.document_id AND d.active_parse_version=i.parse_version
+               WHERE j.type=%s AND i.document_id=ANY(%s::uuid[]) AND d.deleted_at IS NULL
+                 AND (%s::uuid IS NULL OR j.id=%s)
+               ORDER BY i.document_id, (i.status IN ('queued', 'running')) DESC,
+                        j.created_at DESC, j.id DESC""",
+            [REBUILD, document_ids, job_id, job_id],
+        ).fetchall()
+        return {row["document_id"]: row for row in rows}
+
     def _save_submission(self, connection, *, action, key, fingerprint, job_id, document_id=None):
         save_receipt(
             connection,
@@ -220,15 +305,21 @@ class JobStore:
         )
         return self._get(connection, job_id)
 
-    def ingest(self, key, request_id, name, format, size, digest, *, commit_file):
+    def ingest(self, key, request_id, name, format, size, digest, *, commit_file,
+               tags=None, learning_status="not_started"):
         action = INGEST_SUBMIT
-        fingerprint = input_fingerprint({"sha256": digest, "format": format})
+        fields = {"sha256": digest, "format": format}
+        # Existing default-metadata upload receipts remain replayable after upgrade.
+        if tags or learning_status != "not_started":
+            fields.update(tags=tags or [], learning_status=learning_status)
+        fingerprint = input_fingerprint(fields)
         with self.repository.transaction() as connection:
             previous = find_receipt(connection, action=action, key=key, fingerprint=fingerprint)
             if previous is not None:
                 return self._get(connection, UUID(previous["job_id"]))
             document = self.repository.import_document_in(
-                connection, request_id, name, format, size, digest, commit_file=commit_file
+                connection, request_id, name, format, size, digest, commit_file=commit_file,
+                tags=tags, learning_status=learning_status,
             )
             return self._save_submission(
                 connection,
@@ -260,23 +351,54 @@ class JobStore:
                 document_id=document_id,
             )
 
-    def submit_rebuild(self, key, document_ids):
+    def retry_memory(self, key, failed_job_id):
+        action = MEMORY_RETRY
+        fingerprint = input_fingerprint({"job_id": str(failed_job_id)})
+        memory = MemoryStore(self.repository)
+        with self.repository.transaction() as connection:
+            previous = find_receipt(connection, action=action, key=key, fingerprint=fingerprint)
+            if previous is not None:
+                return self._get(connection, UUID(previous["job_id"]))
+            memory._lock_user(connection, LOCAL_USER)
+            reset_at = memory._reset_at(connection)
+            result = connection.execute(
+                sql.SQL("""UPDATE {}.memory_jobs AS j
+                    SET status='queued', attempts=0, claim=NULL, lease_until=NULL,
+                        ready_at=clock_timestamp()
+                    WHERE j.user_id=%s AND j.record_id=%s AND j.status='failed'
+                      AND (%s::timestamptz IS NULL OR j.completed_at >= %s)
+                      AND EXISTS (SELECT 1 FROM learning_records r
+                                  WHERE r.id=j.record_id AND r.status='finished')
+                    RETURNING j.record_id""").format(
+                    sql.Identifier(memory_schema(self.repository))
+                ),
+                [LOCAL_USER, failed_job_id, reset_at, reset_at],
+            ).fetchone()
+            if result is None:
+                raise KnowledgeError("ADMIN_JOB_NOT_RETRYABLE", "当前记忆提炼任务无法重新发起", 409)
+            return self._save_submission(
+                connection, action=action, key=key, fingerprint=fingerprint, job_id=failed_job_id
+            )
+
+    def submit_rebuild(self, key, document_ids, *, reuse_pending=False):
         action = REBUILD_SUBMIT
         targets = list(dict.fromkeys(document_ids))
+        reuse_pending = reuse_pending and len(targets) == 1
         target = {"document_ids": [str(identity) for identity in targets]}
         fingerprint = input_fingerprint(target)
         with self.repository.transaction() as connection:
             previous = find_receipt(connection, action=action, key=key, fingerprint=fingerprint)
             if previous is not None:
                 return self._get(connection, UUID(previous["job_id"]))
+            ready_query = """SELECT id, active_parse_version FROM documents
+                WHERE id = ANY(%s::uuid[]) AND status = 'ready' AND deleted_at IS NULL
+                AND active_parse_version IS NOT NULL"""
+            if reuse_pending:
+                # Serialize submissions for this document while choosing a job to reuse.
+                ready_query += " ORDER BY id FOR UPDATE"
             ready = {
                 row["id"]: row["active_parse_version"]
-                for row in connection.execute(
-                    """SELECT id, active_parse_version FROM documents WHERE id = ANY(%s::uuid[])
-                       AND status = 'ready' AND deleted_at IS NULL
-                       AND active_parse_version IS NOT NULL""",
-                    [targets],
-                )
+                for row in connection.execute(ready_query, [targets])
             }
             if rejected := [str(identity) for identity in targets if identity not in ready]:
                 raise KnowledgeError(
@@ -284,6 +406,13 @@ class JobStore:
                     f"资料不存在或尚不可使用：{', '.join(rejected)}",
                     409,
                 )
+            if reuse_pending:
+                existing = self._rebuild_jobs(connection, targets).get(targets[0])
+                if existing and existing["status"] in {"queued", "running"}:
+                    return self._save_submission(
+                        connection, action=action, key=key, fingerprint=fingerprint,
+                        job_id=existing["id"], document_id=targets[0],
+                    )
             job_id = self._insert(connection, REBUILD, target, len(targets))
             with connection.cursor() as cursor:
                 cursor.executemany(

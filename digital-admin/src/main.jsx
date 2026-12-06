@@ -1,5 +1,5 @@
 import { createRoot } from 'react-dom/client';
-import { Admin, CustomRoutes, HttpError, Layout, Menu, Resource } from 'react-admin';
+import { Admin, CustomRoutes, HttpError, Layout, Menu, Resource, Title, defaultTheme } from 'react-admin';
 import { createBrowserRouter, Route, RouterProvider } from 'react-router-dom';
 import { Alert, Stack, Typography } from '@mui/material';
 import { browserConversations } from './conversations.js';
@@ -11,9 +11,12 @@ import {
   SuggestionShow, TopicCreate, TopicEdit, TopicsList, TopicShow,
 } from './knowledge.jsx';
 import { PersonalityShow } from './personality.jsx';
+import { AdminDashboard, ProjectHealth } from './monitoring.jsx';
+import { LearningPlans, ProgressDetail, QuestionsList, QuestionShow } from './learningAdmin.jsx';
+import { SearchDebug } from './searchDebug.jsx';
 import {
-  CleanupShow, CleanupsList, ConversationShow, ConversationsList, Dashboard, HealthShow,
-  LearningRecordsList, LearningRecordShow, MoodShow, ProgressList, ProgressShow,
+  CleanupShow, CleanupsList, ConversationShow, ConversationsList, ConversationTurnsList, ConversationTurnShow,
+  LearningRecordsList, LearningRecordShow, MoodShow, ProgressList,
   ReportsList, ReportShow, simpleResources, simpleRoutes,
 } from './readOnly.jsx';
 import { SourceButton } from './workspace.jsx';
@@ -21,12 +24,17 @@ import { SourceButton } from './workspace.jsx';
 const provider = createAdminDataProvider({ conversations: browserConversations(), ErrorType: HttpError });
 
 const groups = [
-  ['资料与知识', [['资料库', 'documents'], ['资料主题', 'learning-topics'], ['知识整理任务', 'organization-jobs'], ['知识整理建议', 'organization-suggestions'], ['删除清理', 'deletion-cleanups']]],
-  ['任务与评测', [['任务中心', 'jobs'], ['评测报告', 'evaluation-reports']]],
-  ['会话与学习', [['会话记录', 'conversations'], ['学习进度', 'learning-progress'], ['学习记录', 'learning-records']]],
-  ['人格与记忆', [['人格设定', 'personality/current'], ['角色资源', 'companion-assets'], ['长期记忆', 'memories'], ['记忆提炼', 'memory-jobs'], ['小七心情', 'mood/current/show']]],
-  ['运行与维护', [['运行体检', 'runtime-health/current/show'], ['回合诊断', 'runtime-turns'], ['备份状态', 'backups'], ['审计日志', 'audit-events']]],
+  ['会话与学习', [['会话记录', 'conversation-turns'], ['学习进度', 'learning-progress'], ['题目与答案', 'questions'], ['学习计划', 'learning-plans']]],
+  ['资料与知识', [['知识库', 'documents'], ['检索调试', 'search-debug'], ['外部资料', 'external-materials']]],
+  ['人格与记忆', [['人格', 'personality/current'], ['长期记忆', 'memories'], ['心情', 'mood/current/show']]],
+  ['运行与维护', [['评测体系', 'evaluation-reports'], ['项目健康', 'runtime-health/current/show'], ['审计日志', 'audit-events'], ['任务中心', 'jobs']]],
 ];
+
+const theme = {
+  ...defaultTheme,
+  palette: { ...defaultTheme.palette, primary: { main: '#315ea8' }, background: { default: '#eef3fa', paper: '#fcfdff' } },
+  shape: { borderRadius: 10 },
+};
 
 function AdminMenu() {
   return <Menu>
@@ -42,6 +50,12 @@ function AdminLayout(props) { return <Layout {...props} menu={AdminMenu} />; }
 
 function NotFound() {
   return <Alert severity="warning">后台页面不存在。<SourceButton to="/admin/">返回仪表盘</SourceButton></Alert>;
+}
+
+function ExternalMaterials() {
+  return <Stack spacing={2}><Title title="外部资料" />
+    <Alert severity="info">未实现。外部资料接入后将在此查看。</Alert>
+  </Stack>;
 }
 
 const translations = {
@@ -69,9 +83,9 @@ const i18nProvider = {
 };
 
 function Workspace() {
-  return <Admin basename="/admin" title="小七管理后台" layout={AdminLayout} dashboard={Dashboard}
+  return <Admin basename="/admin" title="小七管理后台" layout={AdminLayout} dashboard={AdminDashboard} theme={theme}
     dataProvider={provider} i18nProvider={i18nProvider} catchAll={NotFound} disableTelemetry>
-    <Resource name="documents" options={{ label: '资料库' }} list={DocumentsList} show={DocumentShow} edit={DocumentEdit} />
+    <Resource name="documents" options={{ label: '知识库' }} list={DocumentsList} show={DocumentShow} edit={DocumentEdit} />
     <Resource name="jobs" options={{ label: '任务中心' }} list={JobsList} show={JobShow} create={JobCreate} />
     <Resource name="learning-topics" options={{ label: '资料主题' }} list={TopicsList} show={TopicShow} create={TopicCreate} edit={TopicEdit} />
     <Resource name="organization-jobs" options={{ label: '知识整理任务' }} list={OrganizationList} show={OrganizationShow} create={OrganizationCreate} />
@@ -79,14 +93,21 @@ function Workspace() {
     <Resource name="deletion-cleanups" options={{ label: '删除清理' }} list={CleanupsList} show={CleanupShow} />
     <Resource name="evaluation-reports" options={{ label: '评测报告' }} list={ReportsList} show={ReportShow} />
     <Resource name="conversations" options={{ label: '会话记录' }} list={ConversationsList} show={ConversationShow} />
-    <Resource name="learning-progress" options={{ label: '学习进度' }} list={ProgressList} show={ProgressShow} />
+    <Resource name="conversation-turns" options={{ label: '会话记录' }} list={ConversationTurnsList} show={ConversationTurnShow} />
+    <Resource name="learning-progress" options={{ label: '学习进度' }} list={ProgressList} show={ProgressDetail} />
+    <Resource name="questions" options={{ label: '题目与答案' }} list={QuestionsList} show={QuestionShow} />
     <Resource name="learning-records" options={{ label: '学习记录' }} list={LearningRecordsList} show={LearningRecordShow} />
-    <Resource name="runtime-health" options={{ label: '运行体检' }} show={HealthShow} />
-    <Resource name="mood" options={{ label: '小七心情' }} show={MoodShow} />
+    <Resource name="runtime-health" options={{ label: '项目健康' }} show={ProjectHealth} />
+    <Resource name="mood" options={{ label: '心情' }} show={MoodShow} />
     {Object.entries(simpleResources).map(([name, definition]) => (
       <Resource key={name} name={name} options={{ label: definition.title }} {...simpleRoutes(name, definition)} />
     ))}
-    <CustomRoutes><Route path="personality/current" element={<PersonalityShow />} /></CustomRoutes>
+    <CustomRoutes>
+      <Route path="personality/current" element={<PersonalityShow />} />
+      <Route path="learning-plans" element={<LearningPlans />} />
+      <Route path="search-debug" element={<SearchDebug />} />
+      <Route path="external-materials" element={<ExternalMaterials />} />
+    </CustomRoutes>
   </Admin>;
 }
 

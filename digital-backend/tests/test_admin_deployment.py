@@ -114,14 +114,14 @@ def test_admin_validation_preserves_personality_and_nested_suggestion_fields(rel
     release.app.dependency_overrides[admin_repository] = lambda: object()
     personality = release.put(
         "/api/v1/admin/personality/current",
-        headers={"origin": SITE},
+        headers={"origin": SITE, "X-Admin-Request": "1"},
         json={"version": 1, "category": "speech", "body": "例" * 1201},
     )
     assert personality.status_code == 422
     assert personality.json()["error"]["field_errors"] == {"body": "最多填写 1200 个字符"}
     suggestion = release.patch(
         f"/api/v1/admin/organization-suggestions/{uuid4()}",
-        headers={"origin": SITE},
+        headers={"origin": SITE, "X-Admin-Request": "1"},
         json={
             "action": "edit",
             "relation": {"type": "related", "from": "invalid", "to": str(uuid4())},
@@ -151,6 +151,7 @@ def test_chunked_admin_upload_is_rejected_at_the_same_limit(release, monkeypatch
             "content-type": "multipart/form-data; boundary=boundary",
             "idempotency-key": str(uuid4()),
             "origin": SITE,
+            "X-Admin-Request": "1",
         },
     )
     assert response.status_code == 413
@@ -167,7 +168,8 @@ def test_admin_http_surface_only_exposes_the_reviewed_write_actions(release):
         "dashboard", "jobs", "documents", "learning-topics", "organization-jobs",
         "organization-suggestions", "deletion-cleanups", "learning-progress", "learning-records",
         "personality", "companion-assets", "memories", "memory-jobs", "mood", "runtime-health",
-        "runtime-turns", "audit-events", "evaluation-reports", "backups",
+        "runtime-turns", "audit-events", "evaluation-reports", "backups", "monitoring",
+        "personality-preview", "questions", "learning-plans",
     }
     writes = {(verb, path) for path, methods in admin.items() for verb in methods
               if verb in {"post", "put", "patch", "delete"}}
@@ -178,7 +180,19 @@ def test_admin_http_surface_only_exposes_the_reviewed_write_actions(release):
         ("post", "learning-topics"), ("patch", "learning-topics/{identity}"),
         ("post", "organization-jobs"), ("post", "organization-jobs/{identity}/stop"),
         ("patch", "organization-suggestions/{identity}"), ("put", "personality/current"),
+        ("post", "personality/current/reset"), ("post", "memories/reset"),
+        ("post", "monitoring/health/probe"), ("post", "search/debug"),
+        ("post", "jobs/{job_id}/retry-memory"),
+        ("post", "learning-plans/{identity}/draft"), ("put", "learning-plans/{identity}"),
     }
     for path in ("conversations/example", "learning-records/example", "mood/current"):
-        response = release.delete(prefix + path, headers={"origin": SITE})
+        response = release.delete(prefix + path, headers={"origin": SITE, "X-Admin-Request": "1"})
         assert response.status_code in {404, 405}
+
+
+def test_admin_mutation_needs_request_header_even_from_same_origin(release):
+    reply = release.post(
+        "/api/v1/admin/memories/reset", json={"confirmed": True}, headers={"Origin": SITE}
+    )
+    assert reply.status_code == 403
+    assert reply.json()["error"]["code"] == "ADMIN_REQUEST_REQUIRED"
