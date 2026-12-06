@@ -163,24 +163,34 @@ class DocumentWorker:
 
 
 def main():
+    from app.admin.job_worker import run_admin_jobs
+
     repository = KnowledgeRepository(project_connection())
     repository.migrate()
     worker = DocumentWorker(repository, KnowledgeFiles())
     stop = threading.Event()
-    organization = OrganizationWorker(OrganizationStore(repository), DeepSeekText(Settings()))
+    settings = Settings()
+    organization = OrganizationWorker(OrganizationStore(repository), DeepSeekText(settings))
     organizer = threading.Thread(
         target=lambda: asyncio.run(organization.run(stop)),
         name="knowledge-organization",
         daemon=True,
     )
     organizer.start()
-    memory = MemoryWorker(MemoryStore(repository), DeepSeekText(Settings()))
+    memory = MemoryWorker(MemoryStore(repository), DeepSeekText(settings))
     extractor = threading.Thread(
         target=lambda: asyncio.run(memory.run(stop)),
         name="user-memory-extraction",
         daemon=True,
     )
     extractor.start()
+    management = threading.Thread(
+        target=run_admin_jobs,
+        args=(repository, settings, stop),
+        name="admin-jobs",
+        daemon=True,
+    )
+    management.start()
     print("资料 Worker 已启动（解析、向量化、按需整理及用户记忆提炼）", flush=True)
     try:
         while True:

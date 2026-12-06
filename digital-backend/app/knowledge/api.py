@@ -42,7 +42,9 @@ class KnowledgeBodyLimit:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or not scope.get("path", "").startswith("/api/v1/knowledge"):
+        path = scope.get("path", "").rstrip("/")
+        is_admin_upload = path == "/api/v1/admin/jobs/ingestion"
+        if scope["type"] != "http" or not (path.startswith("/api/v1/knowledge") or is_admin_upload):
             return await self.app(scope, receive, send)
 
         rejected = None
@@ -66,8 +68,8 @@ class KnowledgeBodyLimit:
                 ] + [(b"cache-control", b"no-store")]
             await send(message)
 
-        is_upload = (
-            scope["method"] == "POST" and scope["path"].rstrip("/") == "/api/v1/knowledge/documents"
+        is_upload = scope["method"] == "POST" and (
+            path == "/api/v1/knowledge/documents" or is_admin_upload
         )
         if not is_upload:
             return await self.app(scope, receive, no_store)
@@ -112,7 +114,7 @@ class KnowledgeService:
     def __init__(self, repository, files):
         self.repository, self.files = repository, files
 
-    def accept(self, stream, name, mime, request_id):
+    def accept(self, stream, name, mime, request_id, *, import_document=None):
         if not name or len(name) > 255 or "/" in name or "\\" in name or ":" in name:
             raise KnowledgeError("INVALID_FILE", "文件名称无效，请使用本地文件名", 400)
         format = FORMATS.get(Path(name).suffix.lower().lstrip("."))
@@ -167,7 +169,7 @@ class KnowledgeService:
                     r"<(?:html|body|p|div|h[1-6]|table|ul|ol|section|article|pre)\b", text, re.I
                 ):
                     raise KnowledgeError("INVALID_FILE", "文件不是可识别的 HTML 正文", 400)
-            return self.repository.import_document(
+            return (import_document or self.repository.import_document)(
                 request_id,
                 name,
                 format,
@@ -182,8 +184,13 @@ class KnowledgeService:
         finally:
             temporary.unlink(missing_ok=True)
 
-    def cleanup(self, identity):
-        return self.repository.cleanup(identity, lambda: self.files.remove_document(identity))
+    def cleanup(self, identity, *, record_change=None):
+        def remove_files():
+            self.files.remove_document(identity)
+
+        if record_change is None:
+            return self.repository.cleanup(identity, remove_files)
+        return self.repository.cleanup(identity, remove_files, record_change=record_change)
 
 
 def service(request: Request) -> KnowledgeService:
@@ -412,11 +419,18 @@ def retry(identity: UUID, current=Depends(service)):
 
 @router.delete("/documents/{identity}")
 async def delete(identity: UUID, request: Request, current=Depends(service)):
-    registry = request.app.state.qa_registry
+    await commit_document_deletion(identity, request.app.state.qa_registry, current.repository)
+    return await run_in_threadpool(current.cleanup, identity)
+
+
+async def commit_document_deletion(identity, registry, repository, *, record_change=None):
+    arguments = {} if record_change is None else {"record_change": record_change}
     async with registry.lock:
-        deletion = asyncio.create_task(run_in_threadpool(current.repository.delete, identity))
+        deletion = asyncio.create_task(
+            run_in_threadpool(repository.delete, identity, **arguments)
+        )
         try:
-            await asyncio.shield(deletion)
+            result = await asyncio.shield(deletion)
         except asyncio.CancelledError:
             # The thread can still commit after a client disconnect. Observe its
             # outcome before releasing the publication lock.
@@ -424,7 +438,7 @@ async def delete(identity: UUID, request: Request, current=Depends(service)):
             registry.invalidate(identity)
             raise
         registry.invalidate(identity)
-    return await run_in_threadpool(current.cleanup, identity)
+    return result
 
 
 @router.get("/deletions")

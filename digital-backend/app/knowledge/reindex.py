@@ -19,13 +19,16 @@ from app.knowledge.lexical import tokenize
 from app.knowledge.repository import KnowledgeError, KnowledgeRepository, project_connection
 
 
-def rebuild(repository, document_id, embed=None):
+def rebuild(repository, document_id, embed=None, *, parse_version=None,
+            check_publish=None, record_publish=None):
     document_id = UUID(str(document_id))
     with repository.transaction() as connection:
         document = repository._document(connection, document_id)
         if document["status"] != "ready" or not document["active_parse_version"]:
             raise KnowledgeError("CONTENT_NOT_READY", "资料尚未准备完成", 409)
         version = document["active_parse_version"]
+        if parse_version is not None and version != parse_version:
+            raise KnowledgeError("SCOPE_INVALID", "资料已变更，原索引未被覆盖", 409)
         rows = repository._blocks(connection, document)
     blocks = [SourceBlock.model_validate(row) for row in rows]
     chunks = make_chunks(blocks)
@@ -52,6 +55,8 @@ def rebuild(repository, document_id, embed=None):
             or current["active_parse_version"] != version
         ):
             raise KnowledgeError("SCOPE_INVALID", "资料已变更，原索引未被覆盖", 409)
+        if check_publish is not None:
+            check_publish(connection)
         connection.execute(
             "DELETE FROM document_chunks WHERE document_id=%s AND parse_version=%s",
             [document_id, version],
@@ -100,6 +105,8 @@ def rebuild(repository, document_id, embed=None):
                     "INSERT INTO document_chunk_terms(chunk_id,term,frequency) VALUES(%s,%s,%s)",
                     terms,
                 )
+        if record_publish is not None:
+            record_publish(connection, len(chunks))
     return len(chunks)
 
 

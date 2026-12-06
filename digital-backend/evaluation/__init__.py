@@ -1,1 +1,1 @@
-"""Offline evaluation helpers excluded from the application package."""
+"""The fixed retrieval evaluator shared by the runtime and historical probes."""

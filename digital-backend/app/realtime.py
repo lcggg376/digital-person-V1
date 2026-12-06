@@ -97,7 +97,9 @@ class Dictation:
 @router.websocket("/api/v1/realtime")
 async def realtime(socket: WebSocket):
     origin = socket.headers.get("origin")
-    if origin and origin not in socket.app.state.mimo.settings.cors_origins:
+    settings = socket.app.state.mimo.settings
+    # The release BFF already validates the normalized origin before routing.
+    if not settings.release_origin and origin and origin not in settings.cors_origins:
         await socket.close(code=1008)
         return
     await socket.accept()

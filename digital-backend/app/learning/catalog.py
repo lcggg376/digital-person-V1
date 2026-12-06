@@ -1,6 +1,7 @@
 """Material topics and read models for saved, versioned learning records."""
 
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import datetime
 from fractions import Fraction
 from secrets import choice
@@ -27,7 +28,7 @@ _LATEST_ROUND = " ORDER BY r.created_at DESC,r.id DESC LIMIT 1"
 _CURRENT_ROUND = _DOCUMENT_ROUNDS + _LATEST_ROUND
 
 
-def _name(value):
+def normalize_topic_name(value):
     name = value.strip()
     if not name or "\x00" in name:
         raise KnowledgeError("LEARNING_TOPIC_NAME", "请填写有效的主题名称", 422)
@@ -89,16 +90,17 @@ class LearningCatalog:
                 [document_id],
             ).fetchall()
 
-    def create_topic(self, document_id, name):
-        with self.repository.transaction() as connection:
+    def create_topic(self, document_id, name, *, connection=None):
+        context = self.repository.transaction() if connection is None else nullcontext(connection)
+        with context as connection:
             self.repository._document(connection, document_id, lock=True)
             return connection.execute(
                 f"""INSERT INTO learning_topics(id,document_id,name) VALUES(%s,%s,%s)
                 RETURNING {_TOPIC_COLUMNS}""",
-                [uuid4(), document_id, _name(name)],
+                [uuid4(), document_id, normalize_topic_name(name)],
             ).fetchone()
 
-    def change_topic(self, topic_id, name, enabled):
+    def change_topic(self, topic_id, name, enabled, *, record_change=None):
         with self.repository.transaction() as connection:
             row = connection.execute(
                 "SELECT document_id FROM learning_topics WHERE id=%s", [topic_id]
@@ -106,11 +108,14 @@ class LearningCatalog:
             if row is None:
                 raise KnowledgeError("LEARNING_TOPIC_NOT_FOUND", "学习主题不存在", 404)
             self.repository._document(connection, row["document_id"], lock=True)
-            return connection.execute(
+            updated = connection.execute(
                 f"""UPDATE learning_topics SET name=COALESCE(%s,name),enabled=COALESCE(%s,enabled)
                 WHERE id=%s RETURNING {_TOPIC_COLUMNS}""",
-                [_name(name) if name is not None else None, enabled, topic_id],
+                [normalize_topic_name(name) if name is not None else None, enabled, topic_id],
             ).fetchone()
+            if record_change is not None:
+                record_change(connection, updated)
+            return updated
 
     def candidates(self):
         with self.repository.transaction() as connection:

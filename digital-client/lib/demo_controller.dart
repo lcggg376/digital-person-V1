@@ -31,6 +31,11 @@ class _AssessmentDictation {
 }
 
 class DemoController extends ChangeNotifier {
+  static const _configuredApi = String.fromEnvironment(
+    'API_URL',
+    defaultValue: 'http://127.0.0.1:8000',
+  );
+
   DemoController({
     String? conversationId,
     this.journal,
@@ -42,10 +47,7 @@ class DemoController extends ChangeNotifier {
     this.requestTimeout = const Duration(seconds: 65),
   }) : api =
            apiUrl ??
-           const String.fromEnvironment(
-             'API_URL',
-             defaultValue: 'http://127.0.0.1:8000',
-           ),
+           (_configuredApi == 'same-origin' ? Uri.base.origin : _configuredApi),
        client = client ?? http.Client(),
        recorder = recorder ?? AudioRecorder(),
        createPlayer = createPlayer ?? AudioPlayer.new,

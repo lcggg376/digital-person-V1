@@ -3,10 +3,16 @@ from functools import partial
 from secrets import token_bytes
 
 from fastapi import FastAPI
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException
 
+from app.admin import common as admin_common
+from app.admin import jobs as admin_jobs
+from app.admin import resources as admin_resources
+from app.admin.deployment import ADMIN_API, LocalAdminBoundary, ReleaseFiles, is_admin_api
 from app.agent_harness.history import DeliveredProofs
 from app.agent_harness.provider import DeepSeekAgent
 from app.api.router import api_router
@@ -26,6 +32,34 @@ from app.personality import router as personality_router
 from app.realtime import router as realtime_router
 from app.speech import router as speech_router
 from app.voice import VoiceInput
+
+_ADMIN_FORM_FIELDS = {
+    "display_name", "subject", "course", "topic", "title", "name", "active", "enabled",
+    "revision", "version", "modules", "model_mode", "document_ids", "file", "decision",
+    "kind", "content", "style", "addressing", "persona", "teaching", "document_id",
+    "category", "body", "scenes", "banned_phrases", "chapter_id", "action",
+    "personal_note", "evidence_ids",
+    "classification.subject", "classification.course", "classification.topic",
+    "relation.type", "relation.from", "relation.to",
+}
+
+
+def _admin_validation_fields(issues):
+    field_errors = {}
+    for issue in issues:
+        location = issue["loc"]
+        if len(location) < 2 or location[0] != "body":
+            continue
+        field = ".".join(part for part in location[1:] if isinstance(part, str))
+        if field not in _ADMIN_FORM_FIELDS:
+            continue
+        maximum = issue.get("ctx", {}).get("max_length")
+        if issue["type"] == "string_too_long" and isinstance(maximum, int):
+            message = f"最多填写 {maximum} 个字符"
+        else:
+            message = "请检查该字段的格式或长度"
+        field_errors.setdefault(field, message)
+    return field_errors
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -68,23 +102,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @application.exception_handler(RequestValidationError)
     async def validation_error(request, error):
+        details = {"code": "INVALID_REQUEST", "message": "输入格式或长度无效", "retryable": False}
+        if is_admin_api(request.url.path):
+            field_errors = _admin_validation_fields(error.errors())
+            if field_errors:
+                details["field_errors"] = field_errors
+        return JSONResponse({"error": details}, status_code=422)
+
+    @application.exception_handler(HTTPException)
+    async def missing_admin_route(request, error):
+        if not is_admin_api(request.url.path) or error.status_code not in {404, 405}:
+            return await http_exception_handler(request, error)
+        missing = error.status_code == 404
         return JSONResponse(
             {
                 "error": {
-                    "code": "INVALID_REQUEST",
-                    "message": "输入格式或长度无效",
+                    "code": "NOT_FOUND" if missing else "METHOD_NOT_ALLOWED",
+                    "message": "未找到管理资源" if missing else "该资源不支持此操作",
                     "retryable": False,
                 }
             },
-            status_code=422,
+            status_code=error.status_code,
+            headers=error.headers,
         )
 
-    if settings.cors_origins:
+    application.add_middleware(
+        LocalAdminBoundary,
+        release=bool(settings.release_origin),
+        origin=settings.release_origin or settings.admin_api_origin,
+        development_origins=settings.cors_origins,
+    )
+    if settings.cors_origins and not settings.release_origin:
         application.add_middleware(
             CORSMiddleware,
             allow_origins=settings.cors_origins,
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-            allow_headers=["Authorization", "Content-Type"],
+            allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
+            expose_headers=["Location"],
         )
 
     application.include_router(api_router)
@@ -97,6 +151,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(personality_router)
     application.include_router(mood_router)
     application.include_router(memory_router)
+    application.include_router(admin_common.router, prefix=ADMIN_API)
+    application.include_router(admin_jobs.router, prefix=ADMIN_API)
+    application.include_router(admin_resources.router, prefix=ADMIN_API)
+    if settings.release_origin:
+        application.mount("/admin", ReleaseFiles(settings.admin_build), name="admin")
+        application.mount("/", ReleaseFiles(settings.learning_build), name="learning")
     return application
 
 

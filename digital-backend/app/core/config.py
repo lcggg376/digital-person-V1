@@ -16,6 +16,10 @@ class Settings(BaseSettings):
 
     app_name: str = "Digital Person API"
     cors_origins: list[str] = []
+    release_origin: str | None = None
+    admin_api_origin: str = "http://127.0.0.1:8000"
+    learning_build: Path = BACKEND_ROOT.parent / "digital-client" / "build" / "web"
+    admin_build: Path = BACKEND_ROOT.parent / "digital-admin" / "dist"
     mimo_api_key: SecretStr = SecretStr("")
     mimo_base_url: str = "https://api.xiaomimimo.com/v1"
     mimo_asr_model: str = "mimo-v2.5-asr"

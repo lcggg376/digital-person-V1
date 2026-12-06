@@ -17,13 +17,16 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 PROJECT = Path(__file__).resolve().parents[1]
-FIXTURES = PROJECT / "scripts/fixtures/agent-harness-v3-1"
-EXPECTED_HASHES = {
-    "excel-conditional-sum.md": "7d55558b96bb176bc721f880b8a74738b54436550a6c5bfd23c87b958a3201eb",
-    "spreadsheet-archive.md": "eaa367096472324ef2f444f009b9e203516cadbecd743162ee5a47d42bbc6366",
-}
-EXCEL, ARCHIVE = EXPECTED_HASHES
-QUESTION = "只依据所选资料。复制分类求和公式后，类别条件怎么固定？"
+sys.path.insert(0, str(PROJECT / "digital-backend"))
+
+from evaluation_suites.agent import (
+    EXCEL,
+    EXPECTED_HASHES,
+    FIXTURES,
+    QUESTION,
+    condition_answer,
+)
+
 AGENT_LOG = "uvicorn.error.agent_harness"
 KNOWLEDGE_LOG = "uvicorn.error.knowledge"
 AGENT_EVENT = (
@@ -262,14 +265,6 @@ def check_citation(client, source, wanted):
         and (result["locator"] or {}).get("paragraph") == 2
         and "$D$2" in quote,
     }
-
-
-def condition_answer(answer, citations):
-    return (
-        isinstance(answer, str)
-        and "$D$2" in answer.replace(r"\$", "$")
-        and any(source["condition_rule"] for source in citations)
-    )
 
 
 def ask(client, name, scope):
@@ -523,14 +518,13 @@ def ask_study(client, app, repository, scope):
 
 
 def run(settings, fixtures, output, mode):
-    from fastapi.testclient import TestClient
-
     from app.knowledge.api import KnowledgeService
     from app.knowledge.files import KnowledgeFiles
     from app.knowledge.repository import KnowledgeRepository, project_connection
     from app.knowledge.worker import DocumentWorker
     from app.main import create_app
     from app.personality import PersonalityStore
+    from fastapi.testclient import TestClient
 
     identity = uuid4().hex
     repository = KnowledgeRepository(project_connection(), schema=f"knowledge_test_{identity}")
@@ -582,7 +576,6 @@ def main():
         print("已核对两份自编资料的锁定版本")
         return 0
 
-    sys.path.insert(0, str(PROJECT / "digital-backend"))
     from app.core.config import Settings
 
     settings = Settings()

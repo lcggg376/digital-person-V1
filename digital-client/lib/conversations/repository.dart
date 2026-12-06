@@ -78,15 +78,45 @@ abstract interface class WholeDocumentOpeningStorage {
 
 const _wholeLearningIndex = '''CREATE UNIQUE INDEX whole_learning_record
   ON conversations(whole_learning_record_id) WHERE whole_learning_record_id IS NOT NULL''';
+const conversationSchemaVersion = 5;
+
+class ConversationHistoryError implements Exception {
+  const ConversationHistoryError(this.code, this.message);
+
+  final String code;
+  final String message;
+}
+
+const historyNeedsInitialization = ConversationHistoryError(
+  'HISTORY_NOT_INITIALIZED',
+  '此浏览器尚未创建会话库，请先打开学习端，再回来重试',
+);
+const historyNeedsMigration = ConversationHistoryError(
+  'HISTORY_MIGRATION_REQUIRED',
+  '请先在学习端升级会话库，再回来重试',
+);
+const historyUnavailable = ConversationHistoryError(
+  'HISTORY_UNAVAILABLE',
+  '无法读取本地会话库，请检查站点存储权限后重试',
+);
 
 class _ConversationDatabase extends GeneratedDatabase {
-  _ConversationDatabase(super.executor);
+  _ConversationDatabase(super.executor, {required this.existingOnly});
+  final bool existingOnly;
+
   @override
-  int get schemaVersion => 5;
+  int get schemaVersion => conversationSchemaVersion;
   @override
   Iterable<TableInfo> get allTables => const [];
   @override
-  MigrationStrategy get migration => MigrationStrategy(
+  MigrationStrategy get migration => existingOnly
+      ? MigrationStrategy(
+          onCreate: (_) async => throw historyNeedsInitialization,
+          onUpgrade: (_, from, to) async => throw historyNeedsMigration,
+        )
+      : _learningMigration;
+
+  MigrationStrategy get _learningMigration => MigrationStrategy(
     onCreate: (_) => transaction(() async {
       await customStatement('''CREATE TABLE conversations (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL,
@@ -160,8 +190,10 @@ class DriftConversationRepository
     QueryExecutor executor, {
     int Function()? clock,
     this.storageMode = 'sqlite',
-    this.writable = true,
-  }) : _db = _ConversationDatabase(executor),
+    bool writable = true,
+    bool readExistingOnly = false,
+  }) : writable = writable && !readExistingOnly,
+       _db = _ConversationDatabase(executor, existingOnly: readExistingOnly),
        _clock = clock ?? (() => DateTime.now().millisecondsSinceEpoch);
   final _ConversationDatabase _db;
   final int Function() _clock;
@@ -283,6 +315,34 @@ class DriftConversationRepository
       (await _rows('SELECT * FROM conversations ORDER BY updated_at DESC, id'))
           .map(_conversation)
           .toList();
+
+  Future<({List<ConversationRecord> records, int total})> readHistoryPage({
+    required int page,
+    required int perPage,
+  }) {
+    RangeError.checkValueInInterval(page, 1, 10000000, 'page');
+    RangeError.checkValueInInterval(perPage, 1, 100, 'perPage');
+    return _db.transaction(() async {
+      final total = (await _rows('SELECT COUNT(*) AS total FROM conversations'))
+          .single
+          .read<int>('total');
+      final rows = await _rows(
+        'SELECT * FROM conversations ORDER BY updated_at DESC, id LIMIT ? OFFSET ?',
+        [perPage, (page - 1) * perPage],
+      );
+      return (records: rows.map(_conversation).toList(), total: total);
+    });
+  }
+
+  Future<({ConversationRecord record, List<TurnRecord> turns})?> readHistory(
+    String id,
+  ) => _db.transaction(() async {
+    final record = (await _rows('SELECT * FROM conversations WHERE id=?', [
+      id,
+    ])).singleOrNull;
+    if (record == null) return null;
+    return (record: _conversation(record), turns: await turns(id));
+  });
 
   @override
   Future<ConversationRecord> create({String? id}) => _db.transaction(() async {

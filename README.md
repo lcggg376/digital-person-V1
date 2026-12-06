@@ -126,6 +126,31 @@ Invoke-RestMethod http://127.0.0.1:8000/api/v1/health
 
 使用结束后，在 Web、Worker 和 API 终端分别按 `Ctrl+C`，再运行 `.\scripts\knowledge-db.ps1 -Action stop`。下次从启动服务这一步继续。
 
+### 使用本机管理后台
+
+准备项目依赖后，从仓库根目录构建联合发布版。先停止占用原学习端地址的开发 Web 服务，保留已启动的本机数据库，并启动当前版本的资料 Worker。
+
+```powershell
+.\scripts\build-admin-release.ps1
+.\scripts\start-admin-release.ps1
+```
+
+打开 [管理后台](http://127.0.0.1:3000/admin/) 或 [原学习工作区](http://127.0.0.1:3000/)。同一 FastAPI BFF 托管两端和现有 HTTP、WebSocket。若原先使用 `http://localhost:3000`，使用 `-OriginHost localhost` 保留同一浏览器站点。会话正文仍保存在原浏览器配置，后台提示需要建库或升级时，先打开学习端，再回后台重试。
+
+正式后台只接受配置的本机 Host 和同源浏览器写入。无 `Origin` 和浏览器 Fetch Metadata 的本机脚本只沿用已支持的既有业务路径，包括聊天、实时语音、人格、资料入库与整理、学习记录和主题。管理写接口需要同源 `Origin`。开发模式沿用 `start-api.ps1` 中的 `DIGITAL_CORS_ORIGINS`，管理端开发来源有变动时按完整地址添加。 [写入边界与既有脚本路径](digital-backend/app/admin/deployment.py)
+
+资料重建和整体评测在 Worker 执行，关闭页面后可用原任务号继续查看。受控评测使用固定样例和替身。真实评测的固定样例会发到所选模块使用的已配置模型服务。新增审计、任务和报告由本机数据库及 `.data/admin-evaluation/` 保存。现有资料备份覆盖以后台的数据维护页面所列清单为准。
+
+回退时停止本次发布的 BFF 和 Worker，再启动上一版本的 API、Web 与 Worker，并继续使用原浏览器站点和数据库。管理数据采用独立迁移版本。保留 `.data/admin-evaluation/`，后续重新启用管理后台时可检查原有任务和报告。现有资料备份命令覆盖资料数据库和原件，评测产物目录由本机单独保存。两套版本切换和四条长任务的预期结果见发布验收。 [管理后台设计与验收](docs/design/小七管理后台设计_V1.md#7-验收)
+
+联合发布的自动化验收需要旧学习端的离线 Web 构建及管理后台上线前的 Git 提交。在构建新版之前，把旧版 `digital-client/build/web/` 保留到 `.cache/admin-legacy-web/`，或通过 `--legacy-build` 指向已有的旧版构建。两个探针都使用隔离的本机测试 schema。
+
+```powershell
+. .\scripts\dev-env.ps1
+node scripts/probe-admin-console.cjs --legacy-build .cache/admin-legacy-web
+.\digital-backend\.venv\Scripts\python.exe scripts/probe-admin-rollback.py --baseline ecfd31c
+```
+
 ## 系统如何工作
 
 [![小七系统架构。左侧展示浏览器、FastAPI、本机 Worker 和存储，右侧展示 MiMo 语音与 DeepSeek 语言模型。右下以 Excel 公式为例，展示 Agent 如何在所选资料内查找依据并返回带出处的回答。](docs/design/system-architecture.png)](docs/design/system-architecture.svg)

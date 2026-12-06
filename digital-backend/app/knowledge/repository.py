@@ -15,6 +15,8 @@ from app.demo import DemoError
 from app.knowledge.contracts import DocumentRecord, JobRecord
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+# This value is persisted by existing Worker versions and returned by the legacy API.
+CLEANUP_WAITING_FOR_INGESTION = "已移出资料库，等待旧处理任务停止后清理文件"
 _RECORD_STAGE_DURATION = """stage_ms=stage_ms || CASE WHEN stage_started_at IS NULL
     THEN '{}'::jsonb ELSE jsonb_build_object(stage, GREATEST(0,
     (EXTRACT(EPOCH FROM (clock_timestamp()-stage_started_at))*1000)::bigint)) END"""
@@ -23,6 +25,12 @@ _RECORD_STAGE_DURATION = """stage_ms=stage_ms || CASE WHEN stage_started_at IS N
 class KnowledgeError(DemoError):
     def __str__(self):
         return self.message
+
+
+class MetadataValidationError(KnowledgeError):
+    def __init__(self, message, field=None):
+        super().__init__("INVALID_METADATA", message, 422)
+        self.field = field
 
 
 def project_connection() -> dict:
@@ -130,44 +138,52 @@ class KnowledgeRepository:
     def import_document(
         self, request_id: UUID, name: str, format: str, size: int, digest: str, *, commit_file=None
     ):
+        with self.transaction() as connection:
+            return self.import_document_in(
+                connection, request_id, name, format, size, digest, commit_file=commit_file
+            )
+
+    def import_document_in(
+        self, connection, request_id: UUID, name: str, format: str, size: int, digest: str, *,
+        commit_file=None,
+    ):
         if not name.strip() or len(name) > 255 or format not in ("pdf", "docx", "markdown", "html"):
             raise KnowledgeError("INVALID_FILE", "文件名称或格式无效", 400)
-        with self.transaction() as connection:
-            connection.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", [str(request_id)]
-            )
-            # Serialize filesystem publication with orphan-original recovery.
-            connection.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
-                [self.schema + ":files"],
-            )
-            existing = connection.execute(
-                "SELECT * FROM import_requests WHERE request_id=%s", [request_id]
-            ).fetchone()
-            if existing:
-                if existing["sha256"] != digest or existing["format"] != format:
-                    raise KnowledgeError(
-                        "IMPORT_CONFLICT", "同一次上传标识对应了不同内容，请重新选择文件导入", 409
-                    )
-                return self._import_result(connection, existing)
-            document_id, job_id = uuid4(), uuid4()
-            connection.execute(
-                """INSERT INTO documents(id,original_name,display_name,format,file_size,sha256)
-                                  VALUES(%s,%s,%s,%s,%s,%s)""",
-                [document_id, name, name, format, size, digest],
-            )
-            connection.execute(
-                """INSERT INTO ingestion_jobs(id,document_id,generation,attempt,status)
-                                  VALUES(%s,%s,1,1,'queued')""",
-                [job_id, document_id],
-            )
-            connection.execute(
-                "INSERT INTO import_requests VALUES(%s,%s,%s,%s,%s)",
-                [request_id, digest, format, document_id, job_id],
-            )
-            if commit_file:
-                commit_file(document_id)
-            return self._import_result(connection, {"document_id": document_id, "job_id": job_id})
+        connection.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", [str(request_id)]
+        )
+        # Serialize filesystem publication with orphan-original recovery.
+        connection.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+            [self.schema + ":files"],
+        )
+        existing = connection.execute(
+            "SELECT * FROM import_requests WHERE request_id=%s", [request_id]
+        ).fetchone()
+        if existing:
+            if existing["sha256"] != digest or existing["format"] != format:
+                raise KnowledgeError(
+                    "IMPORT_CONFLICT", "同一次上传标识对应了不同内容，请重新选择文件导入", 409
+                )
+            return self._import_result(connection, existing)
+        document_id, job_id = uuid4(), uuid4()
+        connection.execute(
+            """INSERT INTO documents(id,original_name,display_name,format,file_size,sha256)
+               VALUES(%s,%s,%s,%s,%s,%s)""",
+            [document_id, name, name, format, size, digest],
+        )
+        connection.execute(
+            """INSERT INTO ingestion_jobs(id,document_id,generation,attempt,status)
+               VALUES(%s,%s,1,1,'queued')""",
+            [job_id, document_id],
+        )
+        connection.execute(
+            "INSERT INTO import_requests VALUES(%s,%s,%s,%s,%s)",
+            [request_id, digest, format, document_id, job_id],
+        )
+        if commit_file:
+            commit_file(document_id)
+        return self._import_result(connection, {"document_id": document_id, "job_id": job_id})
 
     def _import_result(self, connection, record):
         row = connection.execute(
@@ -244,21 +260,24 @@ class KnowledgeRepository:
                 "limit": limit,
             }
 
-    def update_metadata(self, document_id: UUID, changes: dict):
+    def update_metadata(self, document_id: UUID, changes: dict, *, record_change=None):
         if not changes or set(changes) - {"display_name", "subject", "course", "topic"}:
-            raise KnowledgeError("INVALID_METADATA", "名称或分类字段无效", 422)
+            raise MetadataValidationError("名称或分类字段无效")
         cleaned = {}
         for key, value in changes.items():
             if not isinstance(value, str) or len(value.strip()) > (
                 255 if key == "display_name" else 100
             ):
-                raise KnowledgeError("INVALID_METADATA", "名称或分类长度无效", 422)
+                raise MetadataValidationError("名称或分类长度无效", key)
             if key == "display_name" and not value.strip():
-                raise KnowledgeError("INVALID_METADATA", "名称不能为空", 422)
+                raise MetadataValidationError("名称不能为空", key)
             cleaned[key] = value.strip()
         with self.transaction() as connection:
-            self._document(connection, document_id, lock=True)
-            return self.public(self._write_metadata(connection, document_id, cleaned))
+            previous = self._document(connection, document_id, lock=True)
+            updated = self._write_metadata(connection, document_id, cleaned)
+            if record_change is not None:
+                record_change(connection, previous, updated)
+            return self.public(updated)
 
     @staticmethod
     def _write_metadata(connection, document_id, changes):
@@ -427,28 +446,31 @@ class KnowledgeRepository:
 
     def retry(self, document_id: UUID):
         with self.transaction() as connection:
-            self._recover(connection)
-            document = self._document(connection, document_id, lock=True)
-            if document["status"] == "ready":
-                raise KnowledgeError("ALREADY_READY", "资料已经可使用，无需重新处理", 409)
-            if document["status"] in ("queued", "running"):
-                job = connection.execute(
-                    "SELECT id FROM ingestion_jobs WHERE document_id=%s AND generation=%s",
-                    [document_id, document["generation"]],
-                ).fetchone()
-                return self.public({**document, "job_id": job["id"]})
-            generation, job_id = document["generation"] + 1, uuid4()
-            connection.execute(
-                """INSERT INTO ingestion_jobs(id,document_id,generation,attempt,status)
-                                  VALUES(%s,%s,%s,%s,'queued')""",
-                [job_id, document_id, generation, generation],
-            )
-            document = connection.execute(
-                """UPDATE documents SET generation=%s,status='queued',error=NULL,
-                updated_at=clock_timestamp() WHERE id=%s RETURNING *""",
-                [generation, document_id],
+            return self.retry_in(connection, document_id)
+
+    def retry_in(self, connection, document_id: UUID):
+        self._recover(connection)
+        document = self._document(connection, document_id, lock=True)
+        if document["status"] == "ready":
+            raise KnowledgeError("ALREADY_READY", "资料已经可使用，无需重新处理", 409)
+        if document["status"] in ("queued", "running"):
+            job = connection.execute(
+                "SELECT id FROM ingestion_jobs WHERE document_id=%s AND generation=%s",
+                [document_id, document["generation"]],
             ).fetchone()
-            return self.public({**document, "job_id": job_id})
+            return self.public({**document, "job_id": job["id"]})
+        generation, job_id = document["generation"] + 1, uuid4()
+        connection.execute(
+            """INSERT INTO ingestion_jobs(id,document_id,generation,attempt,status)
+               VALUES(%s,%s,%s,%s,'queued')""",
+            [job_id, document_id, generation, generation],
+        )
+        document = connection.execute(
+            """UPDATE documents SET generation=%s,status='queued',error=NULL,
+               updated_at=clock_timestamp() WHERE id=%s RETURNING *""",
+            [generation, document_id],
+        ).fetchone()
+        return self.public({**document, "job_id": job_id})
 
     def prepare_stage(self, job_id: UUID, owner: UUID, create_directory):
         with self.transaction() as connection:
@@ -808,7 +830,7 @@ class KnowledgeRepository:
             for key in ("id", "display_name", "deleted_at", "cleanup_pending", "cleanup_error")
         }
 
-    def delete(self, document_id):
+    def delete(self, document_id, *, record_change=None):
         with self.transaction() as connection:
             row = self._document(connection, document_id, lock=True, include_deleted=True)
             if not row["deleted_at"]:
@@ -844,6 +866,8 @@ class KnowledgeRepository:
                     [document_id],
                 )
                 self._remove_learning_assessment_evidence(connection, document_id)
+                if record_change is not None:
+                    record_change(connection)
             return self._deletion(row)
 
     @staticmethod
@@ -895,7 +919,7 @@ class KnowledgeRepository:
             ).fetchall()
             return {"items": [self._deletion(row) for row in rows], "total": total}
 
-    def cleanup(self, document_id, remove_files):
+    def cleanup(self, document_id, remove_files, *, record_change=None):
         with self.transaction() as connection:
             row = self._document(connection, document_id, lock=True, include_deleted=True)
             if not row["deleted_at"]:
@@ -909,7 +933,7 @@ class KnowledgeRepository:
             ).fetchone()
             message = None
             if live:
-                message = "已移出资料库，等待旧处理任务停止后清理文件"
+                message = CLEANUP_WAITING_FOR_INGESTION
             else:
                 try:
                     remove_files()
@@ -919,4 +943,6 @@ class KnowledgeRepository:
                 "UPDATE documents SET cleanup_pending=%s,cleanup_error=%s WHERE id=%s RETURNING *",
                 [message is not None, message, document_id],
             ).fetchone()
+            if record_change is not None:
+                record_change(connection, self._deletion(row))
             return self._deletion(row)

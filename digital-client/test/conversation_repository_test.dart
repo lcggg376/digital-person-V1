@@ -15,6 +15,28 @@ void main() {
     );
   });
   tearDown(() => repository.close());
+
+  test(
+    'admin readers page saved history with a stable order and total',
+    () async {
+      await repository.create(id: 'c');
+      now += 1;
+      await repository.create(id: 'z');
+      await repository.create(id: 'a');
+      await repository.create(id: 'b');
+
+      final first = await repository.readHistoryPage(page: 1, perPage: 2);
+      final second = await repository.readHistoryPage(page: 2, perPage: 2);
+      final empty = await repository.readHistoryPage(page: 3, perPage: 2);
+      expect(first.records.map((record) => record.id), ['a', 'b']);
+      expect(second.records.map((record) => record.id), ['z', 'c']);
+      expect(empty.records, isEmpty);
+      expect([first.total, second.total, empty.total], [4, 4, 4]);
+      expect((await repository.readHistory('z'))?.record.id, 'z');
+      expect(await repository.readHistory('missing'), isNull);
+    },
+  );
+
   TurnRecord question(
     String conversation, {
     GenerationStatus status = GenerationStatus.pending,
@@ -434,6 +456,20 @@ void main() {
       '{"id":"old-turn","conversationId":"old","ordinal":0,"source":"text","userText":"问题","assistantText":"回答","status":"completed","createdAt":1,"updatedAt":1}',
     ]);
     database.execute('PRAGMA user_version=1');
+    final reader = DriftConversationRepository(
+      NativeDatabase.opened(database, closeUnderlyingOnClose: false),
+      readExistingOnly: true,
+    );
+    await expectLater(
+      reader.readHistoryPage(page: 1, perPage: 25),
+      throwsA(isA<ConversationHistoryError>().having(
+        (error) => error.code,
+        'code',
+        'HISTORY_MIGRATION_REQUIRED',
+      )),
+    );
+    await reader.close();
+    expect(database.select('PRAGMA user_version').single['user_version'], 1);
     final migrated = DriftConversationRepository(
       NativeDatabase.opened(database, closeUnderlyingOnClose: false),
     );

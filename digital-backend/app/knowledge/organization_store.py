@@ -248,7 +248,7 @@ class OrganizationStore:
                 ).fetchone()
             return _public_job(row, document, include_suggestions=True)
 
-    def stop_job(self, document_id, job_id):
+    def stop_job(self, document_id, job_id, *, record_change=None):
         with self.repository.transaction() as connection:
             document = self.repository._document(
                 connection, document_id, lock=True, include_deleted=True
@@ -260,6 +260,8 @@ class OrganizationStore:
                    RETURNING *""",
                 [document_id, job_id],
             ).fetchone()
+            if row is not None and record_change is not None:
+                record_change(connection, row)
             if row is None:
                 row = connection.execute(
                     "SELECT * FROM organization_jobs WHERE document_id=%s AND id=%s",
@@ -273,7 +275,7 @@ class OrganizationStore:
     def _public_chapter(chapter):
         return {key: chapter[key] for key in ("id", "title", "level", "available")}
 
-    def enqueue(self, document_id, chapter_id, request_id):
+    def enqueue(self, document_id, chapter_id, request_id, *, record_change=None):
         document_id = UUID(str(document_id))
         chapter_id = UUID(str(chapter_id)) if chapter_id is not None else None
         with self.repository.transaction() as connection:
@@ -303,6 +305,8 @@ class OrganizationStore:
                     "SELECT * FROM organization_jobs WHERE id=%s", [request_id]
                 ).fetchone()
                 return self._existing_request(existing, document, chapter_id)
+            if record_change is not None:
+                record_change(connection, job)
             return _public_job(job, document)
 
     @staticmethod
@@ -815,7 +819,9 @@ class OrganizationStore:
         }
         return row["id"], chapter, result
 
-    def review(self, document_id, suggestion_id, change):
+    def review(
+        self, document_id, suggestion_id, change, *, record_change=None, project_result=None
+    ):
         with self.repository.transaction() as connection:
             document = self.repository._document(connection, document_id, lock=True)
             row = connection.execute(
@@ -835,6 +841,12 @@ class OrganizationStore:
                     [document_id, document["active_parse_version"]],
                 ).fetchall()
             }
+
+            def project(result):
+                if project_result is not None:
+                    return project_result(connection)
+                return _public_suggestion(result, document, active)
+
             action = change.get("action")
             if action not in {"accept", "edit", "reject"}:
                 raise KnowledgeError("INVALID_REVIEW", "审核操作无效", 422)
@@ -847,7 +859,7 @@ class OrganizationStore:
             status = "rejected" if action == "reject" else "accepted"
             if row["status"] != "pending":
                 if row["status"] == status and action != "edit":
-                    return _public_suggestion(row, document, active)
+                    return project(row)
                 raise KnowledgeError("SUGGESTION_REVIEWED", "此建议已审核，请刷新", 409)
             if action == "edit":
                 self._edit(row, change, active)
@@ -872,7 +884,9 @@ class OrganizationStore:
                 ],
             ).fetchone()
             result["current_chapter_ids"] = row["current_chapter_ids"]
-            return _public_suggestion(result, document, active)
+            if record_change is not None:
+                record_change(connection, result)
+            return project(result)
 
     @staticmethod
     def _edit(row, change, active):

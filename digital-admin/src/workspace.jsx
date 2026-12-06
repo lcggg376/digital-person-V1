@@ -1,0 +1,205 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Alert, Box, Button, Card, CardContent, Chip, LinearProgress, Stack, Typography,
+} from '@mui/material';
+import {
+  DataTable, List, RecordContextProvider, Title, TopToolbar, useDataProvider, useGetOne,
+  useListContext,
+} from 'react-admin';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { listPath, recordPath, returnPath, sourcePath, sourceReturnTarget, withCurrent } from './routes.js';
+
+export const statusLabels = {
+  available: '可用', queued: '排队中', running: '运行中', ready: '可检索',
+  succeeded: '成功', partially_succeeded: '部分成功', failed: '失败', cancelled: '已取消',
+  completed: '已完成', stopped: '已停止', pending: '待处理', accepted: '已确认',
+  rejected: '已拒绝', interrupted: '已中断', healthy: '正常', ok: '正常',
+  unavailable: '不可用', unconfigured: '未配置', degraded: '异常',
+  deleted: '已删除', missing: '缺失', mismatch: '版本不匹配',
+};
+
+const statusColors = {
+  available: 'success', ready: 'success', completed: 'success', succeeded: 'success', accepted: 'success',
+  running: 'info', partially_succeeded: 'warning', interrupted: 'warning',
+  failed: 'error', rejected: 'error', unavailable: 'error', deleted: 'warning',
+};
+
+export function Status({ value }) {
+  if (value == null || value === '') return '—';
+  return <Chip size="small" variant="outlined" color={statusColors[value] ?? 'default'} label={statusLabels[value] ?? value} />;
+}
+
+export function TextValue({ value }) {
+  if (value == null || value === '') return '—';
+  if (typeof value === 'boolean') return value ? '是' : '否';
+  if (typeof value !== 'object') return String(value);
+  if (Array.isArray(value) && value.length === 0) return '—';
+  if (Array.isArray(value) && value.every((item) => typeof item !== 'object')) return value.join('、');
+  return (
+    <Box component="details">
+      <summary>查看明细</summary>
+      <Box component="pre" sx={{ overflowX: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+        {JSON.stringify(value, null, 2)}
+      </Box>
+    </Box>
+  );
+}
+
+export function Readout({ record, fields }) {
+  return (
+    <Box component="dl" sx={{ m: 0, display: 'grid', gap: 1, gridTemplateColumns: { xs: '1fr', sm: 'minmax(100px, 1fr) 3fr' } }}>
+      {fields.map(({ source, label, render }) => (
+        <Definition key={source} label={label} value={render ? render(record) : <TextValue value={record[source]} />} />
+      ))}
+    </Box>
+  );
+}
+
+function Definition({ label, value }) {
+  return (
+    <>
+      <Typography component="dt" color="text.secondary">{label}</Typography>
+      <Box component="dd" sx={{ m: 0, overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }}>{value}</Box>
+    </>
+  );
+}
+
+export const field = (source, label, render, disableSort = false) => ({ source, label, render, disableSort });
+export const statusField = (source = 'status', label = '状态') => field(source, label, (record) => <Status value={record[source]} />);
+
+export function SourceButton({ to, children, ...props }) {
+  const location = useLocation();
+  return <Button component={Link} to={to} state={withCurrent(location.state, location)} {...props}>{children}</Button>;
+}
+
+export function BackButton({ fallback, label = '返回' }) {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const provider = useDataProvider();
+  const request = useRef(null);
+  const [checkingLocation, setCheckingLocation] = useState(null);
+  useEffect(() => () => request.current?.abort(), [location.key]);
+  const trail = Array.isArray(location.state?.trail) ? location.state.trail : [];
+  const source = returnPath(trail.at(-1), null);
+  const previous = trail.slice(0, -1);
+  const search = new URLSearchParams(location.search);
+  if (source && location.pathname.startsWith('/admin/documents/') && search.has('blockId') && search.has('parseVersion')) {
+    const openSource = async (event) => {
+      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      request.current?.abort();
+      const controller = new AbortController();
+      request.current = controller;
+      setCheckingLocation(location.key);
+      try {
+        const target = await sourceReturnTarget(source, previous, (resource, params) => (
+          provider.getOne(resource, { ...params, signal: controller.signal })
+        ));
+        if (!controller.signal.aborted) navigate(target.path, { state: { trail: target.trail } });
+      } finally {
+        if (!controller.signal.aborted) setCheckingLocation(null);
+      }
+    };
+    return <Button component={Link} to={source} state={{ trail: previous }}
+      disabled={checkingLocation === location.key} onClick={openSource}>{label}</Button>;
+  }
+  return <Button component={Link} to={source ?? fallback} state={{ trail: previous }}>{label}</Button>;
+}
+
+export function SourceReference({ source, fallbackDocumentId, label = '查看原文' }) {
+  if (source.available === false || ['deleted', 'missing', 'unavailable', 'mismatch', 'stale'].includes(source.status)) {
+    return <Chip label="来源已失效" size="small" variant="outlined" />;
+  }
+  const path = sourcePath(source, fallbackDocumentId);
+  return path ? <SourceButton to={path} size="small">{label}</SourceButton> : <Typography variant="body2">原文位置不可用</Typography>;
+}
+
+export function ReadProblem({ error, onRetry, hasData = false, lastUpdated }) {
+  const localCode = error?.code ?? error?.body?.code;
+  const visitLearning = ['HISTORY_NOT_INITIALIZED', 'HISTORY_MIGRATION_REQUIRED'].includes(localCode);
+  const retry = error?.status !== 404 && error?.status !== 403;
+  return (
+    <Alert severity={hasData ? 'warning' : 'error'} action={retry && <Button color="inherit" onClick={onRetry}>重试读取</Button>}>
+      {error?.status === 404 ? '记录不存在或已失效' : error?.message ?? '暂时无法读取'}
+      {hasData && lastUpdated > 0 && `。已显示上次读取的结果（${new Date(lastUpdated).toLocaleTimeString('zh-CN')}）`}
+      {visitLearning && <Button component="a" href="/" size="small">打开学习端</Button>}
+    </Alert>
+  );
+}
+
+export function RecordTable({ fields, resource, onRowClick = undefined }) {
+  const { data, error, filterValues, isPending, page, perPage, refetch, setFilters, setPage, total } = useListContext();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const lastReadAt = useRef(0);
+  useEffect(() => {
+    if (total > 0 && page > Math.ceil(total / perPage)) setPage(Math.ceil(total / perPage));
+  }, [page, perPage, setPage, total]);
+  useEffect(() => { if (data && !error) lastReadAt.current = Date.now(); }, [data, error]);
+
+  if (isPending) return <LinearProgress aria-label="正在加载列表" />;
+  const filtered = Object.values(filterValues ?? {}).some((value) => value != null && value !== '');
+  return (
+    <Stack spacing={1}>
+      {error && <ReadProblem error={error} onRetry={refetch} hasData={Array.isArray(data) && lastReadAt.current > 0} lastUpdated={lastReadAt.current} />}
+      {total === 0 && !error && (
+        <Alert severity="info" action={filtered && <Button color="inherit" onClick={() => setFilters({})}>清除筛选</Button>}>
+          {filtered ? '无匹配结果' : '暂无记录'}
+        </Alert>
+      )}
+      {Boolean(data?.length) && (
+        <DataTable
+          bulkActionButtons={false}
+          rowClick={(id, _, record) => {
+            if (onRowClick) return onRowClick(id, record);
+            navigate(recordPath(resource, id), { state: withCurrent(location.state, location) });
+            return false;
+          }}
+        >
+          {fields.map(({ source, label, render, disableSort }) => (
+            <DataTable.Col key={source} source={source} label={label} disableSort={disableSort}
+              render={render ?? ((record) => <TextValue value={record[source]} />)} />
+          ))}
+        </DataTable>
+      )}
+    </Stack>
+  );
+}
+
+export function ResourceList({ resource, title, fields, filters, actions, sort, children }) {
+  return (
+    <List resource={resource} title={title} exporter={false} actions={actions ?? false} filters={filters}
+      sort={sort ?? { field: 'id', order: 'ASC' }} queryOptions={{ retry: false, placeholderData: undefined, onError: undefined }}
+      empty={false} error={false}>
+      {children ?? <RecordTable resource={resource} fields={fields} />}
+    </List>
+  );
+}
+
+export function RecordPage({ resource, id, title, fields, actions, children, afterRecord, queryOptions, fallback }) {
+  const params = useParams();
+  const result = useGetOne(resource, { id: id ?? params.id }, { retry: false, ...queryOptions });
+  const { data, dataUpdatedAt, error, isFetching, isPending, refetch } = result;
+  return (
+    <Stack spacing={2}>
+      <Title title={title} />
+      <TopToolbar>
+        <BackButton fallback={fallback ?? listPath(resource)} />
+        {data && !error && !isFetching && actions?.(data)}
+      </TopToolbar>
+      {isPending && <LinearProgress aria-label="正在加载详情" />}
+      {error && <ReadProblem error={error} onRetry={refetch} hasData={Boolean(data)} lastUpdated={dataUpdatedAt} />}
+      {data && error?.status !== 404 && error?.status !== 403 && (
+        <RecordContextProvider value={data}>
+          <Card><CardContent><Readout record={data} fields={fields} /></CardContent></Card>
+          {children?.(data, result)}
+        </RecordContextProvider>
+      )}
+      {data && error?.status !== 403 && afterRecord?.(data, result)}
+    </Stack>
+  );
+}
+
+export function Panel({ title, children }) {
+  return <Card><CardContent><Stack spacing={1.5}><Typography variant="h6">{title}</Typography>{children}</Stack></CardContent></Card>;
+}
