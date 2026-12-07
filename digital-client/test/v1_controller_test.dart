@@ -396,6 +396,7 @@ void main() {
         'document_qa',
         'guided_learning',
         'assessment_dictation',
+        'intent_routing',
       ]);
       socket.event(demo, 'session.ready', {'capabilities': []});
       await fixture.flush();

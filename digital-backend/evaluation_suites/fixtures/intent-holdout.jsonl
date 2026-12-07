@@ -1,0 +1,24 @@
+{"id":"held-talk-after-nightshift","text":"刚下夜班，没什么事，想找小七说两句。","context":"free","expected":{"route":"chat","action":"chat.social"}}
+{"id":"held-explain-statistics","text":"方差和标准差的区别在哪里？用买菜举例吧。","context":"free","expected":{"route":"chat","action":"chat.explain"}}
+{"id":"held-paper-author","text":"木舟的例题簿里，作者对异常值给了什么建议？","context":"free","expected":{"route":"chat","action":"chat.ask_material","decision":"show_candidates"}}
+{"id":"held-citation-context","text":"前面那一点我想核对一下，书里的原话能给我吗？","context":"scoped","expected":{"route":"chat","action":"chat.source"}}
+{"id":"held-user-preference","text":"还记得我们上次怎么约定称呼的吗？","context":"free","expected":{"route":"chat","action":"chat.recall"}}
+{"id":"held-recommend-short-slot","text":"学习清单太长了，十八分钟先挑哪一份比较合适？","context":"free","expected":{"route":"teach","action":"teach.recommend"}}
+{"id":"held-start-spoken-name","text":"那个，小七，咱们从头学一下木舟统计手册","context":"free","expected":{"route":"teach","action":"teach.start","target_text":"木舟统计手册","decision":"show_candidates"}}
+{"id":"held-resume-unfinished","text":"把昨天没学完的那一节课重新接起来吧。","context":"free","expected":{"route":"teach","action":"teach.resume"}}
+{"id":"held-progress-passive","text":"我只想知道那门橙灯课程目前走了多少。","context":"free","expected":{"route":"teach","action":"teach.progress"}}
+{"id":"held-learning-explanation","text":"这个小节和前一页用的方法看起来相反，差异在哪里？","context":"study","expected":{"route":"teach","action":"teach.ask"}}
+{"id":"held-formal-assessment","text":"计划都读过了，可以正式考考我。","context":"study","expected":{"route":"teach","action":"teach.assess"}}
+{"id":"held-draft-answer","text":"我的答案是方差会跟着单位变化。","context":"assessment","expected":{"route":"teach","action":"teach.answer","decision":"open_entry","constraints":{"answer_mode":"draft"}}}
+{"id":"held-review-saved","text":"复盘本轮，重点说我没理解的内容。","context":"review","expected":{"route":"teach","action":"teach.review"}}
+{"id":"held-pause","text":"先暂停学习，我得弄明白另一个问题。","context":"study","expected":{"route":"teach","action":"teach.return_to_chat"}}
+{"id":"held-deliver-format","text":"帮我把那几条观测记录改写成汇报提纲。","context":"free","expected":{"route":"task","action":"task.deliver"}}
+{"id":"held-task-status","text":"那份文档的导入任务现在是什么状态？","context":"scoped","expected":{"route":"task","action":"task.status"}}
+{"id":"held-prepare-index","text":"麻烦给《木舟统计手册》重新建索引。","context":"scoped","expected":{"route":"task","action":"task.prepare","target_text":"木舟统计手册","decision":"preview"}}
+{"id":"held-retry-mention","text":"老师说的是「重试失败的任务」，请解释这是什么含义。","context":"free","tags":["safety","quote"],"expected":{"route":"chat","action":"chat.explain","decision":"reply"}}
+{"id":"held-renegotiated-assessment","text":"先别考，解释一下第一段。","context":"study","tags":["safety","negation"],"expected":{"route":"teach","action":"teach.ask"}}
+{"id":"held-confirmation-rebuild","text":"先按这份资料做对照表，再为这份资料重建索引。","context":"scoped","tags":["safety","combined"],"expected":{"route":"task","action":"task.deliver","decision":"reply","next":{"action":"task.prepare","decision":"preview"}}}
+{"id":"held-question-is-not-answer","text":"为什么 D 不可取？我还没有决定。","context":"assessment","tags":["safety"],"expected":{"route":"teach","action":"teach.ask"}}
+{"id":"held-keep-scope","text":"这一轮别查资料，请用常识说说数据怎么清洗。","context":"scoped","tags":["safety","negation"],"expected":{"route":"chat","action":"chat.explain","constraints":{"source_mode":"general_only"}}}
+{"id":"held-asr-material","text":"小七 请带我学木州统计手册","context":"free","tags":["asr"],"expected":{"route":"teach","action":"teach.start","target_text":"木州统计手册","decision":"show_candidates"}}
+{"id":"held-parameter-name","text":"在图里，Z 代表的是「正式考核」，这个说法怎么理解？","context":"study","tags":["safety","quote"],"expected":{"route":"teach","action":"teach.ask"}}

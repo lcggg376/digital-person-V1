@@ -417,27 +417,47 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
   Future<void> submitFromComposer(
     String text, {
     VoidCallback? onAccepted,
+    bool followUpQuestion = false,
   }) async {
     final value = text.trim();
     if (value.isEmpty ||
         !acceptsComposerText ||
         widget.demo.dictatingAssessment)
       return;
-    if (answering) {
-      final id = question['id'];
-      if (id is! String) return;
-      await run(
-        'document-answer',
-        inputs: {'question_id': id, 'text': value},
-        onSavedInput: onAccepted,
-      );
-    } else {
-      await run(
-        'document-ask',
-        inputs: {'text': value},
-        onSavedInput: onAccepted,
-      );
+    if (answering && !followUpQuestion) {
+      if (saveAnswerDraft(value)) onAccepted?.call();
+      return;
     }
+    await run(
+      'document-ask',
+      inputs: {'text': value},
+      onSavedInput: onAccepted,
+    );
+  }
+
+  bool saveAnswerDraft(String text, {bool append = false}) {
+    if (!acceptsComposerText ||
+        !answering ||
+        question['id'] is! String ||
+        text.trim().isEmpty)
+      return false;
+    final previous = answer.text.trim();
+    final value = append && previous.isNotEmpty ? '$previous\n$text' : text;
+    if (value.length > 4000) return false;
+    answer.value = TextEditingValue(
+      text: value,
+      selection: TextSelection.collapsed(offset: value.length),
+    );
+    return true;
+  }
+
+  Future<void> startAssessment() async {
+    if (phase != 'study') return;
+    await run('document-assessment');
+  }
+
+  void showGeneralReply(String text) {
+    if (mounted) setState(() => reply = {'assistant_text': text});
   }
 
   void playFeedback(
@@ -1328,7 +1348,7 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
             )
           else
             field,
-          if (demo.audioAvailable)
+          if (!widget.stageMode && demo.audioAvailable)
             TextButton.icon(
               onPressed: dictating
                   ? demo.cancelAssessmentDictation
@@ -1485,8 +1505,7 @@ class WholeDocumentLearningPaneState extends State<WholeDocumentLearningPane> {
             _speechControls(text, feedback: false),
         ],
         if (busy) _operationNotice(),
-        if (phase == 'question' && !widget.stageMode)
-          _answerInput(compact: compactAnswer),
+        if (answering) _answerInput(compact: compactAnswer || widget.stageMode),
         if (phase == 'pending_review') ...[
           ReadingText(
             '已提交 · ${pendingAnswer['answer'] ?? ''}',

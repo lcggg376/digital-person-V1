@@ -423,6 +423,25 @@ void main() {
               body = {
                 'documents': [material],
               };
+            case '/api/v1/chat/intent':
+              final payload = jsonDecode(request.body);
+              if (payload['user_text'] != '接着刚才学') {
+                return http.Response('', 404);
+              }
+              expect(payload['paused_record_id'], 'round');
+              expect(payload.containsKey('learning'), isFalse);
+              body = {
+                'route': 'teach',
+                'action': 'teach.resume',
+                'decision': 'open_entry',
+                'entity': {
+                  'id': 'round',
+                  'record_id': 'round',
+                  'document_id': 'example',
+                  'label': '表格练习.md',
+                  'revision': 1,
+                },
+              };
             case '/api/v1/learning/whole-documents':
               final payload = jsonDecode(request.body);
               expect(payload['scope']['documents'], [
@@ -567,13 +586,28 @@ void main() {
         await settle();
         expect(manager.current?.conversation, original);
         expect(lesson, findsNothing);
+        expect(
+          await tester.runAsync(() => repository.learningSession(original)),
+          {'mode': 'paused', 'record_id': 'round'},
+        );
         if (compact) {
           await tester.tap(find.byTooltip('学习与会话'));
           await settle();
         }
         expect(find.text('暂无当前学习计划。'), findsOneWidget);
         expect(find.text('核对类别'), findsNothing);
-        await tester.tap(find.text('继续学习'));
+        if (compact) {
+          await tester.tap(find.text('继续学习'));
+        } else {
+          final closedInput = find.text('也可以打字和小七聊…');
+          if (closedInput.evaluate().isNotEmpty) {
+            await tester.tap(closedInput);
+          }
+          await tester.pump();
+          await tester.enterText(find.byType(TextField), '接着刚才学');
+          await tester.pump();
+          await tester.tap(find.text('发送'));
+        }
         await settle();
         expect(lesson, findsOneWidget);
         expect(opens, 1);

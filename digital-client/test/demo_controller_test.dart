@@ -249,6 +249,71 @@ void main() {
     await flush();
   });
 
+  test('negotiated voice intent stays out of reply history', () async {
+    final candidates = <String>[];
+    demo = DemoController(recorder: recorder, connect: (_) => socket);
+    demo.onIntentResult = (text, intent) {
+      expect(text, '按产品设计总结回答');
+      candidates.addAll(intent.options.map((option) => option.label));
+    };
+    await demo.toggleVoice();
+    expect(
+      socket.commands.first['payload']['capabilities'],
+      contains('intent_routing'),
+    );
+    socket.event(demo, 'session.ready', {
+      'capabilities': ['sentence_cues', 'intent_routing'],
+    });
+    await flush();
+    final turn = demo.turn!;
+    socket.event(demo, 'turn.input_committed');
+    socket.event(demo, 'intent.result', {
+      'text': '按产品设计总结回答',
+      'route': 'chat',
+      'action': 'chat.ask_material',
+      'decision': 'show_candidates',
+      'options': [
+        {'id': 'product', 'label': '产品设计总结'},
+      ],
+    });
+    await flush();
+    expect(candidates, isEmpty);
+    socket.event(demo, 'turn.completed');
+    socket.event(demo, 'turn.completed', {}, turn);
+    await flush();
+    expect(candidates, ['产品设计总结']);
+    expect(demo.messages, isEmpty);
+    expect(demo.busy, false);
+    expect(
+      socket.commands.where((command) => command['event'] == 'voice.start'),
+      hasLength(1),
+    );
+    await socket.incoming.close();
+  });
+
+  test('malformed voice intent finishes and allows a new turn', () async {
+    demo = DemoController(recorder: recorder, connect: (_) => socket);
+    demo.onIntentResult = (_, _) => fail('invalid intent was surfaced');
+    await demo.toggleVoice();
+    socket.event(demo, 'session.ready', {
+      'capabilities': ['sentence_cues', 'intent_routing'],
+    });
+    await flush();
+    final original = demo.turn!;
+    socket.event(demo, 'turn.input_committed');
+    socket.event(demo, 'intent.result', {'action': 5});
+    socket.event(demo, 'turn.completed');
+    await flush();
+    expect(demo.turn, isNull);
+    expect(demo.busy, false);
+    expect(demo.voiceOn, false);
+    expect(demo.error, contains('可重试'));
+    await demo.toggleVoice();
+    expect(demo.turn, isNot(original));
+    expect(demo.turn, isNotNull);
+    await socket.incoming.close();
+  });
+
   test(
     'text preserves ordered context, excludes failed messages, remains silent',
     () async {

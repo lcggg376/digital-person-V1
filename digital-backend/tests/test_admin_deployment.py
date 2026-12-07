@@ -79,6 +79,19 @@ def test_release_checks_host_and_limits_old_command_line_exception(release):
     assert no_origin.json()["error"]["code"] == "ORIGIN_FORBIDDEN"
 
 
+def test_release_intent_matches_native_and_browser_origin_policy(release, monkeypatch):
+    monkeypatch.setattr("app.intent_routing.resolve_candidates", lambda *args: [])
+    path = "/api/v1/chat/intent"
+    body = {"user_text": "查一下任务状态"}
+    native = release.post(path, json=body)
+    browser = release.post(path, json=body, headers={"origin": SITE})
+    assert native.status_code == browser.status_code == 200
+    assert native.json() == browser.json()
+    assert native.json()["entity"]["href"] == "/admin/jobs"
+    rejected = release.post(path, json=body, headers={"origin": "http://localhost:3001"})
+    assert rejected.status_code == 403
+
+
 def _start_realtime_session(release, site, *, origin=None):
     with release.websocket_connect(
         f"{site.replace('http', 'ws', 1)}/api/v1/realtime", headers={"origin": origin or site}

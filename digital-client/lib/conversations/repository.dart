@@ -56,6 +56,7 @@ abstract interface class LearningConversationStorage {
     String conversationId,
     String owner, {
     required bool teaching,
+    bool paused = false,
     String? recordId,
   });
 }
@@ -270,7 +271,11 @@ class DriftConversationRepository
     );
     if (rows.isEmpty) return {'mode': 'free', 'record_id': null};
     return {
-      'mode': rows.single.read<int>('teaching') == 1 ? 'teaching' : 'free',
+      'mode': switch (rows.single.read<int>('teaching')) {
+        1 => 'teaching',
+        2 => 'paused',
+        _ => 'free',
+      },
       'record_id': rows.single.readNullable<String>('record_id'),
     };
   }
@@ -280,6 +285,7 @@ class DriftConversationRepository
     String conversationId,
     String owner, {
     required bool teaching,
+    bool paused = false,
     String? recordId,
   }) => _db.transaction(() async {
     final owned = await _rows(
@@ -289,7 +295,7 @@ class DriftConversationRepository
     if (owned.isEmpty) throw const ConversationConflict();
     await _write(
       'INSERT INTO learning_sessions(conversation_id,teaching,record_id) VALUES(?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET teaching=excluded.teaching,record_id=excluded.record_id',
-      [conversationId, teaching ? 1 : 0, recordId],
+      [conversationId, paused ? 2 : (teaching ? 1 : 0), recordId],
     );
   });
 

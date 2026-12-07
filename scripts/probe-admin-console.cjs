@@ -79,9 +79,11 @@ async function fixture(options, builds, directory) {
   );
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('DIGITAL_')));
   env.PYTHONPATH = path.join(root, 'digital-backend');
-  const processHandle = spawn(python, ['-u', path.join(__dirname, 'admin-release-test-support.py'),
+  const args = ['-u', path.join(__dirname, 'admin-release-test-support.py'),
     '--runtime', directory, '--legacy-build', builds.legacy, '--learning-build', builds.learning,
-    '--admin-build', builds.admin], { cwd: root, env, windowsHide: true });
+    '--admin-build', builds.admin];
+  if (options.voiceText) args.push('--voice-text', options.voiceText);
+  const processHandle = spawn(python, args, { cwd: root, env, windowsHide: true });
   processHandle.stdin.on('error', () => {});
   let recentErrors = '';
   processHandle.stderr.on('data', (chunk) => { recentErrors = (recentErrors + chunk.toString()).slice(-7000); });

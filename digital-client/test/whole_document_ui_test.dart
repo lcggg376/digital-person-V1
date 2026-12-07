@@ -601,7 +601,10 @@ void main() {
                     stageMode: true,
                   ),
                 ),
-                TextField(controller: input),
+                TextField(
+                  key: const ValueKey('free-composer'),
+                  controller: input,
+                ),
                 TextButton(
                   onPressed: () => stage.currentState!.startVoice(
                     onAnswerTranscript: (text) => input.text = text,
@@ -611,7 +614,7 @@ void main() {
                 TextButton(
                   onPressed: () =>
                       stage.currentState!.submitFromComposer(input.text),
-                  child: const Text('提交答案'),
+                  child: const Text('发送'),
                 ),
               ],
             ),
@@ -641,18 +644,13 @@ void main() {
       expect(start['payload']['history'], isNull);
       final oldTurn = demo.turn;
       const transcript = '这题什么意思？';
+      final composer = find.byKey(const ValueKey('free-composer'));
       socket.event(demo, 'asr.final', {'text': transcript});
       await _settle(tester);
-      expect(
-        tester.widget<TextField>(find.byType(TextField)).controller!.text,
-        isEmpty,
-      );
+      expect(tester.widget<TextField>(composer).controller!.text, isEmpty);
       socket.event(demo, 'turn.completed');
       await _settle(tester);
-      expect(
-        tester.widget<TextField>(find.byType(TextField)).controller!.text,
-        transcript,
-      );
+      expect(tester.widget<TextField>(composer).controller!.text, transcript);
       expect(demo.messages, isEmpty);
       expect(actions, isEmpty);
       expect(
@@ -661,11 +659,11 @@ void main() {
       );
       socket.event(demo, 'asr.final', {'text': '迟到转写'}, oldTurn);
       await _settle(tester);
-      expect(
-        tester.widget<TextField>(find.byType(TextField)).controller!.text,
-        transcript,
-      );
-      await tester.enterText(find.byType(TextField), '复核可避免重计');
+      expect(tester.widget<TextField>(composer).controller!.text, transcript);
+      await tester.enterText(composer, '复核可避免重计');
+      await tester.tap(find.text('发送'));
+      await _settle(tester);
+      expect(actions, isEmpty);
       final submit = find.text('提交答案');
       await tester.ensureVisible(submit);
       await tester.tap(submit);
@@ -771,7 +769,7 @@ void main() {
     final pane = find.byKey(const ValueKey('learning-stage-pane'));
     expect(tester.widget<Material>(pane).color!.a, closeTo(.88, .001));
     expect(Theme.of(tester.element(pane)).textTheme.bodyMedium?.fontSize, 14);
-    expect(find.byType(TextField), findsNothing);
+    expect(find.byType(TextField), findsOneWidget);
     expect(stage.currentState!.answering, true);
     expect(find.text(explanationLabel), findsNothing);
     expect(
@@ -803,6 +801,11 @@ void main() {
         onAccepted: () => accepted++,
       ),
     );
+    await _settle(tester);
+    expect(actions, ['document-ask', 'document-ask']);
+    final submit = find.text('提交答案');
+    await tester.ensureVisible(submit);
+    await tester.tap(submit);
     await _settle(tester);
     expect(find.text('复习建议 · 下次练习独立核对汇总表'), findsOneWidget);
     expect(find.text(explanationLabel), findsOneWidget);

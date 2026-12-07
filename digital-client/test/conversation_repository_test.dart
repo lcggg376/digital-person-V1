@@ -208,6 +208,17 @@ void main() {
     expect(await repository.learningReferences(conversation.id), [
       'learning-1',
     ]);
+    await repository.saveLearningSession(
+      conversation.id,
+      'page-a',
+      teaching: false,
+      paused: true,
+      recordId: 'whole-doc-record',
+    );
+    expect(await repository.learningSession(conversation.id), {
+      'mode': 'paused',
+      'record_id': 'whole-doc-record',
+    });
     await expectLater(
       repository.addLearningReference(conversation.id, 'page-b', 'learning-2'),
       throwsA(isA<ConversationConflict>()),

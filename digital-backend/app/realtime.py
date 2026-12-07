@@ -20,10 +20,13 @@ from app.demo import (
     ChatInput,
     DemoError,
     answer_turn,
+    intent_answer_text,
     log_knowledge_delivery,
     parse_answer_scope,
+    route_model,
     validate_answer_scope,
 )
+from app.intent_routing import decide
 from app.knowledge.active_turns import ActiveTurn
 from app.speech import render_speech
 
@@ -117,6 +120,8 @@ async def realtime(socket: WebSocket):
     sentence_cues = False
     guided_learning = False
     assessment_dictation = False
+    intent_routing = False
+    intent_context = {}
 
     async def emit(event, payload=None, *, verify=None, deadline=None, on_sent=None, lease=None):
         nonlocal output_seq
@@ -256,11 +261,13 @@ async def realtime(socket: WebSocket):
             },
         )
 
-    async def answer(audio, captured, captured_learning, captured_dictation):
+    async def answer(audio, captured, captured_learning, captured_dictation, captured_intent):
         nonlocal phase, scope_token
         captured_turn, captured_scope = captured.turn_id, captured.scope
+        reply_history = captured.history
         harness = None
         lease = None
+        source_mode = None
         try:
             text = await socket.app.state.mimo.transcribe(audio)
             if captured_dictation is not None:
@@ -275,12 +282,49 @@ async def realtime(socket: WebSocket):
                     registry.unregister(scope_token)
                     scope_token = None
                 return
+            if intent_routing:
+                decision = await decide(
+                    socket,
+                    text,
+                    scope=captured_scope,
+                    learning=captured_learning,
+                    model=route_model(socket.app.state),
+                    channel="voice",
+                    **captured_intent,
+                )
+                learning_followup = (
+                    decision["action"] == "teach.ask"
+                    and decision["decision"] == "open_entry"
+                    and captured_learning is not None
+                )
+                if (
+                    decision.get("next")
+                    or decision["decision"] != "reply" and not learning_followup
+                ):
+                    await emit("intent.result", {"text": text, **decision})
+                    await emit("turn.completed")
+                    if scope_token is not None:
+                        registry.unregister(scope_token)
+                        scope_token = None
+                    phase = "idle"
+                    return
+                source_mode = decision["constraints"].get("source_mode")
+                if source_mode == "general_only":
+                    if captured_scope is not None or captured_learning is not None:
+                        reply_history = []
+                    captured_scope = captured_learning = None
+                    if scope_token is not None:
+                        registry.unregister(scope_token)
+                        scope_token = None
             if captured_scope is not None and captured_learning is None:
                 pairs = captured.harness_history or socket.app.state.delivered_proofs.recover(
                     captured.conversation_id, captured_scope, captured.history
                 )
                 harness = Turn.start(captured_turn, captured.conversation_id, pairs)
-            if captured_learning is not None and _LEARNING_EXIT.fullmatch(text.strip()):
+            if (
+                not intent_routing and captured_learning is not None
+                and _LEARNING_EXIT.fullmatch(text.strip())
+            ):
                 phase = "idle"
                 await emit("learning.exit_requested", {"text": text})
                 await emit("turn.completed")
@@ -289,7 +333,8 @@ async def realtime(socket: WebSocket):
                     scope_token = None
                 return
             if (
-                captured_learning is None
+                not intent_routing
+                and captured_learning is None
                 and guided_learning
                 and _LEARNING_REQUEST.fullmatch(text.strip())
             ):
@@ -318,8 +363,8 @@ async def realtime(socket: WebSocket):
                     result = await answer_turn(
                         socket.app,
                         socket,
-                        text,
-                        captured.history,
+                        intent_answer_text(text, source_mode),
+                        reply_history,
                         captured_scope,
                         captured.retrieval_mode,
                         harness=harness,
@@ -339,7 +384,7 @@ async def realtime(socket: WebSocket):
                         record_id=captured_learning["record_id"],
                         revision=captured_learning["revision"],
                         operation_id=captured_turn,
-                        text=text,
+                        text=intent_answer_text(text, source_mode),
                         expected_scope=captured_scope,
                         conversation_id=captured.conversation_id,
                         harness_history=[pair.model_dump() for pair in captured.harness_history],
@@ -350,6 +395,8 @@ async def realtime(socket: WebSocket):
                     result = learning_result["message"]
             answer_text = result["speech_text"]
             payload = {"text": result["assistant_text"]}
+            if source_mode == "general_only":
+                payload["source_mode"] = source_mode
             if "recall_receipt" in result:
                 payload["recall_receipt"] = result["recall_receipt"]
             if captured_scope is not None or captured_learning is not None:
@@ -463,7 +510,9 @@ async def realtime(socket: WebSocket):
                         await emit("vad.speech_end", {"valid": True})
                         await emit("turn.input_committed")
                         await emit("capture.pause")
-                        worker = asyncio.create_task(answer(audio, context, learning, dictation))
+                        worker = asyncio.create_task(
+                            answer(audio, context, learning, dictation, intent_context)
+                        )
                         if scope_token is not None:
                             scope_token.task = worker
                     continue
@@ -503,6 +552,7 @@ async def realtime(socket: WebSocket):
                     sentence_cues = "sentence_cues" in capabilities
                     guided_learning = "guided_learning" in capabilities
                     assessment_dictation = "assessment_dictation" in capabilities
+                    intent_routing = "intent_routing" in capabilities
                     conversation = command_uuid(command["conversation_id"])
                     await emit(
                         "session.ready",
@@ -518,6 +568,7 @@ async def realtime(socket: WebSocket):
                                     "document_qa",
                                     "guided_learning",
                                     "assessment_dictation",
+                                    "intent_routing",
                                 )
                                 if value in capabilities
                             ],
@@ -536,6 +587,14 @@ async def realtime(socket: WebSocket):
                         continue
                     # Initialization errors belong to this requested turn, not its predecessor.
                     turn = requested_turn
+                    phase_hint = payload.get("learning_phase")
+                    intent_context = {
+                        "learning_phase": phase_hint
+                        if isinstance(phase_hint, str) and len(phase_hint) <= 80 else None,
+                        "pending_choice": payload.get("pending_choice") is True,
+                        "paused_record_id": command_uuid(payload["paused_record_id"])
+                        if intent_routing and payload.get("paused_record_id") is not None else None,
+                    }
                     learning = payload.get("learning")
                     dictation = None
                     if payload.get("dictation") is not None:

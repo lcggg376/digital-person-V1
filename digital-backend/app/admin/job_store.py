@@ -211,6 +211,7 @@ class JobStore:
         status=None,
         stage=None,
         recent_failure=False,
+        statement_timeout_ms=None,
     ):
         clauses, values = [], []
         for column, value in (("type", job_type), ("status", status), ("stage", stage)):
@@ -233,6 +234,11 @@ class JobStore:
         )
         with self.repository.transaction() as connection:
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            if statement_timeout_ms is not None:
+                connection.execute(
+                    "SELECT set_config('statement_timeout', %s, true)",
+                    [f"{statement_timeout_ms}ms"],
+                )
             view = _jobs_view(self.repository)
             count = connection.execute(
                 view + sql.SQL("SELECT count(*) AS total FROM jobs") + where, values

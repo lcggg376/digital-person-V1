@@ -11,6 +11,7 @@ import 'package:record/record.dart';
 import 'package:uuid/uuid.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import 'conversation_intent.dart';
 import 'conversations/journal.dart';
 import 'conversations/models.dart';
 import 'runtime_health/turn_activity.dart';
@@ -74,6 +75,10 @@ class DemoController extends ChangeNotifier {
   void Function(Map<String, dynamic>)? onLearningVoiceMessage;
   VoidCallback? onLearningRequested;
   VoidCallback? onLearningExitRequested;
+  void Function(String, ConversationIntent)? onIntentResult;
+  String? Function()? learningIntentPhase;
+  bool Function()? hasPendingIntentChoice;
+  String? Function()? pausedLearningRecord;
   VoidCallback? onAuthoredReply;
   bool writable = true;
   bool audioBlocked = false;
@@ -122,8 +127,12 @@ class DemoController extends ChangeNotifier {
   bool _supportsDocumentQa = false;
   bool _supportsGuidedLearning = false;
   bool _supportsAssessmentDictation = false;
+  bool _supportsIntentRouting = false;
+  (String, ConversationIntent)? _voiceIntentResult;
+  bool _waitingIntentCompletion = false;
   _AssessmentDictation? _dictation;
   bool _learningVoiceTurn = false;
+  String? _learningVoiceUtterance;
   Object? _openingVoice;
   int seq = 0, frameSeq = 0, audioSeq = 0, expectedBytes = 0, epoch = 0;
   int _serverSeq = 0;
@@ -305,6 +314,39 @@ class DemoController extends ChangeNotifier {
     }
   }
 
+  Future<ConversationIntent?> requestIntent(
+    String text, {
+    String? learningPhase,
+    bool pendingChoice = false,
+  }) async {
+    final learning = learningVoiceContext?.call();
+    final scope = learning?['scope'] ?? journal?.scope;
+    final paused = learning == null ? pausedLearningRecord?.call() : null;
+    final response = await client
+        .post(
+          Uri.parse('$api/api/v1/chat/intent'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'user_text': text.trim(),
+            if (scope != null) 'scope': scope,
+            if (learning != null)
+              'learning': {
+                'record_id': learning['record_id'],
+                'revision': learning['revision'],
+              },
+            if (learningPhase != null) 'learning_phase': learningPhase,
+            if (pendingChoice) 'pending_choice': true,
+            if (paused != null) 'paused_record_id': paused,
+          }),
+        )
+        .timeout(const Duration(milliseconds: 1500));
+    if (response.statusCode == 404 || response.statusCode == 405) return null;
+    if (response.statusCode != 200) throw StateError('暂时无法判断这句话');
+    return ConversationIntent.fromWire(
+      jsonDecode(utf8.decode(response.bodyBytes)),
+    );
+  }
+
   Future<bool> _checkScope(int current) async {
     final scope = journal?.scope;
     if (scope == null) return true;
@@ -324,7 +366,13 @@ class DemoController extends ChangeNotifier {
     }
   }
 
-  Future<void> sendText(String text, {VoidCallback? onAccepted}) async {
+  Future<void> sendText(
+    String text, {
+    VoidCallback? onAccepted,
+    VoidCallback? onCompleted,
+    String? sourceMode,
+    String? replyText,
+  }) async {
     if (!writable || inLibrary || busy || text.trim().isEmpty) return;
     if (text.trim().length > 4000) {
       error = '问题最多4000字';
@@ -334,10 +382,11 @@ class DemoController extends ChangeNotifier {
     final current = ++epoch;
     final autoSpeak = textAutoSpeak && audioAvailable;
     busy = true;
-    if (journal?.scope != null) status = '正在确认资料范围';
+    final scoped = sourceMode != 'general_only' && journal?.scope != null;
+    if (scoped) status = '正在确认资料范围';
     error = '';
     changed();
-    if (!await _checkScope(current)) {
+    if (scoped && !await _checkScope(current)) {
       if (current == epoch && !_closed) {
         busy = false;
         changed();
@@ -348,11 +397,13 @@ class DemoController extends ChangeNotifier {
     if (_closed || current != epoch) return;
     onAccepted?.call();
     busy = true;
-    status = journal?.scope == null ? '正在思考' : '正在检索资料并生成回答';
+    status = scoped ? '正在检索资料并生成回答' : '正在思考';
     error = '';
     changed();
-    final past = history;
-    final scoped = journal?.scope != null;
+    final temporarilyUnscoped =
+        sourceMode == 'general_only' &&
+        (journal?.scope != null || learningVoiceContext?.call() != null);
+    final past = temporarilyUnscoped ? const <Map<String, String>>[] : history;
     final harnessHistory = scoped ? scopedHarnessHistory() : const [];
     final userMessage = {
       'role': 'user',
@@ -382,17 +433,18 @@ class DemoController extends ChangeNotifier {
       final response = await _post('chat/respond', {
         'conversation_id': conversation,
         'turn_id': requestTurn,
-        'user_text': text.trim(),
+        'user_text': replyText ?? text.trim(),
         'history': past,
         if (scoped) 'scope': journal!.scope,
         if (scoped) 'retrieval_mode': retrievalMode,
         if (scoped) 'retrieval_mode_explicit': _retrievalModeExplicit,
+        if (scoped && sourceMode == 'material_only') 'source_mode': sourceMode,
         if (harnessHistory.isNotEmpty) 'harness_history': harnessHistory,
       }, timeout: scoped ? const Duration(seconds: 180) : null);
       if (current != epoch || _closed) return;
       final result = jsonDecode(utf8.decode(response.bodyBytes));
       final answer = result['assistant_text'] as String;
-      if (journal?.scope != null &&
+      if (scoped &&
           (result['citations'] is! List || result['speech_text'] is! String)) {
         throw Exception('请更新本机服务以支持资料问答');
       }
@@ -413,13 +465,17 @@ class DemoController extends ChangeNotifier {
         answerStatus: scoped
             ? AnswerStatus.fromWire(result['answer_status'])
             : null,
-        historyProof: scoped && result['history_proof'] is String
+        historyProof:
+            scoped &&
+                (replyText == null || replyText == text.trim()) &&
+                result['history_proof'] is String
             ? result['history_proof'] as String
             : null,
         recallReceipt: result['recall_receipt'],
       );
       if (current != epoch || _closed) return;
       onAuthoredReply?.call();
+      onCompleted?.call();
       status = '安静待机';
       if (autoSpeak) {
         await _render(
@@ -754,6 +810,7 @@ class DemoController extends ChangeNotifier {
             'document_qa',
             'guided_learning',
             'assessment_dictation',
+            'intent_routing',
           ],
         });
       } else {
@@ -807,6 +864,9 @@ class DemoController extends ChangeNotifier {
       return;
     }
     _learningVoiceTurn = learning != null;
+    _learningVoiceUtterance = null;
+    _voiceIntentResult = null;
+    _waitingIntentCompletion = false;
     turn = _uuid.v4();
     _libraryTurn = null;
     frameSeq = 0;
@@ -825,6 +885,13 @@ class DemoController extends ChangeNotifier {
         scopedHarnessHistory(),
       _ => const [],
     };
+    final learningPhase = _supportsIntentRouting
+        ? learningIntentPhase?.call()
+        : null;
+    final paused =
+        _supportsIntentRouting && learning == null && dictation == null
+        ? pausedLearningRecord?.call()
+        : null;
     command('voice.start', {
       if (dictation == null) 'history': history,
       if (scope != null) 'scope': scope,
@@ -837,6 +904,10 @@ class DemoController extends ChangeNotifier {
           'record_id': learning['record_id'],
           'revision': learning['revision'],
         },
+      if (learningPhase != null) 'learning_phase': learningPhase,
+      if (_supportsIntentRouting && hasPendingIntentChoice?.call() == true)
+        'pending_choice': true,
+      if (paused != null) 'paused_record_id': paused,
       if (dictation != null) 'dictation': dictation.binding,
     });
   }
@@ -971,6 +1042,9 @@ class DemoController extends ChangeNotifier {
       _supportsAssessmentDictation = (payload['capabilities'] as List).contains(
         'assessment_dictation',
       );
+      _supportsIntentRouting = (payload['capabilities'] as List).contains(
+        'intent_routing',
+      );
       if (journal?.scope != null && !_supportsDocumentQa) {
         await fail('请更新本机服务以支持资料语音问答');
         return;
@@ -988,6 +1062,23 @@ class DemoController extends ChangeNotifier {
             (event == 'asr.final' || event == 'llm.done')))
       return;
     switch (event) {
+      case 'intent.result':
+        if (!_supportsIntentRouting ||
+            _dictation != null ||
+            _waitingIntentCompletion) {
+          break;
+        }
+        _waitingIntentCompletion = true;
+        try {
+          final decision = ConversationIntent.fromWire(payload);
+          if (payload['text'] case final String text
+              when text.trim().isNotEmpty) {
+            _voiceIntentResult = (text, decision);
+          }
+        } on FormatException {
+          // Wait for the server's terminal event before enabling a retry.
+        }
+        break;
       case 'learning.requested':
         _activityFor(turn)?.finishActive(
           TurnActivityStage.recognition,
@@ -1034,25 +1125,24 @@ class DemoController extends ChangeNotifier {
         );
         activity.start(TurnActivityStage.response);
         if (journal?.scope != null) status = '正在检索资料并生成回答';
-        if (_learningVoiceTurn) break;
-        if (messages.any((m) => m['role'] == 'user' && m['turn_id'] == turn))
-          break;
-        messages.add({
-          'role': 'user',
-          'content': payload['text'],
-          'pending': 'true',
-          'source': 'voice',
-          'turn_id': turn!,
-        });
-        // Do not hold the WS event queue behind storage I/O. The journal serializes writes.
-        unawaited(journal?.begin(turn!, payload['text'], TurnSource.voice));
+        if (_learningVoiceTurn) {
+          _learningVoiceUtterance = payload['text'];
+        } else {
+          _recordVoiceQuestion(turn!, payload['text']);
+        }
         break;
       case 'llm.done':
         if (_dictation != null) {
           await fail('题卡转写返回了无效答复，可重试录音或改用文字');
           return;
         }
-        if (_learningVoiceTurn) {
+        final generalOnly = payload['source_mode'] == 'general_only';
+        if (_learningVoiceTurn && generalOnly) {
+          if (_learningVoiceUtterance case final String text) {
+            _recordVoiceQuestion(turn!, text);
+          }
+          onLearningVoiceMessage?.call({'text': payload['text']});
+        } else if (_learningVoiceTurn) {
           if (payload['learning_record'] is! Map) {
             await fail('本机服务未返回教学进度');
             return;
@@ -1064,13 +1154,14 @@ class DemoController extends ChangeNotifier {
             Map<String, dynamic>.from(payload as Map),
           );
         }
-        if (journal?.scope != null && payload['citations'] is! List) {
+        final scoped = journal?.scope != null && !generalOnly;
+        if (scoped && payload['citations'] is! List) {
           await fail('本机服务未返回资料出处');
           return;
         }
         _activityFor(turn)
             ?.finish(TurnActivityStage.response, TurnActivityState.completed);
-        if (!_learningVoiceTurn) {
+        if (!_learningVoiceTurn || generalOnly) {
           unawaited(
             _finishTurn(
               turn,
@@ -1083,11 +1174,10 @@ class DemoController extends ChangeNotifier {
                   ? List<Map<String, dynamic>>.from(payload['segments'])
                   : null,
               speechText: payload['speech_text'] as String?,
-              answerStatus: journal?.scope == null
-                  ? null
-                  : AnswerStatus.fromWire(payload['answer_status']),
-              historyProof:
-                  journal?.scope != null && payload['history_proof'] is String
+              answerStatus: scoped
+                  ? AnswerStatus.fromWire(payload['answer_status'])
+                  : null,
+              historyProof: scoped && payload['history_proof'] is String
                   ? payload['history_proof'] as String
                   : null,
               recallReceipt: payload['recall_receipt'],
@@ -1129,6 +1219,34 @@ class DemoController extends ChangeNotifier {
         }
         break;
       case 'turn.completed':
+        if (_waitingIntentCompletion) {
+          _waitingIntentCompletion = false;
+          final result = _voiceIntentResult;
+          _voiceIntentResult = null;
+          if (!_discardTurnAudio) {
+            _activityFor(turn)?.finishActive(
+              TurnActivityStage.recognition,
+              result == null
+                  ? TurnActivityState.failed
+                  : TurnActivityState.completed,
+            );
+            voiceOn = false;
+            _waitingCompletion = false;
+            _awaitCapture = false;
+            _libraryTurn = null;
+            turn = null;
+            busy = false;
+            gated = true;
+            status = result == null ? '可重试或改用文字' : '安静待机';
+            if (result == null) error = '无法识别本轮指令，可重试或使用按钮';
+            final current = epoch;
+            await _stopCapture();
+            if (result != null && !_closed && epoch == current) {
+              onIntentResult?.call(result.$1, result.$2);
+            }
+            break;
+          }
+        }
         if (_dictation case final dictation?) {
           final current = epoch;
           _dictation = null;
@@ -1166,6 +1284,19 @@ class DemoController extends ChangeNotifier {
         break;
     }
     changed();
+  }
+
+  void _recordVoiceQuestion(String id, String text) {
+    if (messages.any((m) => m['role'] == 'user' && m['turn_id'] == id)) return;
+    messages.add({
+      'role': 'user',
+      'content': text,
+      'pending': 'true',
+      'source': 'voice',
+      'turn_id': id,
+    });
+    // The journal serializes writes without holding the WS queue.
+    unawaited(journal?.begin(id, text, TurnSource.voice));
   }
 
   Future<void> _play(

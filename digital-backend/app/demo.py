@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import io
+import json
 import logging
 import wave
 from contextlib import nullcontext, suppress
@@ -26,6 +27,7 @@ from app.companion_turn import (
     publish_turn,
 )
 from app.core.config import Settings
+from app.intent_routing import IntentInput, decide
 
 MAX_INPUT_AUDIO = 1024 * 1024
 MAX_OUTPUT_AUDIO = 16 * 1024 * 1024
@@ -179,6 +181,7 @@ class ChatInput(BaseModel):
     user_text: str = Field(min_length=1, max_length=4000)
     history: list[Message] = Field(default_factory=list, max_length=20)
     scope: dict | None = None
+    source_mode: Literal["material_only", "general_only"] | None = None
     retrieval_mode: Literal["vector", "keyword", "hybrid"] = "hybrid"
     retrieval_mode_explicit: bool | None = None
     harness_history: list[HistoryPair] = Field(default_factory=list, max_length=3)
@@ -251,8 +254,6 @@ class _ChatCompletions:
                         result.extend(chunk)
                         if len(result) > 24 * 1024 * 1024:
                             raise DemoError("UPSTREAM_INVALID", f"{self.provider} 返回内容过大")
-                    import json
-
                     return json.loads(result)
         except (httpx.TimeoutException, TimeoutError) as exc:
             raise DemoError(
@@ -321,6 +322,19 @@ class DeepSeekText(_ChatCompletions):
             messages[0]["content"] += expression.rewrite(text)
         raise DemoError("EXPRESSION_BLOCKED", "小七暂时无法组织这条回复，请换个问法", 502, True)
 
+    async def complete_intent(self, prompt, payload):
+        response = await self.call({
+            "model": self.settings.deepseek_model,
+            "messages": [
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            ],
+            "response_format": {"type": "json_object"},
+            "max_tokens": 300,
+            "thinking": {"type": "disabled"},
+        })
+        return json.loads(self.message(response).get("content") or "{}")
+
 
 class MiMo(_ChatCompletions):
     def __init__(self, settings: Settings, transport=None):
@@ -377,6 +391,18 @@ class MiMo(_ChatCompletions):
 
 
 router = APIRouter(prefix="/api/v1")
+
+
+def route_model(state):
+    if state.settings.intent_model_enabled:
+        return state.text_model.complete_intent
+    return None
+
+
+def intent_answer_text(text, source_mode):
+    if source_mode == "material_only":
+        return f"{text}\n（仅依据资料回答，不补充一般知识。）"
+    return text
 
 
 def parse_answer_scope(scope):
@@ -461,6 +487,22 @@ def health(request: Request):
     }
 
 
+@router.post("/chat/intent")
+async def route_chat(body: IntentInput, request: Request):
+    if not body.user_text.strip():
+        raise DemoError("INVALID_REQUEST", "文字不能为空", 422)
+    return await decide(
+        request,
+        body.user_text,
+        scope=parse_answer_scope(body.scope) if body.scope is not None else None,
+        learning=body.learning.model_dump() if body.learning is not None else None,
+        paused_record_id=body.paused_record_id,
+        learning_phase=body.learning_phase,
+        pending_choice=body.pending_choice,
+        model=route_model(request.app.state),
+    )
+
+
 @router.post("/chat/respond")
 async def respond(body: ChatInput, request: Request):
     from app.agent_harness.runtime import Turn
@@ -471,7 +513,16 @@ async def respond(body: ChatInput, request: Request):
     # Runtime IDs are unguessable UUIDs; no conversation text is stored server-side.
     if body.conversation_id in active:
         raise DemoError("TURN_BUSY", "当前会话已有请求，请等待或取消", 409)
-    scope = parse_answer_scope(body.scope) if body.scope is not None else None
+    scope = (
+        parse_answer_scope(body.scope)
+        if body.scope is not None and body.source_mode != "general_only"
+        else None
+    )
+    if body.source_mode == "material_only" and scope is None:
+        raise DemoError("SCOPE_REQUIRED", "请先选择回答要依据的资料", 422)
+    reply_history = body.history
+    if body.source_mode == "general_only" and body.scope is not None:
+        reply_history = []
     registry = request.app.state.qa_registry
     harness = None
     proofs = request.app.state.delivered_proofs
@@ -494,8 +545,8 @@ async def respond(body: ChatInput, request: Request):
             return await answer_turn(
                 request.app,
                 request,
-                body.user_text,
-                body.history,
+                intent_answer_text(body.user_text, body.source_mode),
+                reply_history,
                 scope,
                 body.retrieval_mode,
                 harness=harness,

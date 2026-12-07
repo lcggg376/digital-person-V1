@@ -29,6 +29,35 @@ class _RecoveringRepository extends DriftConversationRepository {
   }
 }
 
+class _ScopeSaveRepository extends DriftConversationRepository {
+  _ScopeSaveRepository() : super(NativeDatabase.memory());
+
+  bool failNextScope = false;
+
+  @override
+  Future<int> updateContext(
+    String id,
+    String owner,
+    int revision, {
+    required Map<String, dynamic>? scope,
+    required String? learningTopic,
+    required int scopeEpoch,
+  }) async {
+    if (failNextScope) {
+      failNextScope = false;
+      throw StateError('无法保存资料范围');
+    }
+    return super.updateContext(
+      id,
+      owner,
+      revision,
+      scope: scope,
+      learningTopic: learningTopic,
+      scopeEpoch: scopeEpoch,
+    );
+  }
+}
+
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() {
@@ -105,6 +134,139 @@ void main() {
     expect(requests.last['retrieval_mode'], 'keyword');
     expect(requests.last['retrieval_mode_explicit'], true);
     expect(requests.last.containsKey('harness_history'), false);
+  });
+
+  testWidgets('confirmed material switches range and answers only once', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.physicalSize = const Size(1024, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final repository = _ScopeSaveRepository();
+    final replyRequests = <Map<String, dynamic>>[];
+    var firstIntent = true;
+    const oldMaterial = {
+      'documents': [
+        {'document_id': 'previous', 'parse_version': 'previous-version'},
+      ],
+    };
+    const selectedMaterial = {
+      'documents': [
+        {'document_id': 'product', 'parse_version': 'product-version'},
+      ],
+    };
+    const question = '仅按产品设计总结回答';
+    final client = MockClient((request) async {
+      final Object body;
+      switch (request.url.path) {
+        case '/api/v1/chat/intent':
+          final requestBody = jsonDecode(request.body);
+          expect(requestBody['scope'], oldMaterial);
+          expect(requestBody['user_text'], question);
+          if (firstIntent) {
+            firstIntent = false;
+            body = {
+              'route': 'chat',
+              'action': 'chat.ask_material',
+              'decision': 'ask',
+              'reason_code': 'intent_timeout',
+              'message': '暂时无法判断，请重试。',
+            };
+            break;
+          }
+          body = {
+            'route': 'chat',
+            'action': 'chat.ask_material',
+            'decision': 'show_candidates',
+            'constraints': {'source_mode': 'material_only'},
+            'options': [
+              {'id': 'product', 'label': '产品设计总结', 'scope': selectedMaterial},
+            ],
+          };
+        case '/api/v1/chat/respond':
+          replyRequests.add(
+            Map<String, dynamic>.from(jsonDecode(request.body) as Map),
+          );
+          body = {
+            'assistant_text': '总结中有两项依据。',
+            'speech_text': '总结中有两项依据。',
+            'citations': [],
+          };
+        case '/api/v1/knowledge/scopes/validate':
+          expect(jsonDecode(request.body), selectedMaterial);
+          body = {'valid': true};
+        default:
+          body = {'items': []};
+      }
+      return http.Response(
+        jsonEncode(body),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    });
+    final manager = ConversationCoordinator(
+      repository,
+      createRuntime: (id, journal) => DemoController(
+        conversationId: id,
+        journal: journal,
+        client: client,
+        recorder: fixture.TestRecorder(),
+      ),
+    );
+    final library = LibraryController(api: 'http://local', client: client);
+    addTearDown(() async {
+      manager.dispose();
+      library.dispose();
+      await repository.close();
+    });
+
+    Future<void> settle() async {
+      for (var attempt = 0; attempt < 5; attempt++) {
+        await tester.runAsync(fixture.flush);
+        await tester.pump(const Duration(milliseconds: 200));
+      }
+    }
+
+    await tester.runAsync(() async {
+      await manager.initialize();
+      await manager.current!.journal!.changeScope(oldMaterial);
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DemoPage(coordinator: manager, library: library),
+      ),
+    );
+    await settle();
+    await tester.tap(find.text('也可以打字和小七聊…'));
+    await tester.pump();
+    await tester.enterText(find.byType(TextField), question);
+    await tester.pump();
+    await tester.tap(find.text('发送'));
+    await settle();
+    expect(replyRequests, isEmpty);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller?.text,
+      question,
+    );
+    await tester.tap(find.text('发送'));
+    await settle();
+    final choose = find.widgetWithText(OutlinedButton, '产品设计总结');
+    repository.failNextScope = true;
+    await tester.tap(choose);
+    await settle();
+    expect(manager.current!.journal!.scope, oldMaterial);
+    expect(replyRequests, isEmpty);
+    await tester.tap(choose);
+    await tester.tap(choose);
+    await settle();
+    expect(manager.current!.journal!.scope, selectedMaterial);
+    expect(replyRequests.single['user_text'], question);
+    expect(replyRequests.single['scope'], selectedMaterial);
+    expect(replyRequests.single['source_mode'], 'material_only');
+    expect(find.byKey(const ValueKey('intent-prompt')), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('原聊天与资料已删除后资料库仍能回看失效来源', (tester) async {
@@ -231,7 +393,14 @@ void main() {
     await tester.tap(find.byTooltip('知识库'));
     await settle();
     await settle();
-    await tester.ensureVisible(find.text('学习记录'));
+    await tester.scrollUntilVisible(
+      find.text('学习记录'),
+      120,
+      scrollable: find.descendant(
+        of: find.byKey(const PageStorageKey('library-list')),
+        matching: find.byType(Scrollable),
+      ),
+    );
     await tester.pump();
     await tester.tap(find.text('学习记录'));
     await settle();
@@ -506,7 +675,14 @@ void main() {
     await tester.tap(find.byTooltip('知识库'));
     await settle();
     await settle();
-    await tester.ensureVisible(find.text('学习记录'));
+    await tester.scrollUntilVisible(
+      find.text('学习记录'),
+      120,
+      scrollable: find.descendant(
+        of: find.byKey(const PageStorageKey('library-list')),
+        matching: find.byType(Scrollable),
+      ),
+    );
     await tester.pump();
     await tester.tap(find.text('学习记录'));
     await settle();

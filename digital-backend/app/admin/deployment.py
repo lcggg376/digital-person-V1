@@ -12,7 +12,7 @@ from starlette.websockets import WebSocket
 ADMIN_API = "/api/v1/admin"
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 _SCRIPT_ROUTES = re.compile(
-    r"/api/v1/(?:chat/(?:respond|cancel)|realtime|speech/(?:transcribe|synthesize|render|cancel)"
+    r"/api/v1/(?:chat/(?:respond|cancel|intent)|realtime|speech/(?:transcribe|synthesize|render|cancel)"
     r"|personality|knowledge/(?:search|sources/status|scopes/validate|documents(?:/[^/]+"
     r"(?:/(?:retry|cleanup))?)?|organization/[^/]+/(?:jobs(?:/[^/]+/stop)?|suggestions/[^/]+))"
     r"|learning/(?:prepare|plan|plans/cancel|confirm|whole-documents|topics(?:/[^/]+)?"

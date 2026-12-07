@@ -11,6 +11,8 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import uvicorn
+from starlette.responses import JSONResponse
+
 from app.admin.common import migrate_common
 from app.admin.deployment import ReleaseFiles
 from app.admin.job_store import JobStore, migrate_jobs
@@ -22,7 +24,6 @@ from app.knowledge.files import KnowledgeFiles
 from app.knowledge.organization_store import OrganizationStore
 from app.knowledge.worker import DocumentWorker, ProcessingFailure
 from app.personality import PersonalityStore
-from starlette.responses import JSONResponse
 
 ROOT = Path(__file__).resolve().parents[1]
 PRIMARY = "admin-probe-primary.md"
@@ -177,7 +178,9 @@ def seed_review(repository, document_id):
     )
 
 
-def isolated_apps(repository, files, directory, *, origin, legacy, learning, admin):
+def isolated_apps(
+    repository, files, directory, *, origin, legacy, learning, admin, voice_text=None,
+):
     # app.main also creates its normal module-level app on import. Disable its implicit
     # repository and dotenv before importing. Then build two explicitly isolated apps.
     original_factory = knowledge.project_connection
@@ -206,6 +209,13 @@ def isolated_apps(repository, files, directory, *, origin, legacy, learning, adm
             **extra,
         )
 
+    class FixedEndpoint:
+        def push(self, data):
+            return "end", data
+
+    async def transcribe_fixture(_):
+        return voice_text
+
     old = create_app(settings(cors=(origin,)))
     old.mount("/", ReleaseFiles(legacy), name="legacy-learning")
     release = create_app(settings(release_origin=origin))
@@ -216,6 +226,9 @@ def isolated_apps(repository, files, directory, *, origin, legacy, learning, adm
         )
         app.state.text_model = FixedText()
         app.state.admin_report_root = directory / "reports"
+        if voice_text:
+            app.state.voice_factory = FixedEndpoint
+            app.state.mimo.transcribe = transcribe_fixture
     return old, release
 
 
@@ -225,6 +238,7 @@ def main():
     parser.add_argument("--legacy-build", required=True, type=Path)
     parser.add_argument("--learning-build", required=True, type=Path)
     parser.add_argument("--admin-build", required=True, type=Path)
+    parser.add_argument("--voice-text", help="Synthetic ASR output for intent acceptance")
     args = parser.parse_args()
     directory = args.runtime.resolve()
     if not directory.is_relative_to(ROOT / ".cache/admin-release-probe"):
@@ -273,6 +287,7 @@ def main():
                 legacy=args.legacy_build,
                 learning=args.learning_build,
                 admin=args.admin_build,
+                voice_text=args.voice_text,
             )
 
             async def site(scope, receive, send):
