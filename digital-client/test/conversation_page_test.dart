@@ -269,6 +269,225 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  for (final legacy in [false, true]) {
+    testWidgets(
+      'task after changing scope never uses the old target (legacy=$legacy)',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        tester.view.physicalSize = const Size(1024, 760);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        const scopeA = {
+          'documents': [
+            {'document_id': 'a', 'parse_version': 'version-a'},
+          ],
+        };
+        const scopeB = {
+          'documents': [
+            {'document_id': 'b', 'parse_version': 'version-b'},
+          ],
+        };
+        const first = '按新手册做对照表';
+        const second = '重建这份资料的索引';
+        const requestText = '先$first，再$second';
+        final calls = <String>[];
+        final repository = DriftConversationRepository(NativeDatabase.memory());
+        final client = MockClient((request) async {
+          final Object body;
+          switch (request.url.path) {
+            case '/api/v1/chat/intent':
+              final sent = jsonDecode(request.body) as Map;
+              if (sent['user_text'] == requestText) {
+                calls.add('select');
+                expect(sent['scope'], scopeA);
+                body = {
+                  'action': 'task.deliver',
+                  'decision': 'show_candidates',
+                  'reply_text': first,
+                  'options': [
+                    {'id': 'b', 'label': '新手册', 'scope': scopeB},
+                  ],
+                  'next': {
+                    'action': 'task.prepare',
+                    'decision': legacy ? 'preview' : 'ask',
+                    'constraints': {'task_kind': 'rebuild'},
+                    if (legacy)
+                      'options': [
+                        {
+                          'id': 'a',
+                          'label': '旧手册',
+                          'href': '/admin/documents/a/show',
+                        },
+                      ]
+                    else ...{
+                      'reason_code': 'after_scope_selection',
+                      'reply_text': second,
+                    },
+                  },
+                };
+              } else {
+                calls.add('preview');
+                expect(sent['user_text'], second);
+                expect(sent['scope'], scopeB);
+                body = {
+                  'action': 'task.prepare',
+                  'decision': 'preview',
+                  'constraints': {'task_kind': 'rebuild'},
+                  'options': [
+                    {
+                      'id': 'b',
+                      'label': '新手册的索引',
+                      'href': '/admin/documents/b/show',
+                    },
+                  ],
+                };
+              }
+            case '/api/v1/chat/respond':
+              calls.add('answer');
+              final sent = jsonDecode(request.body) as Map;
+              expect(sent['user_text'], first);
+              expect(sent['scope'], scopeB);
+              body = {
+                'assistant_text': '新手册对照表',
+                'speech_text': '新手册对照表',
+                'citations': [],
+              };
+            case '/api/v1/knowledge/scopes/validate':
+              body = {'valid': true};
+            default:
+              body = {'items': []};
+          }
+          return http.Response(
+            jsonEncode(body),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        });
+        final manager = ConversationCoordinator(
+          repository,
+          createRuntime: (id, journal) => DemoController(
+            conversationId: id,
+            journal: journal,
+            client: client,
+            recorder: fixture.TestRecorder(),
+          ),
+        );
+        final library = LibraryController(api: 'http://local', client: client);
+        addTearDown(() async {
+          manager.dispose();
+          library.dispose();
+          await repository.close();
+        });
+        await tester.runAsync(() async {
+          await manager.initialize();
+          await manager.current!.journal!.changeScope(scopeA);
+        });
+        Future<void> settle() async {
+          for (var attempt = 0; attempt < 5; attempt++) {
+            await tester.runAsync(fixture.flush);
+            await tester.pump(const Duration(milliseconds: 200));
+          }
+        }
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: DemoPage(coordinator: manager, library: library),
+          ),
+        );
+        await settle();
+        await tester.tap(find.text('也可以打字和小七聊…'));
+        await tester.pump();
+        await tester.enterText(find.byType(TextField), requestText);
+        await tester.pump();
+        await tester.tap(find.text('发送'));
+        await settle();
+        await tester.tap(find.widgetWithText(OutlinedButton, '新手册'));
+        await settle();
+        expect(find.widgetWithText(OutlinedButton, '旧手册'), findsNothing);
+        expect(calls, ['select', 'answer', if (!legacy) 'preview']);
+        expect(
+          find.widgetWithText(OutlinedButton, '新手册的索引'),
+          legacy ? findsNothing : findsOneWidget,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
+  testWidgets('unmatched task target can be edited and resubmitted', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.physicalSize = const Size(1024, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    const original = '重建《旧名字》的索引';
+    const corrected = '重建《新手册》的索引';
+    final submitted = <String>[];
+    final client = MockClient((request) async {
+      final Object body;
+      if (request.url.path == '/api/v1/chat/intent') {
+        final text = (jsonDecode(request.body) as Map)['user_text'] as String;
+        submitted.add(text);
+        body = {
+          'action': 'task.prepare',
+          'decision': 'preview',
+          'constraints': {'task_kind': 'rebuild'},
+          'options': [
+            if (text == corrected)
+              {
+                'id': 'new',
+                'label': '新手册',
+                'href': '/admin/documents/new/show',
+              },
+          ],
+        };
+      } else {
+        body = {'items': []};
+      }
+      return http.Response(
+        jsonEncode(body),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    });
+    final demo = DemoController(
+      client: client,
+      recorder: fixture.TestRecorder(),
+    );
+    final library = LibraryController(api: 'http://local', client: client);
+    addTearDown(demo.dispose);
+    addTearDown(library.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DemoPage(controller: demo, library: library),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.text('也可以打字和小七聊…'));
+    await tester.pump();
+    await tester.enterText(find.byType(TextField), original);
+    await tester.pump();
+    await tester.tap(find.text('发送'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('补充任务目标'));
+    await tester.pump();
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller?.text,
+      original,
+    );
+    expect(find.byKey(const ValueKey('intent-prompt')), findsNothing);
+    expect(submitted, [original]);
+    await tester.enterText(find.byType(TextField), corrected);
+    await tester.pump();
+    await tester.tap(find.text('发送'));
+    await tester.pumpAndSettle();
+    expect(submitted, [original, corrected]);
+    expect(find.widgetWithText(OutlinedButton, '新手册'), findsOneWidget);
+  });
+
   testWidgets('原聊天与资料已删除后资料库仍能回看失效来源', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);

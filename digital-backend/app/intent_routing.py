@@ -11,7 +11,7 @@ from uuid import UUID
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
-RULE_VERSION = "1"
+RULE_VERSION = "2"
 INTENT_TIMEOUT = 1.0
 Model = Callable[[str, dict], Awaitable[dict]]
 
@@ -38,17 +38,20 @@ PATTERNS = {
     "task.status": r"任务.{0,6}(?:进展|进度|怎么样|结果)|(?:评测|重建|整理|导入|入库|索引).{0,16}"
                    r"(?:完成了吗|好了吗|还在跑吗|做完了吗|进度|结果|状态)|任务号|"
                    r"(?:查|看).{0,10}(?:评测结果|导入任务|任务状态)",
-    "task.prepare": r"重建.{0,24}索引|(?:重新建|重做|重新生成).{0,12}索引|"
-                    r"^重建(?:这个|那个|这份|那份|它)(?:吧|一下)?$|"
-                    r"(?:发起|启动|开始).{0,14}(?:整理|评测)|整理.{0,22}(?:章节|资料).{0,8}知识点|"
-                    r"(?:跑|做)(?:一(?:次|轮)|个)?整体评测|重试.{0,20}(?:任务|失败|入库)|"
-                    r"(?:导入|上传)(?:一下)?(?:这|那|我的|本地|一份|文件|资料|$)",
+    "task.prepare": r"(?P<rebuild>重建.{0,24}索引|(?:重新建|重做|重新生成).{0,12}索引|"
+                    r"^重建(?:这个|那个|这份|那份|它)(?:吧|一下)?$)|"
+                    r"(?P<organization>(?:发起|启动|开始).{0,14}整理|"
+                    r"整理.{0,22}(?:章节|资料).{0,8}知识点)|"
+                    r"(?P<evaluation>(?:发起|启动|开始).{0,14}评测|"
+                    r"(?:跑|做)(?:一(?:次|轮)|个)?整体评测)|"
+                    r"(?P<retry>重试.{0,20}(?:任务|失败|入库))|"
+                    r"(?P<ingestion>(?:导入|上传)(?:一下)?(?:这|那|我的|本地|一份|文件|资料|$))",
     "task.deliver": r"整理成|写(?:一份|一个|个)|(?:帮我|做|给我|列|生成|输出|起草|写|总结成|改写成)"
                     r".{0,24}(?:提纲|表格|清单|文案|模板|汇报|对照表|条|练习题|方案)|"
                     r"整理.{0,24}(?:清单|提纲|表格)|(?:给|出).{0,8}(?:两道|几道|[一二三四五六七八九十]道)练习题",
     "chat.source": r"(?:出处|依据)(?:在哪|(?:是)?什么|呢)|给.{0,5}(?:出处|原文|页码)|"
                    r"(?:哪一?|第几)(?:页|段)|引用哪一句|看原文|定位.{0,8}段落|原文出处|标.{0,6}原文",
-    "chat.ask_material": r"(?:按|照|根据|结合|依据|对照|查一下|看看|参考|在).{0,20}"
+    "chat.ask_material": r"(?:按|照|根据|结合|基于|依据|依照|对照|查一下|看看|参考|参照|在).{0,20}"
                          r"(?:资料|文档|手册|原文|总结|笔记|这份|那份|第.{1,5}章)|"
                          r"(?:资料|文档|手册|原文|笔记|纪要|样例).{0,10}(?:里|中).{0,12}(?:怎么|什么|查|说)",
     "chat.recall": r"(?:还)?记得.{0,16}(?:我|之前|上次|偏好)|上次说我喜欢什么|我之前怎么说",
@@ -57,7 +60,10 @@ PATTERNS = {
 }
 ACTIONS = frozenset((*PATTERNS, "chat.explain", "teach.ask"))
 COMPILED = {key: re.compile(value) for key, value in PATTERNS.items()}
-QUOTE = re.compile(r"「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|《[^》]*》|`[^`]*`")
+QUOTE = re.compile(
+    r"""「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|《[^》]*》|`[^`]*`|"[^"\n]*"|"""
+    r"(?<![A-Za-z0-9])'[^'\n]+'(?![A-Za-z0-9])"
+)
 POLITE = re.compile(
     r"^(?:(?:小七|嗯|呃|那个|好)[,，、\s]*|(?:麻烦你?|请你?|帮我|能不能|可以)\s*)+"
 )
@@ -68,19 +74,27 @@ GENERAL = re.compile(
     r"(?:我的|我导入的|指定)?(?:资料|原文|知识库|库)"
 )
 MATERIAL_ONLY = re.compile(
-    r"(?:只|仅)(?:用|按|依据|根据|参考).{0,30}(?:资料|原文|文档|手册|总结|《)"
+    r"(?:只|仅)(?:使用|用|按|依据|根据|基于|参考|参照).{0,30}(?:资料|原文|文档|手册|总结|《)"
 )
 NAMED_SOURCE = re.compile(
-    r"^(?:(?:请|仅|只)\s*)?(?:按照?|依据|根据|以)\s*([^，,。；;！？?!]{1,120}?)"
-    r"(?:为(?:准|依据|参考))?\s*(?:回答|作答|解释|列出|写出|生成)"
+    r"^(?:(?:请|仅|只)\s*)?(?:按照?|依据|根据|基于|依照|参照|以|(?P<use>使用|用))"
+    r"\s*(?P<title>[^，,。；;！？?!]{1,120}?)"
+    r"(?:为(?:准|依据|参考))?\s*(?:[，,]\s*)?"
+    r"(?:回答|作答|解释|列出|写出|生成|"
+    r"(?:做|整理成)(?:一份|一张|一个|个)?(?:对照表|表格|清单|提纲))"
 )
+MATERIAL_FILE_NAME = re.compile(r"\.(?:md|markdown|html?|pdf|docx|txt)$", re.IGNORECASE)
 REPLY_STYLE = re.compile(
     r"^(?:以下|下列|上面|这个|指定的)?(?:步骤|格式|顺序|要求)|"
     r"^(?:你|自己|常识|一般知识)|(?:角度|视角|方式|形式|语气|语言|语种|为主|为例)$|"
     r"^(?:Markdown|JSON|YAML|CSV|XML|(?:简体|繁体)?中文|英文|英语|纯文本|表格|列表|要点)$",
     re.IGNORECASE,
 )
-NEGATIVE = re.compile(r"^(?:先)?(?:不要|不用|先别|别|暂不|不需要|不打算|不想)(?:再)?")
+NEGATIVE = re.compile(
+    r"^(?:(?:但(?:是)?|不过|只是)\s*)?(?:(?:我们?|你们?)\s*)?"
+    r"(?:先|也|还是|并)?(?:不要|不用|先别|别|暂不|不需要|不打算|不想|"
+    r"不(?:再)?(?=重建|重新建|整理|导入|上传|发起|开始|重试))(?:再)?"
+)
 REPORTED = re.compile(
     r"^(?:旁边的|刚才那位)?(?:他|她|老师|同学|同事|别人|题干|文件|文档|原文|书上)"
     r".{0,8}?(?:说|写着|建议|提到|要求)"
@@ -145,9 +159,12 @@ def _outside_quotes(text):
 
 def _named_source(text):
     match = NAMED_SOURCE.match(text)
-    if match is not None and not REPLY_STYLE.search(match[1].strip()):
-        return match[1].strip()
-    return None
+    if match is None:
+        return None
+    title = match["title"].strip()
+    if match["use"] and not (QUOTE.fullmatch(title) or MATERIAL_FILE_NAME.search(title)):
+        return None
+    return title if not REPLY_STYLE.search(title) else None
 
 
 def _target(text, *, teach=False):
@@ -165,7 +182,8 @@ def _target(text, *, teach=False):
             return quoted[1]
         named_source = _named_source(text)
         match = re.search(
-            r"(?:按|根据|依据|结合|对照|看看|查找|查一下|参考|只用|仅用)\s*(.+)", text
+            r"(?:按|根据|基于|依据|依照|结合|对照|看看|查找|查一下|参考|参照|只用|仅用)\s*(.+)",
+            text,
         )
         value = named_source or (match[1] if match else text)
         value = TARGET_END.split(value, maxsplit=1)[0]
@@ -178,16 +196,13 @@ def _target(text, *, teach=False):
     return value[:160] if value not in GENERIC_TARGET else None
 
 
-def _task(text, action, scope):
-    kind = "retry" if "重试" in text else next(
-        (name for name, pattern in TASK_KINDS.items() if re.search(pattern, text)), None
-    )
+def _task(text, action, kind):
     uuid = re.search(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", text)
-    quoted = re.search(r"《([^》]+)》", text)
+    quoted = QUOTE.search(text)
     if uuid:
         target = uuid[0]
     elif quoted:
-        target = quoted[1]
+        target = quoted[0][1:-1]
     else:
         match = re.search(r"(?:重建|重做|给|把|查|对|整理|上传|导入)\s*(.+?)"
                           r"(?:重建(?:一下)?索引|的索引|的知识点|的任务|的进度|索引)", text)
@@ -203,10 +218,16 @@ def _task(text, action, scope):
 
 
 def _classify_one(text, *, scope, learning, learning_phase, pending_choice):
+    words = _outside_quotes(text)
+    general = bool(GENERAL.search(words))
+    # Keep the affirmative target text aligned with the masked command.
+    clauses = list(re.finditer(r"[，,。；;]\s*([^，,。；;]+)", words))
+    for clause in reversed(clauses):
+        if NEGATIVE.match(clause[1]):
+            text = text[:clause.start()] + text[clause.end():]
     words = _outside_quotes(text).strip()
     quoted_title = bool(re.search(r"《[^》]+》", text))
-    named_source = _named_source(words)
-    general = bool(GENERAL.search(words))
+    named_source = _named_source(text)
     if general:
         words = GENERAL.sub("", words).lstrip(" ,，。")
     if pending_choice and CANCEL_PENDING.fullmatch(words):
@@ -223,26 +244,24 @@ def _classify_one(text, *, scope, learning, learning_phase, pending_choice):
         )
     if NEGATIVE.match(words):
         return _result("chat.explain", reason="negated_action")
-    words = re.sub(
-        r"[，,。；;]\s*([^，,。；;]+)",
-        lambda clause: "" if NEGATIVE.match(clause[1]) else clause[0],
-        words,
-    )
-
     # Only an imperative outside quotation can open a workflow. Questions about
     # a command remain explanations, including in a learning conversation.
     explanatory = bool(QUESTION.search(words)) and not re.search(
-        r"^(?:按|根据|结合|仅|只)|给.{0,4}出处", words
+        r"^(?:按|根据|基于|依照|参照|结合|仅|只)|给.{0,4}出处", words
     )
     task_status = COMPILED["task.status"].search(words)
     if task_status and not explanatory:
-        return _task(text, "task.status", scope)
+        kind = next(
+            (name for name, pattern in TASK_KINDS.items() if re.search(pattern, words)), None
+        )
+        return _task(text, "task.status", kind)
 
     for action, pattern in COMPILED.items():
         match = pattern.search(words)
         direct_material = action == "chat.ask_material" and (
             named_source or quoted_title and re.match(
-                r"^(?:仅|只)?(?:按|以|根据|依据|对照|结合|查一下|看看|参考)", words
+                r"^(?:仅|只)?(?:按|以|根据|基于|依据|依照|参照|对照|结合|查一下|看看|参考)",
+                words,
             )
         )
         if (not match and not direct_material) or action == "task.status":
@@ -280,12 +299,12 @@ def _classify_one(text, *, scope, learning, learning_phase, pending_choice):
         if action == "task.prepare":
             if explanatory:
                 continue
-            return _task(text, action, scope)
+            return _task(text, action, match.lastgroup)
         if action in ("chat.ask_material", "chat.source", "task.deliver"):
             explicit = (
                 quoted_title or named_source or COMPILED["chat.ask_material"].search(words)
                 or re.search(
-                    r"(?:仅|只|按|根据|从|查|结合|出处|原文).{0,15}(?:资料|文档|原文|手册|纪要)",
+                    r"(?:仅|只|按|根据|基于|从|查|结合|出处|原文).{0,15}(?:资料|文档|原文|手册|纪要)",
                     words,
                 )
             )
@@ -346,11 +365,16 @@ def classify(user_text, *, scope=None, learning=None, learning_phase=None, pendi
     if sequence:
         first_text = text[:sequence.start()].removeprefix("先")
         first = _classify_one(first_text, **context)
-        second = _classify_one(text[sequence.end():], **context)
+        second_text = text[sequence.end():]
+        second = _classify_one(second_text, **context)
         if first["reason_code"] == "negated_action":
             return second
+        if second["reason_code"] == "negated_action":
+            return {**first, "reply_text": first_text}
         if first["route"] in ("chat", "task") and second["decision"] == "preview":
-            return {**first, "reply_text": first_text, "next": second}
+            return {
+                **first, "reply_text": first_text, "next": {**second, "reply_text": second_text},
+            }
     boundary = re.search(r"[，,。；;]\s*", masked)
     if boundary:
         first_words = masked[:boundary.start()]
@@ -442,8 +466,13 @@ async def decide(
         values = await asyncio.to_thread(
             resolve_candidates, request, action, item["target_text"], scope, lookup_learning, kind,
         )
-        item["options"] = values[:3]
-        if action in ("chat.ask_material", "chat.source", "task.deliver") and scope and values:
+        exact = len(values) == 1 and values[0].get("_exact_target") is True
+        values = [
+            {key: value for key, value in candidate.items() if key != "_exact_target"}
+            for candidate in values[:3]
+        ]
+        item["options"] = values
+        if action in ("chat.ask_material", "chat.source", "task.deliver") and scope and exact:
             def identities(value):
                 return {
                     (item["document_id"], item["parse_version"], item.get("chapter_id"))
@@ -451,7 +480,7 @@ async def decide(
                 }
 
             identified = identities(values[0].get("scope") or {})
-            if len(values) == 1 and identified and identified == identities(scope):
+            if identified and identified == identities(scope):
                 item.update(decision="reply", reason_code="scope_matches", message=None)
                 item.pop("options", None)
                 return
@@ -478,10 +507,18 @@ async def decide(
 
                     if entry := task_center_candidate(request):
                         item["entity"] = entry
-        if action == "task.prepare" and len(values) == 1:
-            item["entity"] = values[0]
-        if action == "task.prepare" and len(values) > 1:
-            item["decision"] = "show_candidates"
+        if action == "task.prepare":
+            if len(values) == 1:
+                item["entity"] = values[0]
+            elif values:
+                item["decision"] = "show_candidates"
+            else:
+                missing = "任务号或任务名称" if kind == "retry" else "资料名称"
+                item.update(
+                    decision="ask",
+                    reason_code="no_task_target",
+                    message=f"没有找到可用目标，请补充或修改{missing}后再试。",
+                )
 
     primary_resolved = False
     try:
@@ -501,8 +538,14 @@ async def decide(
                     result = classified
             await resolve(result)
             primary_resolved = True
-            if result.get("next"):
-                await resolve(result["next"])
+            if next_step := result.get("next"):
+                if result["decision"] == "show_candidates":
+                    next_step.update(
+                        decision="ask", reason_code="after_scope_selection",
+                        message="选定资料并完成回答后，再确认后续任务。",
+                    )
+                else:
+                    await resolve(next_step)
     except (TimeoutError, DemoError, OSError) as error:
         reason = "intent_timeout" if isinstance(error, TimeoutError) else "catalog_unavailable"
         failed = result["next"] if primary_resolved and result.get("next") else result

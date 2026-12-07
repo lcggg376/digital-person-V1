@@ -161,6 +161,10 @@ class _PendingIntent {
 
 class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   static const _desktopConversationWidthFactor = .94;
+  static const LearningConversationSession _freeLearningSession = (
+    mode: LearningConversationMode.free,
+    recordId: null,
+  );
   late DemoController demo;
   late final DemoController placeholder;
   ConversationCoordinator? coordinator;
@@ -174,6 +178,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   final avatarViewKey = GlobalKey();
   final scaffoldKey = GlobalKey<ScaffoldState>();
   final questionInputKey = GlobalKey();
+  final questionFocus = FocusNode();
   var input = TextEditingController();
   String? avatarError;
   bool loaded = false, updatingMouth = false;
@@ -193,7 +198,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   int learningReferenceRequest = 0;
   String? learningReferenceConversation;
   List<String> learningReferences = [];
-  Map<String, String?> learningSession = {'mode': 'free', 'record_id': null};
+  LearningConversationSession learningSession = _freeLearningSession;
   String? requestedLearningStart;
   bool openingWholeLearning = false, suggesting = false;
   bool leavingLearning = false;
@@ -349,7 +354,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     if (learningReferenceConversation != demo.conversation) {
       learningReferenceConversation = demo.conversation;
       learningReferences = [];
-      learningSession = {'mode': 'free', 'record_id': null};
+      learningSession = _freeLearningSession;
       unawaited(loadLearningReferences(demo));
     }
     runtimeChanged();
@@ -522,6 +527,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     learningSources.dispose();
     learningTranscript.dispose();
     input.removeListener(inputChanged);
+    questionFocus.dispose();
     input.dispose();
     super.dispose();
   }
@@ -674,8 +680,9 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   void bindIntentRuntime(DemoController runtime) {
     runtime.learningIntentPhase = () => lesson?.phase;
     runtime.hasPendingIntentChoice = () => currentIntent != null;
-    runtime.pausedLearningRecord = () => learningSession['mode'] == 'paused'
-        ? learningSession['record_id']
+    runtime.pausedLearningRecord = () =>
+        learningSession.mode == LearningConversationMode.paused
+        ? learningSession.recordId
         : null;
     runtime.onIntentResult = (text, result) {
       if (mounted && identical(runtime, demo)) {
@@ -719,11 +726,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     }
     if (!mounted || !identical(_intentRequest, request)) return;
     setState(() => _intentRequest = null);
-    if (!identical(runtime, demo) ||
-        runtime.epoch != epoch ||
-        runtime.journal?.scopeEpoch != scopeEpoch ||
-        lesson?.record?['revision'] != revision)
-      return;
+    if (!isIntentContextCurrent(runtime, epoch, scopeEpoch, revision)) return;
     if (failed) {
       showLearningError('暂时无法判断这句话，输入已保留，可重试或使用按钮。');
       return;
@@ -776,6 +779,19 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
         : null;
   }
 
+  bool isIntentContextCurrent(
+    DemoController runtime,
+    int epoch,
+    int? scopeEpoch,
+    Object? revision,
+  ) =>
+      mounted &&
+      identical(runtime, demo) &&
+      runtime.writable &&
+      runtime.epoch == epoch &&
+      runtime.journal?.scopeEpoch == scopeEpoch &&
+      lesson?.record?['revision'] == revision;
+
   Future<void> dispatchIntent(
     DemoController runtime,
     String text,
@@ -785,14 +801,10 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     if (!mounted || !identical(runtime, demo) || !runtime.writable) return;
     if (result.reasonCode == 'confirm_pending') {
       final pending = currentIntent;
-      final action = pending?.result.action;
-      final candidate = pending?.result.options.singleOrNull;
+      final candidate = pending?.result.candidates.singleOrNull;
       if (pending != null &&
           candidate != null &&
-          (action == 'chat.ask_material' ||
-              action == 'chat.source' ||
-              action == 'task.deliver' ||
-              action == 'teach.start') &&
+          pending.result.canSelectMaterial &&
           candidate.scope != null) {
         accepted?.call();
         await chooseIntent(pending, candidate);
@@ -815,53 +827,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       return;
     }
     if (result.decision == IntentDecision.reply) {
-      if (lesson case final pane? when result.sourceMode != 'general_only') {
-        var answered = false;
-        final scopeEpoch = runtime.journal?.scopeEpoch;
-        await pane.submitFromComposer(
-          result.replyText ?? text,
-          followUpQuestion: true,
-          onAccepted: () {
-            answered = true;
-            accepted?.call();
-          },
-        );
-        if (mounted &&
-            identical(runtime, demo) &&
-            identical(pane, lesson) &&
-            runtime.journal?.scopeEpoch == scopeEpoch &&
-            answered) {
-          if (result.next case final next?) {
-            await dispatchIntent(runtime, text, next);
-          }
-        }
-        return;
-      }
-      var answered = false;
-      final answerEpoch = runtime.epoch + 1;
-      await runtime.sendText(
-        text,
-        sourceMode: result.sourceMode,
-        replyText: result.replyText,
-        onAccepted: accepted,
-        onCompleted: () => answered = true,
-      );
-      if (!mounted ||
-          !identical(runtime, demo) ||
-          !answered ||
-          runtime.epoch != answerEpoch)
-        return;
-      if (lesson case final pane? when result.sourceMode == 'general_only') {
-        final message = runtime.messages
-            .where((message) => message['role'] == 'assistant')
-            .lastOrNull;
-        if (message?['content'] case final String reply) {
-          pane.showGeneralReply(reply);
-        }
-      }
-      if (result.next case final next?) {
-        await dispatchIntent(runtime, text, next);
-      }
+      await answerIntent(runtime, text, result, accepted: accepted);
       return;
     }
     if (result.decision == IntentDecision.openEntry) {
@@ -959,6 +925,100 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> answerIntent(
+    DemoController runtime,
+    String text,
+    ConversationIntent result, {
+    VoidCallback? accepted,
+    bool scopeChanged = false,
+  }) async {
+    final activeLesson = lesson;
+    final scopeEpoch = runtime.journal?.scopeEpoch;
+    final pane = scopeChanged || result.sourceMode == 'general_only'
+        ? null
+        : activeLesson;
+    final answerEpoch = runtime.epoch + 1;
+    var answered = false;
+    if (pane != null) {
+      await pane.submitFromComposer(
+        result.replyText ?? text,
+        followUpQuestion: true,
+        onAccepted: () {
+          answered = true;
+          accepted?.call();
+        },
+      );
+    } else {
+      await runtime.sendText(
+        text,
+        sourceMode: result.sourceMode,
+        replyText: result.replyText,
+        onAccepted: accepted,
+        onCompleted: () => answered = true,
+      );
+    }
+    if (!mounted ||
+        !identical(runtime, demo) ||
+        !identical(activeLesson, lesson) ||
+        !runtime.writable ||
+        !answered ||
+        runtime.journal?.scopeEpoch != scopeEpoch ||
+        (pane == null && runtime.epoch != answerEpoch)) {
+      return;
+    }
+    if (activeLesson != null && result.sourceMode == 'general_only') {
+      final message = runtime.messages
+          .where((message) => message['role'] == 'assistant')
+          .lastOrNull;
+      if (message?['content'] case final String reply) {
+        activeLesson.showGeneralReply(reply);
+      }
+    }
+    if (result.next case final next?) {
+      if (scopeChanged && next.action == 'task.prepare') {
+        await refreshTaskAfterScopeChange(runtime, next);
+      } else {
+        await dispatchIntent(runtime, text, next);
+      }
+    }
+  }
+
+  Future<void> refreshTaskAfterScopeChange(
+    DemoController runtime,
+    ConversationIntent next,
+  ) async {
+    final text = next.replyText?.trim();
+    if (next.reasonCode != 'after_scope_selection' ||
+        text == null ||
+        text.isEmpty) {
+      showLearningError('资料范围已更新，请单独发送后续任务指令。');
+      return;
+    }
+    final request = Object();
+    final epoch = runtime.epoch;
+    final scopeEpoch = runtime.journal?.scopeEpoch;
+    final revision = lesson?.record?['revision'];
+    setState(() => _intentRequest = request);
+    ConversationIntent? result;
+    try {
+      result = await runtime.requestIntent(text, learningPhase: lesson?.phase);
+    } catch (_) {
+      // Restore the task text below if the preview cannot be resolved.
+    }
+    if (!mounted || !identical(_intentRequest, request)) return;
+    setState(() => _intentRequest = null);
+    if (!isIntentContextCurrent(runtime, epoch, scopeEpoch, revision)) return;
+    if (result == null ||
+        result.action != next.action ||
+        result.reasonCode == 'intent_timeout' ||
+        result.reasonCode == 'catalog_unavailable') {
+      showLearningError('暂时无法确认后续任务，请重新提交任务指令。');
+      restoreTaskInput(text);
+      return;
+    }
+    await dispatchIntent(runtime, text, result);
+  }
+
   void cancelIntent() {
     if (_pendingIntent == null && _intentRequest == null) return;
     setState(() {
@@ -983,10 +1043,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
         }
       }
       if (candidate.scope case final Map<String, dynamic> scope
-          when result.action == 'teach.start' ||
-              result.action == 'chat.ask_material' ||
-              result.action == 'chat.source' ||
-              result.action == 'task.deliver') {
+          when result.canSelectMaterial) {
         final valid = await library.request(
           'POST',
           'scopes/validate',
@@ -1024,22 +1081,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
             !saved)
           return;
         setState(() => _pendingIntent = null);
-        var answered = false;
-        final answerEpoch = runtime.epoch + 1;
-        await runtime.sendText(
-          pending.text,
-          sourceMode: result.sourceMode,
-          replyText: result.replyText,
-          onCompleted: () => answered = true,
-        );
-        if (mounted &&
-            identical(runtime, demo) &&
-            answered &&
-            runtime.epoch == answerEpoch) {
-          if (result.next case final next?) {
-            await dispatchIntent(runtime, pending.text, next);
-          }
-        }
+        await answerIntent(runtime, pending.text, result, scopeChanged: true);
         return;
       }
       if (result.action == 'teach.resume' &&
@@ -1193,15 +1235,13 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
 
   Widget intentPrompt(ThemeData theme, _PendingIntent pending) {
     final result = pending.result;
-    final candidates = result.options.isNotEmpty
-        ? result.options
-        : [if (result.entity case final entity?) entity];
-    final choosingMaterial =
-        result.action == 'teach.start' ||
-        result.action == 'chat.ask_material' ||
-        result.action == 'chat.source' ||
-        result.action == 'task.deliver';
+    final candidates = result.candidates;
+    final choosingMaterial = result.canSelectMaterial;
     final task = result.action == 'task.prepare';
+    final missingTarget =
+        task &&
+        candidates.isEmpty &&
+        const {'rebuild', 'organization', 'retry'}.contains(result.taskKind);
     final title = switch (result.taskKind) {
       'ingestion' => '导入资料',
       'organization' => '整理知识',
@@ -1218,7 +1258,12 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       'retry' => '打开任务详情后，若任务支持重试，可在详情页确认重试。',
       _ => '需要在相应操作页确认。',
     };
-    final description = task
+    final targetHint = result.taskKind == 'retry'
+        ? '请补充待重试任务的任务号。'
+        : '请补充资料的完整名称。';
+    final description = missingTarget
+        ? '$title · $targetHint'
+        : task
         ? '$title · $impact'
         : result.message ?? (choosingMaterial ? '选择本轮使用的资料' : '请选择要查看的内容');
     return Material(
@@ -1232,7 +1277,8 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Semantics(liveRegion: true, child: Text(description)),
-            if (result.message != null && task) Text(result.message!),
+            if (result.message != null && task && !missingTarget)
+              Text(result.message!),
             Wrap(
               spacing: 8,
               children: [
@@ -1265,6 +1311,17 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                     },
                     child: const Text('去知识库导入'),
                   ),
+                if (missingTarget)
+                  OutlinedButton(
+                    onPressed: _choosingIntent
+                        ? null
+                        : () {
+                            if (!identical(pending, currentIntent)) return;
+                            cancelIntent();
+                            restoreTaskInput(pending.text);
+                          },
+                    child: const Text('补充任务目标'),
+                  ),
                 if (task &&
                     candidates.isEmpty &&
                     (result.taskKind == 'ingestion' ||
@@ -1292,6 +1349,16 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
         ),
       ),
     );
+  }
+
+  void restoreTaskInput(String original) {
+    setState(() => inputOpen = true);
+    final text = input.text.trim().isEmpty ? original : input.text;
+    input.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    questionFocus.requestFocus();
   }
 
   Widget action(
@@ -1391,6 +1458,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
   }) => TextField(
     key: questionInputKey,
     controller: input,
+    focusNode: questionFocus,
     autofocus: desktopFocus != null && wholeConversation == null,
     maxLength: 4000,
     minLines: 1,
@@ -1744,8 +1812,8 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
         }
         visible.add(id);
       }
-      final currentRecord = session['record_id'];
-      if (session['mode'] == 'teaching' &&
+      final currentRecord = session.recordId;
+      if (session.mode == LearningConversationMode.teaching &&
           currentRecord != null &&
           !visible.contains(currentRecord) &&
           runtime.journal != null &&
@@ -1753,9 +1821,9 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
         await storage.saveLearningSession(
           runtime.conversation,
           runtime.journal!.owner,
-          teaching: false,
+          mode: LearningConversationMode.free,
         );
-        session = {'mode': 'free', 'record_id': null};
+        session = _freeLearningSession;
       }
       if (mounted &&
           identical(runtime, demo) &&
@@ -1933,8 +2001,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
         await (repository as LearningConversationStorage).saveLearningSession(
           returned.conversation,
           journal.owner,
-          teaching: false,
-          paused: true,
+          mode: LearningConversationMode.paused,
           recordId: recordId,
         );
         await loadLearningReferences(returned);
@@ -2101,7 +2168,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       await (sessionStorage as LearningConversationStorage).saveLearningSession(
         runtime.conversation,
         journal.owner,
-        teaching: true,
+        mode: LearningConversationMode.teaching,
         recordId: recordId,
       );
     }
@@ -2130,7 +2197,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                     .saveLearningSession(
                       runtime.conversation,
                       journal.owner,
-                      teaching: true,
+                      mode: LearningConversationMode.teaching,
                       recordId: id,
                     );
               }
@@ -2158,7 +2225,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
       await (sessionStorage as LearningConversationStorage).saveLearningSession(
         runtime.conversation,
         journal.owner,
-        teaching: false,
+        mode: LearningConversationMode.free,
       );
     }
     if (mounted && identical(runtime, demo))
@@ -3814,8 +3881,8 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
               case 'guided-learning':
                 unawaited(
                   openLearning(
-                    learningSession['mode'] == 'teaching'
-                        ? learningSession['record_id']
+                    learningSession.mode == LearningConversationMode.teaching
+                        ? learningSession.recordId
                         : null,
                   ),
                 );

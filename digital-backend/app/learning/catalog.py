@@ -11,6 +11,7 @@ from app.knowledge.repository import KnowledgeError
 from app.knowledge.sources import source_statuses
 
 RATINGS = ("答对", "部分答对", "答错")
+ASSESSMENT_QUESTION_COUNT = 5
 _AVAILABLE = "d.deleted_at IS NULL AND d.status='ready' AND d.active_parse_version IS NOT NULL"
 _TOPIC_COLUMNS = "id,document_id,name,enabled"
 _CANDIDATES = f"""
@@ -45,11 +46,13 @@ def _graded_at(value):
     return timestamp if timestamp.utcoffset() is not None else None
 
 
-def _distribution(assessment):
+def assessment_distribution(assessment):
+    """Count valid saved grades for questions in this assessment."""
     distribution = dict.fromkeys(RATINGS, 0)
-    results = assessment.get("results", {})
-    for question in assessment.get("questions", []):
-        result = results.get(question["id"], {})
+    assessment = assessment or {}
+    results = assessment.get("results") or {}
+    for question in assessment.get("questions") or []:
+        result = results.get(question.get("id")) or {}
         rating = result.get("rating")
         if rating in RATINGS and _graded_at(result.get("graded_at")) is not None:
             distribution[rating] += 1
@@ -294,11 +297,11 @@ class LearningCatalog:
         for row in rows:
             state, status = row.pop("state"), row.pop("status")
             assessment = (state or {}).get("assessment", {})
-            distribution = _distribution(assessment)
+            distribution = assessment_distribution(assessment)
             count = sum(distribution.values())
             row["phase"] = (
                 "completed"
-                if count == 5
+                if count == ASSESSMENT_QUESTION_COUNT
                 else "assessment"
                 if assessment
                 else "study"
@@ -328,7 +331,8 @@ class LearningCatalog:
             if (
                 not round_
                 or round_["status"] != "finished"
-                or sum(_distribution(round_["state"].get("assessment", {})).values()) != 5
+                or sum(assessment_distribution(round_["state"].get("assessment", {})).values())
+                != ASSESSMENT_QUESTION_COUNT
             ):
                 raise KnowledgeError(
                     "LEARNING_MASTERY_NOT_READY", "请在整份资料学完后标记掌握程度", 409

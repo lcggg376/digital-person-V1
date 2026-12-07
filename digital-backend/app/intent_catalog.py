@@ -7,8 +7,10 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from app.admin.deployment import LocalAdminBoundary
 from app.knowledge.repository import KnowledgeRepository, project_connection
+from app.learning.catalog import ASSESSMENT_QUESTION_COUNT, assessment_distribution
 
 _AVAILABLE = "d.status='ready' AND d.deleted_at IS NULL AND d.active_parse_version IS NOT NULL"
+_MATERIAL_EXTENSION = re.compile(r"\.(?:md|markdown|html?|pdf|docx)$")
 _METADATA_LIMIT = 1000
 _MATERIAL_ACTIONS = {"chat.ask_material", "chat.source", "teach.start", "task.deliver"}
 _LEARNING_ACTIONS = {"teach.resume", "teach.progress", "teach.review"}
@@ -52,10 +54,21 @@ def _repository(request):
     return KnowledgeRepository(project_connection())
 
 
-def _normalized(value):
+def _title_key(value):
+    # Keep punctuation and word boundaries when a match can skip confirmation.
     value = normalize("NFKC", value or "").casefold().strip()
-    value = re.sub(r"\.(?:md|markdown|html?|pdf|docx)$", "", value)
-    return re.sub(r"[\W_]+", "", value)
+    return " ".join(value.split())
+
+
+def _title_matches(requested, title):
+    title = _title_key(title)
+    if not _MATERIAL_EXTENSION.search(requested):
+        title = _MATERIAL_EXTENSION.sub("", title)
+    return requested == title
+
+
+def _normalized(value):
+    return re.sub(r"[\W_]+", "", _MATERIAL_EXTENSION.sub("", _title_key(value)))
 
 
 def _name_match(target, name):
@@ -150,6 +163,7 @@ def _material_candidates(repository, request, action, target, scope):
     options = []
     selected = {str(item["document_id"]) for item in (scope or {}).get("documents", [])}
     target_tokens = _normalized(target)
+    requested_title = _title_key(target)
     with repository.transaction() as connection:
         connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         connection.execute("SET LOCAL statement_timeout = '400ms'")
@@ -172,7 +186,13 @@ def _material_candidates(repository, request, action, target, scope):
             if score or not target:
                 if not target and selected and str(document["id"]) not in selected:
                     continue
-                options.append((score, _document_candidate(document)))
+                candidate = _document_candidate(document)
+                if requested_title and any(
+                    _title_matches(requested_title, document[key])
+                    for key in ("display_name", "original_name")
+                ):
+                    candidate["_exact_target"] = True
+                options.append((score, candidate))
         if target_tokens and action in {"chat.ask_material", "chat.source", "task.deliver"}:
             courses = dict.fromkeys(
                 (row["subject"], row["course"])
@@ -182,6 +202,8 @@ def _material_candidates(repository, request, action, target, scope):
             for subject, course in list(courses)[:3]:
                 candidate = _course_candidate(connection, subject, course)
                 if candidate:
+                    if requested_title == _title_key(course):
+                        candidate["_exact_target"] = True
                     options.append((11, candidate))
         if (
             documents
@@ -204,9 +226,10 @@ def _material_candidates(repository, request, action, target, scope):
             for chapter in chapters:
                 score = 3 * _name_match(target_tokens, chapter["title"])
                 if score:
-                    options.append(
-                        (score, _document_candidate(by_id[chapter["document_id"]], chapter=chapter))
-                    )
+                    candidate = _document_candidate(by_id[chapter["document_id"]], chapter=chapter)
+                    if requested_title == _title_key(chapter["title"]):
+                        candidate["_exact_target"] = True
+                    options.append((score, candidate))
     choices = [option for _, option in sorted(options, key=lambda pair: -pair[0])[:3]]
     release_available = _admin_access(request)[1]
     for choice in choices:
@@ -228,10 +251,7 @@ def _learning_candidates(repository, action, target, scope, learning):
         connection.execute("SET LOCAL statement_timeout = '400ms'")
         rows = connection.execute(
             f"""SELECT r.id,r.document_id,r.revision,r.status,r.state->>'phase' AS phase,
-                       r.state->'assessment'->'results' IS NOT NULL AS has_results,
-                       (SELECT count(*) FROM jsonb_each(
-                           coalesce(r.state->'assessment'->'results','{{}}'::jsonb)
-                        ) AS answer WHERE answer.value ? 'graded_at') AS graded_count,
+                       r.state->'assessment' AS assessment,
                        COALESCE(d.display_name,r.document_name) AS display_name,
                        ({_AVAILABLE} AND d.active_parse_version=r.parse_version) AS available
                 FROM learning_records r LEFT JOIN documents d ON d.id=r.document_id
@@ -256,10 +276,11 @@ def _learning_candidates(repository, action, target, scope, learning):
             continue
         if action == "teach.resume" and not row["available"]:
             continue
-        if action == "teach.review" and not row["has_results"]:
+        graded_count = sum(assessment_distribution(row["assessment"] or {}).values())
+        if action == "teach.review" and not graded_count:
             continue
         phase = _LEARNING_PHASES.get(row["phase"], "学习中")
-        detail = f"{phase} · 已评阅 {row['graded_count']}/5 题"
+        detail = f"{phase} · 已评阅 {graded_count}/{ASSESSMENT_QUESTION_COUNT} 题"
         if not row["available"]:
             detail += " · 来源不可用"
         options.append(

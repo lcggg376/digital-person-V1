@@ -125,4 +125,15 @@ class ConversationIntent {
       answerMode,
       reasonCode;
   final ConversationIntent? next;
+
+  bool get canSelectMaterial => const {
+    'teach.start',
+    'chat.ask_material',
+    'chat.source',
+    'task.deliver',
+  }.contains(action);
+
+  List<IntentCandidate> get candidates => options.isNotEmpty
+      ? options
+      : [if (entity case final candidate?) candidate];
 }

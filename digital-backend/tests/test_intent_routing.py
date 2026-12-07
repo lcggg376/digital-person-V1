@@ -38,6 +38,30 @@ def test_quoted_and_negated_commands_do_not_open_assessment():
 
 
 @pytest.mark.parametrize("text", [
+    '把"重建索引"翻译成英文',
+    "帮我整理一下资料，但我不想重建索引",
+    "我们不重建这份资料的索引",
+    "同事说可以重建索引，但我不想重建索引",
+])
+def test_quoted_or_declined_rebuild_stays_in_conversation(text):
+    result = classify(text)
+    assert result["route"] == "chat"
+    assert result["decision"] == "reply"
+
+
+@pytest.mark.parametrize(("text", "kind", "target"), [
+    ("导入《评测规划.md》", "ingestion", "评测规划.md"),
+    ("重建《失败重试设计手册》的索引", "rebuild", "失败重试设计手册"),
+    ("查《存储索引规范.md》的导入任务进度", "ingestion", "存储索引规范.md"),
+    ("重建这份资料的索引，但我不想重建《旧资料》的索引", "rebuild", None),
+])
+def test_task_kind_and_target_come_from_the_affirmative_request(text, kind, target):
+    result = classify(text)
+    assert result["constraints"]["task_kind"] == kind
+    assert result["target_text"] == target
+
+
+@pytest.mark.parametrize("text", [
     "这次不用查资料，直接解释一下",
     "这轮不查资料",
     "本轮不引用我导入的资料",
@@ -77,6 +101,13 @@ def test_general_only_http_reply_omits_scoped_history():
     ("请按 B.txt 回答", "B.txt", False),
     ("请以星漩报告回答", "星漩报告", False),
     ("仅按《新项目》回答", "新项目", True),
+    ("请基于《星漩报告》回答", "星漩报告", False),
+    ("请基于星漩报告回答", "星漩报告", False),
+    ("请基于星漩报告，列出结论", "星漩报告", False),
+    ('请基于"星漩报告"回答', "星漩报告", False),
+    ("用《星漩报告》回答", "星漩报告", False),
+    ("请使用《星漩报告》回答", "星漩报告", False),
+    ("请用 B.md 回答", "B.md", False),
 ])
 def test_explicit_title_with_no_material_keyword_requires_selection(text, target, material_only):
     result = classify(text, scope={"documents": [{"document_id": "scope"}]})
@@ -86,9 +117,24 @@ def test_explicit_title_with_no_material_keyword_requires_selection(text, target
     assert (result["constraints"].get("source_mode") == "material_only") is material_only
 
 
-@pytest.mark.parametrize("text", ["请按步骤回答", "以 Markdown 回答", "以中文回答"])
+@pytest.mark.parametrize("text", [
+    "请按步骤回答",
+    "以 Markdown 回答",
+    "以中文回答",
+    "用中文回答",
+    "用 Python 写出该函数",
+])
 def test_reply_style_is_not_a_named_source(text):
     assert classify(text)["action"] == "chat.explain"
+
+
+@pytest.mark.parametrize("prefix", ["按", "基于", "用"])
+def test_named_file_in_a_deliverable_requires_its_scope(prefix):
+    scope = {"documents": [{"document_id": "old"}]}
+    result = classify(f"{prefix} B.md 做对照表", scope=scope)
+    assert result["action"] == "task.deliver"
+    assert result["decision"] == "show_candidates"
+    assert result["target_text"] == "B.md"
 
 
 def test_candidate_lookup_timeout_has_safe_result(monkeypatch):
@@ -115,6 +161,55 @@ def test_named_part_of_scope_requires_confirmation(monkeypatch):
     result = asyncio.run(decide(None, "按我的概念手册回答", scope=scope))
     assert result["decision"] == "show_candidates"
     assert result["options"][0]["scope"]["documents"] == [part]
+
+
+def test_fuzzy_match_to_current_scope_still_requires_confirmation(monkeypatch):
+    scope = {"documents": [{"document_id": "a", "parse_version": "v"}]}
+    monkeypatch.setattr("app.intent_routing.resolve_candidates", lambda *args: [
+        {"id": "a", "label": "星漩报告附录", "scope": scope, "_exact_target": False},
+    ])
+    result = asyncio.run(decide(None, "请仅依据《星漩报告》回答", scope=scope))
+    assert result["decision"] == "show_candidates"
+    assert result["options"] == [{"id": "a", "label": "星漩报告附录", "scope": scope}]
+
+
+def test_ordered_task_waits_until_the_requested_material_is_confirmed(monkeypatch):
+    prior = {"documents": [{"document_id": "a", "parse_version": "1"}]}
+    requested = {"documents": [{"document_id": "b", "parse_version": "1"}]}
+
+    def candidates(request, action, target, scope, learning, task_kind):
+        if action == "task.deliver":
+            return [{"id": "b", "label": "新资料", "scope": requested, "_exact_target": True}]
+        assert scope == requested, "The follow-up lookup must wait for the new scope"
+        return [{"id": "b", "label": "新资料", "scope": requested}]
+
+    monkeypatch.setattr("app.intent_routing.resolve_candidates", candidates)
+    first = asyncio.run(decide(None, "先按《新资料》做对照表，再重建这份资料的索引", scope=prior))
+    assert first["decision"] == "show_candidates"
+    continuation = first["next"]
+    assert continuation["reason_code"] == "after_scope_selection"
+    assert "options" not in continuation
+    second = asyncio.run(decide(None, continuation["reply_text"], scope=requested))
+    assert second["decision"] == "preview"
+    assert second["entity"]["id"] == "b"
+
+
+@pytest.mark.parametrize("cancelled", ["然后别重建索引", "再不要重建索引"])
+def test_ordered_delivery_keeps_first_action_after_declining_rebuild(cancelled):
+    result = classify(f"先帮我做一份清单，{cancelled}")
+    assert result["action"] == "task.deliver"
+    assert result["decision"] == "reply"
+    assert result["reply_text"] == "帮我做一份清单"
+    assert "next" not in result
+
+
+def test_missing_task_target_prompts_user_to_supply_it(monkeypatch):
+    monkeypatch.setattr("app.intent_routing.resolve_candidates", lambda *args: [])
+    result = asyncio.run(decide(None, "重建《不存在的资料》的索引"))
+    assert result["decision"] == "ask"
+    assert result["reason_code"] == "no_task_target"
+    assert result["target_text"] == "不存在的资料"
+    assert "资料名称" in result["message"]
 
 
 def test_resume_uses_paused_record_only_for_contextual_reference(monkeypatch):

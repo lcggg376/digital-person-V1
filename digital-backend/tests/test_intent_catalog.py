@@ -1,14 +1,18 @@
+import asyncio
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from psycopg.types.json import Jsonb
 from starlette.datastructures import Headers
 from test_knowledge_repository import repository as existing_repository
 
 from app.admin.job_store import migrate_jobs
 from app.intent_catalog import resolve_candidates
+from app.intent_routing import decide
 from app.knowledge.learning_store import LearningStore
 from app.knowledge.repository import KnowledgeError
+from app.learning.catalog import LearningCatalog
 
 repository = existing_repository
 
@@ -85,6 +89,28 @@ def test_short_transcription_variant_can_match_only_as_a_low_priority_candidate(
     assert [choice["label"] for choice in choices] == ["透视标.md", "透视表.md"]
 
 
+def test_matching_the_current_range_requires_the_named_document(repository):
+    appendix = _material(repository, "星漩报告附录.md")
+    _material(repository, "星漩报告.md", ready=False)
+    _material(repository, "星漩报告附录.pdf", ready=False)
+    scope = {"documents": [appendix]}
+    request = _request(repository)
+
+    missing = asyncio.run(decide(request, "仅根据《星漩报告》回答", scope=scope))
+    assert missing["decision"] == "show_candidates"
+    assert missing["target_text"] == "星漩报告"
+    assert missing["options"][0]["scope"] == scope
+
+    different_file = asyncio.run(decide(request, "仅根据《星漩报告附录.pdf》回答", scope=scope))
+    assert different_file["decision"] == "show_candidates"
+    assert different_file["options"][0]["scope"] == scope
+
+    explicit = asyncio.run(decide(request, "请基于《星漩报告附录》回答", scope=scope))
+    assert explicit["action"] == "chat.ask_material"
+    assert explicit["decision"] == "reply"
+    assert explicit["reason_code"] == "scope_matches"
+
+
 def test_learning_resume_uses_available_existing_record(repository):
     material = _material(repository, "透视表.md")
     scope = {"documents": [material]}
@@ -97,6 +123,38 @@ def test_learning_resume_uses_available_existing_record(repository):
 
     assert candidate["record_id"] == record_id
     assert candidate["document_id"] == material["document_id"]
+
+
+def test_learning_progress_counts_the_same_valid_grades_as_the_library(repository):
+    material = _material(repository, "透视表.md")
+    scope = {"documents": [material]}
+    record = LearningStore(repository).open_whole_document(scope, rules_version="2.8")
+    timestamp = "2026-11-25T10:00:00+08:00"
+    assessment = {
+        "questions": [
+            {"id": question} for question in ("valid", "no-timezone", "bad-rating", "incomplete")
+        ],
+        "results": {
+            "valid": {"rating": "答对", "graded_at": timestamp},
+            "no-timezone": {"rating": "答错", "graded_at": "2026-11-25T10:00:00"},
+            "bad-rating": {"rating": "未知", "graded_at": timestamp},
+            "incomplete": None,
+            "orphan": {"rating": "答对", "graded_at": timestamp},
+        },
+    }
+    with repository.transaction() as connection:
+        connection.execute(
+            "UPDATE learning_records SET state=%s WHERE id=%s",
+            [Jsonb({"phase": "question", "assessment": assessment}), record["id"]],
+        )
+
+    (candidate,) = resolve_candidates(
+        _request(repository), "teach.progress", None, scope, None, None,
+    )
+    (progress,) = LearningCatalog(repository).progress()["items"]
+
+    assert progress["graded_count"] == 1
+    assert candidate["detail"] == "作答 · 已评阅 1/5 题"
 
 
 def test_ingestion_status_uses_actual_readable_task(repository):

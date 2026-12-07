@@ -588,7 +588,7 @@ void main() {
         expect(lesson, findsNothing);
         expect(
           await tester.runAsync(() => repository.learningSession(original)),
-          {'mode': 'paused', 'record_id': 'round'},
+          (mode: LearningConversationMode.paused, recordId: 'round'),
         );
         if (compact) {
           await tester.tap(find.byTooltip('学习与会话'));

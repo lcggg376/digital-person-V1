@@ -39,6 +39,13 @@ abstract interface class ConversationRepository {
   Future<void> close();
 }
 
+enum LearningConversationMode { free, teaching, paused }
+
+typedef LearningConversationSession = ({
+  LearningConversationMode mode,
+  String? recordId,
+});
+
 abstract interface class LearningConversationStorage {
   Future<List<String>> learningReferences(String conversationId);
   Future<void> addLearningReference(
@@ -51,12 +58,11 @@ abstract interface class LearningConversationStorage {
     String owner,
     String recordId,
   );
-  Future<Map<String, String?>> learningSession(String conversationId);
+  Future<LearningConversationSession> learningSession(String conversationId);
   Future<void> saveLearningSession(
     String conversationId,
     String owner, {
-    required bool teaching,
-    bool paused = false,
+    required LearningConversationMode mode,
     String? recordId,
   });
 }
@@ -264,38 +270,59 @@ class DriftConversationRepository
   });
 
   @override
-  Future<Map<String, String?>> learningSession(String conversationId) async {
+  Future<LearningConversationSession> learningSession(
+    String conversationId,
+  ) async {
     final rows = await _rows(
       'SELECT teaching,record_id FROM learning_sessions WHERE conversation_id=?',
       [conversationId],
     );
-    if (rows.isEmpty) return {'mode': 'free', 'record_id': null};
-    return {
-      'mode': switch (rows.single.read<int>('teaching')) {
-        1 => 'teaching',
-        2 => 'paused',
-        _ => 'free',
-      },
-      'record_id': rows.single.readNullable<String>('record_id'),
+    final row = rows.singleOrNull;
+    final recordId = row?.readNullable<String>('record_id');
+    final mode = switch (row?.read<int>('teaching')) {
+      1 => LearningConversationMode.teaching,
+      2 when recordId != null && recordId.trim().isNotEmpty =>
+        LearningConversationMode.paused,
+      _ => LearningConversationMode.free,
     };
+    return (
+      mode: mode,
+      recordId: mode == LearningConversationMode.free ? null : recordId,
+    );
   }
 
   @override
   Future<void> saveLearningSession(
     String conversationId,
     String owner, {
-    required bool teaching,
-    bool paused = false,
+    required LearningConversationMode mode,
     String? recordId,
   }) => _db.transaction(() async {
+    if (mode == LearningConversationMode.paused &&
+        (recordId == null || recordId.trim().isEmpty)) {
+      throw ArgumentError.value(
+        recordId,
+        'recordId',
+        '暂停学习需要有效的学习记录标识',
+      );
+    }
     final owned = await _rows(
       'SELECT id FROM conversations WHERE id=? AND owner=? AND lease_until>?',
       [conversationId, owner, _clock()],
     );
     if (owned.isEmpty) throw const ConversationConflict();
+    final storedMode = switch (mode) {
+      LearningConversationMode.free => 0,
+      LearningConversationMode.teaching => 1,
+      LearningConversationMode.paused => 2,
+    };
     await _write(
       'INSERT INTO learning_sessions(conversation_id,teaching,record_id) VALUES(?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET teaching=excluded.teaching,record_id=excluded.record_id',
-      [conversationId, paused ? 2 : (teaching ? 1 : 0), recordId],
+      [
+        conversationId,
+        storedMode,
+        mode == LearningConversationMode.free ? null : recordId,
+      ],
     );
   });
 

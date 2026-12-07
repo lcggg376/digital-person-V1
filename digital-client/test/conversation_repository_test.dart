@@ -193,13 +193,13 @@ void main() {
     await repository.saveLearningSession(
       conversation.id,
       'page-a',
-      teaching: true,
+      mode: LearningConversationMode.teaching,
       recordId: 'learning-1',
     );
-    expect(await repository.learningSession(conversation.id), {
-      'mode': 'teaching',
-      'record_id': 'learning-1',
-    });
+    expect(
+      await repository.learningSession(conversation.id),
+      (mode: LearningConversationMode.teaching, recordId: 'learning-1'),
+    );
     await repository.addLearningReference(
       conversation.id,
       'page-a',
@@ -211,27 +211,71 @@ void main() {
     await repository.saveLearningSession(
       conversation.id,
       'page-a',
-      teaching: false,
-      paused: true,
+      mode: LearningConversationMode.paused,
       recordId: 'whole-doc-record',
     );
-    expect(await repository.learningSession(conversation.id), {
-      'mode': 'paused',
-      'record_id': 'whole-doc-record',
-    });
+    expect(
+      await repository.learningSession(conversation.id),
+      (mode: LearningConversationMode.paused, recordId: 'whole-doc-record'),
+    );
     await expectLater(
       repository.addLearningReference(conversation.id, 'page-b', 'learning-2'),
       throwsA(isA<ConversationConflict>()),
     );
     await repository.delete(conversation.id, owner: 'page-a');
     expect(await repository.learningReferences(conversation.id), isEmpty);
-    expect(await repository.learningSession(conversation.id), {
-      'mode': 'free',
-      'record_id': null,
-    });
+    expect(
+      await repository.learningSession(conversation.id),
+      (mode: LearningConversationMode.free, recordId: null),
+    );
     await expectLater(
       repository.addLearningReference(conversation.id, 'page-a', 'learning-1'),
       throwsA(isA<ConversationConflict>()),
+    );
+  });
+
+  test('rejecting an empty pause preserves the learning session', () async {
+    final conversation = await repository.create();
+    await repository.claim(conversation.id, 'page-a');
+    await repository.saveLearningSession(
+      conversation.id,
+      'page-a',
+      mode: LearningConversationMode.teaching,
+    );
+    await expectLater(
+      repository.saveLearningSession(
+        conversation.id,
+        'page-a',
+        mode: LearningConversationMode.paused,
+      ),
+      throwsArgumentError,
+    );
+    expect(
+      await repository.learningSession(conversation.id),
+      (mode: LearningConversationMode.teaching, recordId: null),
+    );
+  });
+
+  test('legacy pause without a record opens as ordinary chat', () async {
+    await repository.close();
+    final database = sqlite.sqlite3.openInMemory();
+    repository = DriftConversationRepository(NativeDatabase.opened(database));
+    final conversation = await repository.create();
+    database.execute(
+      'INSERT INTO learning_sessions(conversation_id, teaching) VALUES(?, 2)',
+      [conversation.id],
+    );
+    expect(
+      await repository.learningSession(conversation.id),
+      (mode: LearningConversationMode.free, recordId: null),
+    );
+    database.execute(
+      'UPDATE learning_sessions SET record_id=? WHERE conversation_id=?',
+      ['legacy-round', conversation.id],
+    );
+    expect(
+      await repository.learningSession(conversation.id),
+      (mode: LearningConversationMode.paused, recordId: 'legacy-round'),
     );
   });
 
