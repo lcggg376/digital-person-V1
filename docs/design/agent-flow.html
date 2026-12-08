@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小七 Agent 对话流程</title>
+<style>
+  * {box-sizing:border-box}
+  body {margin:0; background:#e7edf3}
+  main {width:min(100%,1120px); margin:0 auto}
+  svg {display:block; width:100%; height:auto}
+</style>
+<main>
+<svg id="diagram" xmlns="http://www.w3.org/2000/svg" width="1120" height="1220" viewBox="0 0 1120 1220" role="img" aria-labelledby="title desc">
+<title id="title">小七 Agent 对话流程</title>
+<desc id="desc">文字与语音归入同一意图路由。对话可按确认范围进行只读检索，正式学习沿用流程和题卡，后台任务在业务入口确认并由 Worker 执行。</desc>
+<style>
+  text {font-family:'Noto Sans SC','Microsoft YaHei','PingFang SC',sans-serif; fill:#142c40;}
+  .section {font-weight:720; font-size:25px;}
+  .overline {font-weight:720; font-size:16px; letter-spacing:3px;}
+  .hero {font-weight:780; font-size:57px; letter-spacing:1px;}
+  .intro {font-weight:440; font-size:23px; fill:#425c70;}
+  .card-title {font-weight:700; font-size:24px;}
+  .card-copy {font-weight:430; font-size:20px; fill:#2f495c;}
+  .card-copy-small {font-weight:430; font-size:19px; fill:#2f495c;}
+  .label {font-weight:620; font-size:17px; fill:#345069;}
+  .foot {font-weight:470; font-size:17px; fill:#405b6f;}
+  .mono {font-family:Consolas,'Noto Sans SC',monospace; font-weight:600;}
+</style>
+<defs><marker id="arrow" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1l10 5-10 5z" fill="#4c6c83"/></marker></defs>
+<rect x="0" y="0" width="1120" height="1220" rx="0" fill="#f7f9fb" stroke="none" stroke-width="1.5"/>
+<text x="48" y="49" class="overline" style="fill:#186153">小七 · 数字人学习伴侣  /  01</text>
+<text x="48" y="113" class="hero">Agent 对话流程</text>
+<text x="49" y="149" class="intro">文字与语音共用一套意图规则，资料范围和后台操作先确认。</text>
+<path d="M48 166H1072" stroke="#b4c6d6" stroke-width="1.5"/>
+<g aria-label="演播台输入">
+  <rect x="212" y="187" width="696" height="91" rx="10" fill="#eff7f2" stroke="#9abfaf" stroke-width="1.5"/>
+  <text x="560" y="221" class="card-title" text-anchor="middle" style="fill:#186153">演播台输入</text>
+  <text x="560" y="251" class="card-copy" text-anchor="middle">文字走 HTTP · 桌面语音经 WebSocket 送入 ASR</text>
+</g>
+<path d="M560 279v23" fill="none" stroke="#4c6c83" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+<g aria-label="共享意图路由">
+  <rect x="48" y="306" width="1024" height="135" rx="14" fill="#ffffff" stroke="#9cbcd5" stroke-width="2"/>
+  <text x="67" y="342" class="section" style="fill:#1b527f">共享意图路由</text>
+<text x="68" y="377" class="card-copy">读取表达、动作对象、会话范围和学习环节，优先使用规则。</text>
+<text x="68" y="412" class="card-copy">缺少范围或对象时先询问。模型兜底默认关闭。</text>
+</g>
+<path d="M560 442v34H208v39" fill="none" stroke="#4c6c83" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+<path d="M560 476v39" fill="none" stroke="#4c6c83" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+<path d="M560 476h352v39" fill="none" stroke="#4c6c83" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+<g aria-label="chat  对话">
+  <rect x="48" y="518" width="320" height="436" rx="14" fill="#ffffff" stroke="#9cbcd5" stroke-width="2"/>
+  <text x="67" y="554" class="section mono" style="fill:#1b527f">chat  对话</text>
+<g aria-label="普通对话">
+  <rect x="64" y="577" width="288" height="87" rx="10" fill="#edf5fc" stroke="#9cbcd5" stroke-width="1.5"/>
+  <text x="81" y="611" class="card-title" style="fill:#1b527f">普通对话</text>
+  <text x="81" y="641" class="card-copy-small">闲聊、概念解释、主动回忆</text>
+</g>
+<g aria-label="明确要求使用资料">
+  <rect x="64" y="681" width="288" height="110" rx="10" fill="#edf5fc" stroke="#9cbcd5" stroke-width="1.5"/>
+  <text x="81" y="715" class="card-title" style="fill:#1b527f">明确要求使用资料</text>
+  <text x="81" y="745" class="card-copy-small">没有适用范围时先给候选</text>
+  <text x="81" y="772" class="card-copy-small">用户确认后才检索原文</text>
+</g>
+<g aria-label="只读证据问答">
+  <rect x="64" y="811" width="288" height="120" rx="10" fill="#edf5fc" stroke="#9cbcd5" stroke-width="1.5"/>
+  <text x="81" y="845" class="card-title" style="fill:#1b527f">只读证据问答</text>
+  <text x="81" y="875" class="card-copy-small">检索或补读所选原文</text>
+  <text x="81" y="902" class="card-copy-small">核验证据后附真实出处</text>
+</g>
+<path d="M208 791v18" fill="none" stroke="#4c6c83" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+</g>
+<g aria-label="teach  正式学习">
+  <rect x="400" y="518" width="320" height="436" rx="14" fill="#ffffff" stroke="#9abfaf" stroke-width="2"/>
+  <text x="419" y="554" class="section mono" style="fill:#186153">teach  正式学习</text>
+<g aria-label="选择或恢复学习记录">
+  <rect x="416" y="577" width="288" height="87" rx="10" fill="#eff7f2" stroke="#9abfaf" stroke-width="1.5"/>
+  <text x="433" y="611" class="card-title" style="fill:#186153">选择或恢复学习记录</text>
+  <text x="433" y="641" class="card-copy-small">按选定资料锁定学习对象</text>
+</g>
+<g aria-label="摘要、计划和学中追问">
+  <rect x="416" y="681" width="288" height="110" rx="10" fill="#eff7f2" stroke="#9abfaf" stroke-width="1.5"/>
+  <text x="433" y="715" class="card-title" style="fill:#186153">摘要、计划和学中追问</text>
+  <text x="433" y="745" class="card-copy-small">按现有学习环节操作</text>
+  <text x="433" y="772" class="card-copy-small">可暂停回到对话并续学</text>
+</g>
+<g aria-label="考核与复盘">
+  <rect x="416" y="811" width="288" height="120" rx="10" fill="#eff7f2" stroke="#9abfaf" stroke-width="1.5"/>
+  <text x="433" y="845" class="card-title" style="fill:#186153">考核与复盘</text>
+  <text x="433" y="875" class="card-copy-small">听写填入当前题草稿</text>
+  <text x="433" y="902" class="card-copy-small">点题卡提交后才评阅</text>
+</g>
+<path d="M560 664v15" fill="none" stroke="#4c6c83" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+<path d="M560 791v18" fill="none" stroke="#4c6c83" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+</g>
+<g aria-label="task  任务">
+  <rect x="752" y="518" width="320" height="436" rx="14" fill="#ffffff" stroke="#d9ad8e" stroke-width="2"/>
+  <text x="771" y="554" class="section mono" style="fill:#934b26">task  任务</text>
+<g aria-label="生成对话交付物">
+  <rect x="768" y="577" width="288" height="87" rx="10" fill="#fbf1e8" stroke="#d9ad8e" stroke-width="1.5"/>
+  <text x="785" y="611" class="card-title" style="fill:#934b26">生成对话交付物</text>
+  <text x="785" y="641" class="card-copy-small">提纲、清单、表格等</text>
+</g>
+<g aria-label="查询或预览后台操作">
+  <rect x="768" y="681" width="288" height="110" rx="10" fill="#fbf1e8" stroke="#d9ad8e" stroke-width="1.5"/>
+  <text x="785" y="715" class="card-title" style="fill:#934b26">查询或预览后台操作</text>
+  <text x="785" y="745" class="card-copy-small">查询显示实际状态</text>
+  <text x="785" y="772" class="card-copy-small">预览展示目标和影响</text>
+</g>
+<g aria-label="既有表单明确确认">
+  <rect x="768" y="811" width="288" height="120" rx="10" fill="#fbf1e8" stroke="#d9ad8e" stroke-width="1.5"/>
+  <text x="785" y="845" class="card-title" style="fill:#934b26">既有表单明确确认</text>
+  <text x="785" y="875" class="card-copy-small">确认后由 Worker 执行</text>
+  <text x="785" y="902" class="card-copy-small">回执显示实际任务号</text>
+</g>
+<path d="M912 791v18" fill="none" stroke="#4c6c83" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)" stroke-dasharray="5 7"/>
+</g>
+<path d="M208 955v36h352" fill="none" stroke="#4c6c83" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M912 955v36H560" fill="none" stroke="#4c6c83" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M560 955v62" fill="none" stroke="#4c6c83" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+<g aria-label="回到演播台或业务入口">
+  <rect x="48" y="1021" width="1024" height="131" rx="14" fill="#ffffff" stroke="#bba9d0" stroke-width="2"/>
+  <text x="67" y="1057" class="section" style="fill:#5d497f">回到演播台或业务入口</text>
+<text x="68" y="1092" class="card-copy">按意图呈现正文和有效出处、学习卡片，或任务预览与回执。</text>
+<text x="68" y="1125" class="card-copy">人格应用于表达。桌面可经 MiMo 朗读，开场可按需回忆已保存的记忆。</text>
+</g>
+<text x="48" y="1190" class="foot">资料追问和基于资料的对话交付物共用已确认范围与出处规则。</text>
+</svg>
+</main>
+</html>

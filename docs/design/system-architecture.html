@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小七系统架构</title>
+<style>
+  * {box-sizing:border-box}
+  body {margin:0; background:#e7edf3}
+  main {width:min(100%,1120px); margin:0 auto}
+  svg {display:block; width:100%; height:auto}
+</style>
+<main>
+<svg id="diagram" xmlns="http://www.w3.org/2000/svg" width="1120" height="1208" viewBox="0 0 1120 1208" role="img" aria-labelledby="title desc">
+<title id="title">小七系统架构</title>
+<desc id="desc">学习端和管理端通过 FastAPI 的 HTTP API 及 WebSocket 使用小七。意图、学习、人格和资料业务调用本机存储及配置的模型，耗时后台任务由独立 Worker 处理。</desc>
+<style>
+  text {font-family:'Noto Sans SC','Microsoft YaHei','PingFang SC',sans-serif; fill:#142c40;}
+  .section {font-weight:720; font-size:25px;}
+  .overline {font-weight:720; font-size:16px; letter-spacing:3px;}
+  .hero {font-weight:780; font-size:57px; letter-spacing:1px;}
+  .intro {font-weight:440; font-size:23px; fill:#425c70;}
+  .card-title {font-weight:700; font-size:24px;}
+  .card-copy {font-weight:430; font-size:20px; fill:#2f495c;}
+  .card-copy-small {font-weight:430; font-size:19px; fill:#2f495c;}
+  .label {font-weight:620; font-size:17px; fill:#345069;}
+  .foot {font-weight:470; font-size:17px; fill:#405b6f;}
+  .mono {font-family:Consolas,'Noto Sans SC',monospace; font-weight:600;}
+</style>
+<defs><marker id="arrow" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1l10 5-10 5z" fill="#4c6c83"/></marker></defs>
+<rect x="0" y="0" width="1120" height="1208" rx="0" fill="#f7f9fb" stroke="none" stroke-width="1.5"/>
+<text x="48" y="49" class="overline" style="fill:#186153">小七 · 数字人学习伴侣  /  02</text>
+<text x="48" y="113" class="hero">系统架构</text>
+<text x="49" y="149" class="intro">同一站点提供学习端和管理端，资料索引和后台任务在本机运行。</text>
+<path d="M48 166H1072" stroke="#b4c6d6" stroke-width="1.5"/>
+<g aria-label="用户入口">
+  <rect x="48" y="190" width="1024" height="161" rx="14" fill="#ffffff" stroke="#9abfaf" stroke-width="2"/>
+  <text x="67" y="226" class="section" style="fill:#186153">用户入口</text>
+<g aria-label="Flutter Web 学习端">
+  <rect x="66" y="244" width="502" height="89" rx="10" fill="#eff7f2" stroke="#9abfaf" stroke-width="1.5"/>
+  <text x="83" y="278" class="card-title" style="fill:#186153">Flutter Web 学习端</text>
+  <text x="83" y="308" class="card-copy">Live2D 舞台 · 对话、学习、资料问答</text>
+</g>
+<g aria-label="React Admin 管理端">
+  <rect x="586" y="244" width="468" height="89" rx="10" fill="#eff7f2" stroke="#9abfaf" stroke-width="1.5"/>
+  <text x="603" y="278" class="card-title" style="fill:#186153">React Admin 管理端</text>
+  <text x="603" y="308" class="card-copy">知识库、学习记录、人设、运维</text>
+</g>
+</g>
+<path d="M560 352v32" fill="none" stroke="#4c6c83" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+<text x="576" y="375" class="label">HTTP / WebSocket</text>
+<g aria-label="FastAPI · 本机联合发布 BFF">
+  <rect x="48" y="387" width="1024" height="184" rx="14" fill="#ffffff" stroke="#9cbcd5" stroke-width="2"/>
+  <text x="67" y="423" class="section" style="fill:#1b527f">FastAPI · 本机联合发布 BFF</text>
+<g aria-label="HTTP 接口">
+  <rect x="66" y="442" width="312" height="111" rx="10" fill="#edf5fc" stroke="#9cbcd5" stroke-width="1.5"/>
+  <text x="83" y="476" class="card-title" style="fill:#1b527f">HTTP 接口</text>
+  <text x="83" y="506" class="card-copy">文字、知识库、学习</text>
+  <text x="83" y="533" class="card-copy">及后台管理请求</text>
+</g>
+<g aria-label="实时 WebSocket">
+  <rect x="404" y="442" width="312" height="111" rx="10" fill="#edf5fc" stroke="#9cbcd5" stroke-width="1.5"/>
+  <text x="421" y="476" class="card-title" style="fill:#1b527f">实时 WebSocket</text>
+  <text x="421" y="506" class="card-copy">音频帧、转写、字幕</text>
+  <text x="421" y="533" class="card-copy">回合事件和语音播放</text>
+</g>
+<g aria-label="本机访问边界">
+  <rect x="742" y="442" width="312" height="111" rx="10" fill="#edf5fc" stroke="#9cbcd5" stroke-width="1.5"/>
+  <text x="759" y="476" class="card-title" style="fill:#1b527f">本机访问边界</text>
+  <text x="759" y="506" class="card-copy">校验回环 Host 与来源</text>
+  <text x="759" y="533" class="card-copy">管理写入要求同源</text>
+</g>
+</g>
+<path d="M560 572v33" fill="none" stroke="#4c6c83" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+<text x="576" y="595" class="label">请求调度</text>
+<g aria-label="对话、学习与后台服务">
+  <rect x="48" y="609" width="1024" height="211" rx="14" fill="#ffffff" stroke="#bba9d0" stroke-width="2"/>
+  <text x="67" y="645" class="section" style="fill:#5d497f">对话、学习与后台服务</text>
+<g aria-label="意图与证据">
+  <rect x="66" y="664" width="312" height="138" rx="10" fill="#f4f0f8" stroke="#bba9d0" stroke-width="1.5"/>
+  <text x="83" y="698" class="card-title" style="fill:#5d497f">意图与证据</text>
+  <text x="83" y="728" class="card-copy">chat / teach / task</text>
+  <text x="83" y="755" class="card-copy">按范围只读检索</text>
+  <text x="83" y="782" class="card-copy">校验出处并答复</text>
+</g>
+<g aria-label="学习与陪伴">
+  <rect x="404" y="664" width="312" height="138" rx="10" fill="#f4f0f8" stroke="#bba9d0" stroke-width="1.5"/>
+  <text x="421" y="698" class="card-title" style="fill:#5d497f">学习与陪伴</text>
+  <text x="421" y="728" class="card-copy">摘要、计划、题卡、评阅</text>
+  <text x="421" y="755" class="card-copy">可配置人格与情绪表现</text>
+  <text x="421" y="782" class="card-copy">学习完成后提炼长期记忆</text>
+</g>
+<g aria-label="独立 Worker">
+  <rect x="742" y="664" width="312" height="138" rx="10" fill="#f4f0f8" stroke="#bba9d0" stroke-width="1.5"/>
+  <text x="759" y="698" class="card-title" style="fill:#5d497f">独立 Worker</text>
+  <text x="759" y="728" class="card-copy">资料入库与知识整理</text>
+  <text x="759" y="755" class="card-copy">索引重建、整体评测</text>
+  <text x="759" y="782" class="card-copy">持续提供任务状态与回执</text>
+</g>
+</g>
+<path d="M560 821v23H298v40" fill="none" stroke="#4c6c83" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+<path d="M560 844h262v40" fill="none" stroke="#4c6c83" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
+<text x="316" y="870" class="label">本机读写</text>
+<text x="839" y="870" class="label">按请求调用</text>
+<g aria-label="本机数据">
+  <rect x="48" y="888" width="500" height="257" rx="14" fill="#ffffff" stroke="#9cbcd5" stroke-width="2"/>
+  <text x="67" y="924" class="section" style="fill:#1b527f">本机数据</text>
+<g aria-label="PostgreSQL + pgvector">
+  <rect x="66" y="942" width="464" height="88" rx="10" fill="#edf5fc" stroke="#9cbcd5" stroke-width="1.5"/>
+  <text x="83" y="976" class="card-title" style="fill:#1b527f">PostgreSQL + pgvector</text>
+  <text x="83" y="1006" class="card-copy">资料索引、学习进度、记忆、任务</text>
+</g>
+<g aria-label="文件与 SQLite">
+  <rect x="66" y="1041" width="464" height="87" rx="10" fill="#edf5fc" stroke="#9cbcd5" stroke-width="1.5"/>
+  <text x="83" y="1075" class="card-title" style="fill:#1b527f">文件与 SQLite</text>
+  <text x="83" y="1105" class="card-copy">本机原件和人格，浏览器会话另存</text>
+</g>
+</g>
+<g aria-label="外部模型服务">
+  <rect x="572" y="888" width="500" height="257" rx="14" fill="#ffffff" stroke="#d9ad8e" stroke-width="2"/>
+  <text x="591" y="924" class="section" style="fill:#934b26">外部模型服务</text>
+<g aria-label="DeepSeek">
+  <rect x="590" y="942" width="464" height="88" rx="10" fill="#fbf1e8" stroke="#d9ad8e" stroke-width="1.5"/>
+  <text x="607" y="976" class="card-title" style="fill:#934b26">DeepSeek</text>
+  <text x="607" y="1006" class="card-copy">答复、教学、评阅与知识整理</text>
+</g>
+<g aria-label="MiMo">
+  <rect x="590" y="1041" width="464" height="87" rx="10" fill="#fbf1e8" stroke="#d9ad8e" stroke-width="1.5"/>
+  <text x="607" y="1075" class="card-title" style="fill:#934b26">MiMo</text>
+  <text x="607" y="1105" class="card-copy">语音转写与语音合成</text>
+</g>
+</g>
+<text x="48" y="1179" class="foot">浏览器会话使用 Drift / SQLite WASM。Silero 判停与 BGE 向量计算在本机执行。</text>
+</svg>
+</main>
+</html>
