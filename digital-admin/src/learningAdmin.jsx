@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Alert, Box, Button, Divider, LinearProgress, MenuItem, Stack, TextField, Tooltip, Typography } from '@mui/material';
+import { Alert, Box, Button, Chip, Divider, LinearProgress, MenuItem, Stack, TextField, Tooltip, Typography } from '@mui/material';
 import { Confirm, SelectInput, TextInput, Title, useDataProvider, useGetList, useGetOne, useNotify } from 'react-admin';
 import { useSearchParams } from 'react-router-dom';
 import { listWithFilter, queryPath, recordPath } from './routes.js';
@@ -9,6 +9,28 @@ const answerStates = { unanswered: '待作答', pending_review: '待评阅', gra
 const phaseNames = { not_started: '尚未开始', study: '学习中', assessment: '考核中', completed: '已完成' };
 const answerChoices = Object.entries(answerStates).map(([id, name]) => ({ id, name }));
 const originNames = { agent: '智能体生成', manual: '人工维护' };
+
+// Keep the original timestamp available while presenting a readable local date.
+export function LearningTime({ value }) {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return <span>{value}</span>;
+  return <Tooltip title={value}><Typography component="time" dateTime={value} variant="body2" sx={{ color: 'text.secondary', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
+    {new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(date)}
+  </Typography></Tooltip>;
+}
+
+export function LearningPhase({ value }) {
+  if (!value) return '—';
+  const label = phaseNames[value] ?? '未知';
+  const tones = {
+    not_started: { backgroundColor: '#f1f4f8', color: '#536984' },
+    study: { backgroundColor: '#e7f0fc', color: '#2958b8' },
+    assessment: { backgroundColor: '#e7f0fc', color: '#2958b8' },
+    completed: { backgroundColor: '#dcf2ec', color: '#166354' },
+  };
+  return <Tooltip title={value}><Chip size="small" label={label} sx={{ fontWeight: 600, ...tones[value] }} /></Tooltip>;
+}
 
 function Label({ value, choices }) {
   return value ? <Tooltip title={value}><span>{choices[value] ?? '未知'}</span></Tooltip> : '—';
@@ -24,9 +46,9 @@ const questionFields = [
 ];
 const progressFields = [
   field('document_name', '资料'),
-  field('phase', '学习环节', (record) => <Label value={record.phase} choices={phaseNames} />, true),
+  field('phase', '学习环节', (record) => <LearningPhase value={record.phase} />, true),
   field('graded_count', '已评阅题数', undefined, true), field('mark', '掌握标记'),
-  field('last_learning_at', '最近学习时间'),
+  field('last_learning_at', '最近学习时间', (record) => <LearningTime value={record.last_learning_at} />),
 ];
 
 export const QuestionsList = () => <ResourceList
@@ -67,9 +89,9 @@ function UnitQuestions({ record }) {
     {questions.isPending && <LinearProgress aria-label="正在读取题目" />}
     {questions.error && <ReadProblem error={questions.error} onRetry={questions.refetch} />}
     {questions.total === 0 && <Alert severity="info">本学习单元暂无已出题目。</Alert>}
-    {questions.data?.map((question) => <Box key={question.id} sx={{ pb: 2 }}>
+    {questions.data?.map((question, index) => <Box key={question.id} sx={{ p: { xs: 2, sm: 2.5 }, border: '1px solid', borderColor: 'divider', borderRadius: 2, bgcolor: 'background.default' }}>
+      <Typography variant="overline" color="text.secondary" sx={{ fontWeight: 700, letterSpacing: '0.06em' }}>题目 {String((page - 1) * 8 + index + 1).padStart(2, '0')}</Typography>
       <QuestionBody record={question} />
-      <Divider sx={{ mt: 2 }} />
     </Box>)}
     {(questions.total > 8 || page > 1) && <Stack direction="row" spacing={1} alignItems="center">
       <Button onClick={() => setPage(page - 1)} disabled={page === 1}>上一页</Button>

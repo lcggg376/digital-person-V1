@@ -70,7 +70,7 @@ export function TextValue({ value }) {
 
 export function Readout({ record, fields }) {
   return (
-    <Box component="dl" sx={{ m: 0, display: 'grid', gap: 1, gridTemplateColumns: { xs: '1fr', sm: 'minmax(100px, 1fr) 3fr' } }}>
+    <Box component="dl" sx={{ m: 0, display: 'grid', columnGap: 3, rowGap: { xs: 0.5, sm: 0 }, gridTemplateColumns: { xs: '1fr', sm: 'minmax(120px, 1fr) 3fr' } }}>
       {fields.map(({ source, label, render }) => (
         <Definition key={source} label={label} value={render ? render(record) : <TextValue value={record[source]} />} />
       ))}
@@ -81,8 +81,8 @@ export function Readout({ record, fields }) {
 function Definition({ label, value }) {
   return (
     <>
-      <Typography component="dt" color="text.secondary">{label}</Typography>
-      <Box component="dd" sx={{ m: 0, overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }}>{value}</Box>
+      <Typography component="dt" variant="body2" color="text.secondary" sx={{ pt: { xs: 1.5, sm: 1.5 }, pb: { sm: 1.5 }, fontWeight: 600 }}>{label}</Typography>
+      <Box component="dd" sx={{ m: 0, pt: { sm: 1.5 }, pb: 1.5, overflowWrap: 'anywhere', whiteSpace: 'pre-wrap', borderBottom: '1px solid', borderColor: 'divider', lineHeight: 1.65 }}>{value}</Box>
     </>
   );
 }
@@ -150,6 +150,20 @@ export function ReadProblem({ error, onRetry, hasData = false, lastUpdated }) {
   );
 }
 
+function TableValue({ record, source }) {
+  const value = record[source];
+  if (typeof value === 'string' && /(?:_at|At)$/.test(source) && /^\d{4}-\d{2}-\d{2}T/.test(value)) {
+    const date = new Date(value);
+    if (!Number.isNaN(date.getTime())) {
+      return <Tooltip title={value}><Box component="time" dateTime={value} sx={{ color: 'text.secondary', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>{new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short' }).format(date)}</Box></Tooltip>;
+    }
+  }
+  if (source === 'phase' && value != null && Object.hasOwn(enumLabels, value)) {
+    return <Chip size="small" label={enumLabels[value]} sx={{ bgcolor: value === 'not_started' ? '#f1f5fa' : '#e7f0fc', color: value === 'not_started' ? '#536984' : '#2958b8', fontWeight: 600 }} />;
+  }
+  return <TextValue value={value} />;
+}
+
 export function RecordTable({ fields, resource, onRowClick = undefined }) {
   const { data, error, filterValues, isPending, page, perPage, refetch, setFilters, setPage, total } = useListContext();
   const location = useLocation();
@@ -173,6 +187,14 @@ export function RecordTable({ fields, resource, onRowClick = undefined }) {
       {Boolean(data?.length) && (
         <DataTable
           bulkActionButtons={false}
+          sx={{
+            '& .MuiTable-root': { minWidth: 680 },
+            '& .MuiTableCell-head': { backgroundColor: '#f3f7fd', color: '#536984', fontSize: '0.8rem', fontWeight: 700, borderBottom: '1px solid #d7e3f2', py: 1.8, whiteSpace: 'nowrap' },
+            '& .MuiTableCell-body': { borderBottom: '1px solid #e8eff8', py: 2.1, color: '#172d4d', fontSize: '0.9rem' },
+            '& .MuiTableRow-root:last-of-type .MuiTableCell-body': { borderBottom: 0 },
+            '& .MuiTableBody-root .MuiTableRow-root:hover': { backgroundColor: '#f2f7fe' },
+            '& .MuiTableCell-body:first-of-type': { fontWeight: 600 },
+          }}
           rowClick={(id, _, record) => {
             if (onRowClick) return onRowClick(id, record);
             navigate(recordPath(resource, id), { state: withCurrent(location.state, location) });
@@ -181,7 +203,7 @@ export function RecordTable({ fields, resource, onRowClick = undefined }) {
         >
           {fields.map(({ source, label, render, disableSort }) => (
             <DataTable.Col key={source} source={source} label={label} disableSort={disableSort}
-              render={render ?? ((record) => <TextValue value={record[source]} />)} />
+              render={render ?? ((record) => <TableValue record={record} source={source} />)} />
           ))}
         </DataTable>
       )}
@@ -191,11 +213,19 @@ export function RecordTable({ fields, resource, onRowClick = undefined }) {
 
 export function ResourceList({ resource, title, fields, filters, actions, sort, children, queryOptions }) {
   return (
-    <List resource={resource} title={title} exporter={false} actions={actions ?? false} filters={filters}
-      sort={sort ?? { field: 'id', order: 'ASC' }} queryOptions={{ retry: false, placeholderData: undefined, onError: undefined, ...queryOptions }}
-      empty={false} error={false}>
-      {children ?? <RecordTable resource={resource} fields={fields} />}
-    </List>
+    <Stack spacing={2.5} sx={{ pt: { xs: 1, md: 2 }, pb: 3, minWidth: 0 }}>
+      <Box>
+        <Typography component="p" variant="overline" color="primary.main" fontWeight={700} sx={{ letterSpacing: '0.12em', lineHeight: 1.5 }}>WORKSPACE / 管理工作区</Typography>
+        <Typography component="h1" variant="h4" fontWeight={700} sx={{ mt: 0.5, letterSpacing: '-0.03em' }}>{title}</Typography>
+        <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>查看记录并选择条目了解详情</Typography>
+      </Box>
+      <List resource={resource} title={title} exporter={false} actions={actions ?? false} filters={filters}
+        sort={sort ?? { field: 'id', order: 'ASC' }} queryOptions={{ retry: false, placeholderData: undefined, onError: undefined, ...queryOptions }}
+        sx={{ '& .RaList-content': { border: '1px solid #d7e3f2', borderRadius: 2, boxShadow: '0 8px 24px rgba(36, 72, 120, 0.04)', overflowX: 'auto' }, '& .MuiTablePagination-root': { color: '#536984' } }}
+        empty={false} error={false}>
+        {children ?? <RecordTable resource={resource} fields={fields} />}
+      </List>
+    </Stack>
   );
 }
 
@@ -204,9 +234,13 @@ export function RecordPage({ resource, id, title, fields, actions, children, aft
   const result = useGetOne(resource, { id: id ?? params.id }, { retry: false, ...queryOptions });
   const { data, dataUpdatedAt, error, isFetching, isPending, refetch } = result;
   return (
-    <Stack spacing={2}>
+    <Stack spacing={2.5} sx={{ pt: { xs: 1, md: 2 }, pb: 3, minWidth: 0 }}>
       <Title title={title} />
-      <TopToolbar>
+      <Box>
+        <Typography component="p" variant="overline" color="primary.main" fontWeight={700} sx={{ letterSpacing: '0.12em', lineHeight: 1.5 }}>WORKSPACE / 管理工作区</Typography>
+        <Typography component="h1" variant="h4" fontWeight={700} sx={{ mt: 0.5, letterSpacing: '-0.03em' }}>{title}</Typography>
+      </Box>
+      <TopToolbar sx={{ justifyContent: 'flex-start', flexWrap: 'wrap', gap: 0.5 }}>
         <BackButton fallback={fallback ?? listPath(resource)} />
         {data && !error && !isFetching && actions?.(data)}
       </TopToolbar>
@@ -224,5 +258,5 @@ export function RecordPage({ resource, id, title, fields, actions, children, aft
 }
 
 export function Panel({ title, children }) {
-  return <Card><CardContent><Stack spacing={1.5}><Typography variant="h6">{title}</Typography>{children}</Stack></CardContent></Card>;
+  return <Card><CardContent><Stack spacing={2}><Typography component="h2" variant="h6" fontWeight={700} sx={{ fontSize: '1.0625rem' }}>{title}</Typography>{children}</Stack></CardContent></Card>;
 }

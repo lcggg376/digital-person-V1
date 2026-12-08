@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Alert, Button, Checkbox, Chip, LinearProgress, Stack, Typography } from '@mui/material';
+import { Alert, Box, Button, Checkbox, Chip, LinearProgress, Stack, Typography } from '@mui/material';
 import { Confirm, SelectInput, TextInput, TopToolbar, required, useDataProvider, useGetOne, useListContext, useNotify } from 'react-admin';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { ActionFeedback, ManagedForm, writeResultUnknown } from './forms.jsx';
@@ -12,10 +12,12 @@ const metadataFields = [field('display_name', '资料名称'), field('subject', 
 const formats = { markdown: 'Markdown 文档', html: '网页', pdf: 'PDF 文档', docx: 'Word 文档' };
 const qualityLabels = { partial: '部分可用', reliable: '可靠', failed: '解析失败' };
 const rebuildLabels = { queued: '重建排队中', running: '索引重建中', failed: '重建失败' };
-const documentFields = [metadataFields[0],
-  field('format', '格式', ({ format }) => <span title={format}>{formats[format] ?? '未知格式'}</span>, true),
-  field('tags', '标签', undefined, true),
-  field('learning_status', '学习状态', ({ learning_status: value }) => <span title={value}>{studyStates[value] ?? '未标记'}</span>),
+const documentFields = [field('display_name', '资料名称', ({ display_name }) =>
+    <Typography component="span" fontWeight={700} sx={{ color: 'text.primary', overflowWrap: 'anywhere' }}>{display_name || '—'}</Typography>),
+  field('format', '格式', ({ format }) => <Typography component="span" variant="body2" color="text.secondary" title={format}>{formats[format] ?? '未知格式'}</Typography>, true),
+  field('tags', '标签', ({ tags }) => Array.isArray(tags) && tags.length
+    ? <Stack direction="row" flexWrap="wrap" gap={0.5}>{tags.map((tag, index) => <Chip key={`${tag}-${index}`} size="small" label={tag} variant="outlined" />)}</Stack> : '—', true),
+  field('learning_status', '学习状态', ({ learning_status: value }) => <Chip size="small" variant="outlined" title={value} label={studyStates[value] ?? '未标记'} />),
   field('status', '索引状态', ({ status, reindex_status: rebuild }) => rebuildLabels[rebuild]
     ? <Chip label={rebuildLabels[rebuild]} title={`索引 ${status} / 重建 ${rebuild}`} size="small"
       color={rebuild === 'failed' ? 'error' : 'info'} />
@@ -39,8 +41,9 @@ function DocumentRows() {
     disableSort: true,
   };
   return <Stack spacing={1}>
-    {selected.length > 0 && <Stack direction="row" spacing={1}>
-      <Button component={Link} to={rebuildPath()}
+    {selected.length > 0 && <Stack direction="row" alignItems="center" flexWrap="wrap" gap={1} sx={{ p: 1.5, borderRadius: 2, bgcolor: '#edf4fc', border: '1px solid', borderColor: 'divider' }}>
+      <Typography variant="body2" color="text.secondary">已选择 {selected.length} 份资料</Typography>
+      <Button variant="contained" disableElevation component={Link} to={rebuildPath()}
         state={{ ...withCurrent(location.state, location), documentIds: selected }}>
         重建所选资料（{selected.length}）
       </Button>
@@ -57,7 +60,7 @@ export function DocumentsList() {
   filters.push(<SelectInput key="learning_status" source="learning_status" label="学习状态" choices={studyChoices} alwaysOn />);
   return <ResourceList resource="documents" title="知识库" filters={filters}
     sort={{field: 'updated_at', order: 'DESC'}}
-    actions={<TopToolbar><SourceButton to={ingestionPath}>导入资料</SourceButton></TopToolbar>}>
+    actions={<TopToolbar><SourceButton variant="contained" disableElevation to={ingestionPath}>导入资料</SourceButton></TopToolbar>}>
     <DocumentRows />
   </ResourceList>;
 }
@@ -134,9 +137,11 @@ function DocumentContent({ document }) {
     <Panel title="资料章节">
       {chapters.isPending && <LinearProgress aria-label="正在读取章节" />}
       {chapters.error && <ReadProblem error={chapters.error} onRetry={chapters.refetch} />}
-      {chapters.data?.items?.map((chapter) => <SourceButton key={chapter.id} to={queryPath(recordPath('documents', document.id), {
-        blockId: chapter.start_block_id ?? chapter.id, parseVersion: chapters.data.parse_version,
-      })}>{chapter.title ?? chapter.heading ?? chapter.id}</SourceButton>)}
+      {chapters.data?.items?.length > 0 && <Stack direction="row" flexWrap="wrap" gap={1}>
+        {chapters.data.items.map((chapter) => <SourceButton variant="outlined" size="small" key={chapter.id} to={queryPath(recordPath('documents', document.id), {
+          blockId: chapter.start_block_id ?? chapter.id, parseVersion: chapters.data.parse_version,
+        })}>{chapter.title ?? chapter.heading ?? chapter.id}</SourceButton>)}
+      </Stack>}
       {chapters.data?.items?.length === 0 && <Typography color="text.secondary">未识别到独立章节</Typography>}
     </Panel>
     <Panel title="解析正文">
@@ -147,10 +152,10 @@ function DocumentContent({ document }) {
           : <ReadProblem error={content.error} onRetry={content.refetch} />
       )}
       {content.data?.warnings?.length > 0 && <Alert severity="info">{content.data.warnings.map((warning) => typeof warning === 'string' ? warning : warning.message ?? warning.code).filter(Boolean).join('、')}</Alert>}
-      {content.data?.items?.map((item) => <Stack key={item.id} spacing={0.5}>
-        <Typography color="text.secondary" variant="caption">原文块 {item.ordinal + 1}</Typography>
-        <Typography component="div" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{item.text}</Typography>
-      </Stack>)}
+      {content.data?.items?.map((item) => <Box key={item.id} sx={{ py: 1.5, borderBottom: '1px solid', borderColor: 'divider' }}>
+        <Typography color="text.secondary" variant="caption" fontWeight={700}>原文块 {item.ordinal + 1}</Typography>
+        <Typography component="div" sx={{ mt: 0.75, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', lineHeight: 1.8 }}>{item.text}</Typography>
+      </Box>)}
       {content.data?.items?.length > 0 && <Stack direction="row" spacing={1}>
         <Button disabled={start === 0} onClick={() => setOffset(Math.max(0, start - limit))}>上一段</Button>
         <Button disabled={start + limit >= content.data.total} onClick={() => setOffset(start + limit)}>下一段</Button>

@@ -2,6 +2,21 @@ import { createRoot } from 'react-dom/client';
 import { Admin, CustomRoutes, HttpError, Layout, Menu, Resource, Title, defaultTheme } from 'react-admin';
 import { createBrowserRouter, Route, RouterProvider } from 'react-router-dom';
 import { Alert, Stack, Typography } from '@mui/material';
+import DashboardOutlined from '@mui/icons-material/DashboardOutlined';
+import ForumOutlined from '@mui/icons-material/ForumOutlined';
+import TrendingUpOutlined from '@mui/icons-material/TrendingUpOutlined';
+import QuizOutlined from '@mui/icons-material/QuizOutlined';
+import EventNoteOutlined from '@mui/icons-material/EventNoteOutlined';
+import MenuBookOutlined from '@mui/icons-material/MenuBookOutlined';
+import SearchOutlined from '@mui/icons-material/SearchOutlined';
+import LanguageOutlined from '@mui/icons-material/LanguageOutlined';
+import FaceOutlined from '@mui/icons-material/FaceOutlined';
+import PsychologyOutlined from '@mui/icons-material/PsychologyOutlined';
+import MoodOutlined from '@mui/icons-material/MoodOutlined';
+import AssessmentOutlined from '@mui/icons-material/AssessmentOutlined';
+import MonitorHeartOutlined from '@mui/icons-material/MonitorHeartOutlined';
+import FactCheckOutlined from '@mui/icons-material/FactCheckOutlined';
+import TaskAltOutlined from '@mui/icons-material/TaskAltOutlined';
 import { browserConversations } from './conversations.js';
 import { createAdminDataProvider } from './dataProvider.js';
 import { DocumentEdit, DocumentsList, DocumentShow } from './documents.jsx';
@@ -24,24 +39,85 @@ import { SourceButton } from './workspace.jsx';
 const provider = createAdminDataProvider({ conversations: browserConversations(), ErrorType: HttpError });
 
 const groups = [
-  ['会话与学习', [['会话记录', 'conversation-turns'], ['学习进度', 'learning-progress'], ['题目与答案', 'questions'], ['学习计划', 'learning-plans']]],
-  ['资料与知识', [['知识库', 'documents'], ['检索调试', 'search-debug'], ['外部资料', 'external-materials']]],
-  ['人格与记忆', [['人格', 'personality/current'], ['长期记忆', 'memories'], ['心情', 'mood/current/show']]],
-  ['运行与维护', [['评测体系', 'evaluation-reports'], ['项目健康', 'runtime-health/current/show'], ['审计日志', 'audit-events'], ['任务中心', 'jobs']]],
+  ['会话与学习', [['会话记录', 'conversation-turns', ForumOutlined], ['学习进度', 'learning-progress', TrendingUpOutlined], ['题目与答案', 'questions', QuizOutlined], ['学习计划', 'learning-plans', EventNoteOutlined]]],
+  ['资料与知识', [['知识库', 'documents', MenuBookOutlined], ['检索调试', 'search-debug', SearchOutlined], ['外部资料', 'external-materials', LanguageOutlined]]],
+  ['人格与记忆', [['人格', 'personality/current', FaceOutlined], ['长期记忆', 'memories', PsychologyOutlined], ['心情', 'mood/current/show', MoodOutlined]]],
+  ['运行与维护', [['评测体系', 'evaluation-reports', AssessmentOutlined], ['项目健康', 'runtime-health/current/show', MonitorHeartOutlined], ['审计日志', 'audit-events', FactCheckOutlined], ['任务中心', 'jobs', TaskAltOutlined]]],
 ];
 
 const theme = {
   ...defaultTheme,
-  palette: { ...defaultTheme.palette, primary: { main: '#315ea8' }, background: { default: '#eef3fa', paper: '#fcfdff' } },
+  palette: {
+    ...defaultTheme.palette,
+    primary: { main: '#2958b8' },
+    background: { default: '#edf4fc', paper: '#fcfdff' },
+    text: { primary: '#172d4d', secondary: '#536984' },
+    divider: '#d7e3f2',
+  },
   shape: { borderRadius: 10 },
+  sidebar: { width: 224, closedWidth: 60 },
+  typography: { ...defaultTheme.typography, fontFamily: '"PingFang SC", "Microsoft YaHei", sans-serif' },
+  components: {
+    ...defaultTheme.components,
+    MuiAppBar: { styleOverrides: { root: { backgroundColor: '#fcfdff', color: '#172d4d', boxShadow: '0 1px 0 #d7e3f2' } } },
+    MuiPaper: { styleOverrides: { rounded: { borderRadius: 10 } } },
+    MuiCard: { styleOverrides: { root: {
+      border: '1px solid #d7e3f2', boxShadow: '0 6px 22px rgba(36, 72, 120, 0.04)',
+      backgroundImage: 'none',
+    } } },
+    MuiCardContent: { styleOverrides: { root: {
+      padding: 24, '&:last-child': { paddingBottom: 24 },
+      '@media (max-width: 599px)': { padding: 16, '&:last-child': { paddingBottom: 16 } },
+    } } },
+    MuiButton: { styleOverrides: { root: {
+      textTransform: 'none', fontWeight: 600, borderRadius: 8, minHeight: 36,
+    }, contained: { boxShadow: 'none', '&:hover': { boxShadow: 'none' } } } },
+    MuiOutlinedInput: { styleOverrides: { root: {
+      backgroundColor: '#fcfdff', borderRadius: 8,
+      '& .MuiOutlinedInput-notchedOutline': { borderColor: '#c7d7eb' },
+    } } },
+    MuiTableCell: { styleOverrides: { root: {
+      borderBottom: '1px solid #e7eef7', padding: '14px 18px',
+    }, head: {
+      backgroundColor: '#f3f7fd', color: '#536984', fontSize: '0.8125rem', fontWeight: 700,
+      whiteSpace: 'nowrap',
+    } } },
+    MuiTableRow: { styleOverrides: { root: {
+      '&.MuiTableRow-hover:hover': { backgroundColor: '#f2f7fe' },
+      '&:last-child .MuiTableCell-body': { borderBottom: 0 },
+    } } },
+    MuiTablePagination: { styleOverrides: { root: { color: '#536984' } } },
+    MuiChip: { styleOverrides: { root: { fontWeight: 600 } } },
+    RaLayout: { styleOverrides: { root: {
+      '& .RaLayout-content': { padding: '20px 28px 36px', minWidth: 0 },
+      '@media (max-width: 899px)': { '& .RaLayout-content': { padding: '16px 16px 28px' } },
+    } } },
+    RaSidebar: { styleOverrides: { root: {
+      '& .RaSidebar-fixed': { backgroundColor: '#fcfdff', borderRight: '1px solid #d7e3f2' },
+      '& .MuiPaper-root': { backgroundColor: '#fcfdff' },
+    } } },
+    RaMenu: { styleOverrides: { root: {
+      padding: '14px 10px 24px', boxSizing: 'border-box', width: '100%',
+      '&.RaMenu-closed .admin-menu-group-label': { visibility: 'hidden', height: 12, padding: 0 },
+    } } },
+    RaMenuItemLink: { styleOverrides: { root: {
+      minHeight: 38, borderRadius: 8, marginBottom: 2, padding: '7px 10px', fontSize: '0.875rem',
+      color: '#526a89',
+      '& .RaMenuItemLink-icon': { minWidth: 32, color: '#8298b6' },
+      '& .RaMenuItemLink-icon svg': { fontSize: 19 },
+      '&:hover': { backgroundColor: '#edf4fc', color: '#2958b8' },
+      '&.RaMenuItemLink-active': { backgroundColor: '#e7f0fc', color: '#2958b8', fontWeight: 700 },
+      '&.RaMenuItemLink-active .RaMenuItemLink-icon': { color: '#2958b8' },
+    } } },
+  },
 };
 
 function AdminMenu() {
   return <Menu>
-    <Menu.Item to="/admin/" primaryText="仪表盘" />
-    {groups.map(([label, entries]) => <Stack key={label} spacing={0.25}>
-      <Typography sx={{ px: 2, pt: 1 }} variant="overline" color="text.secondary">{label}</Typography>
-      {entries.map(([name, path]) => <Menu.Item key={path} to={`/admin/${path}`} primaryText={name} />)}
+    <Menu.Item to="/admin/" primaryText="仪表盘" leftIcon={<DashboardOutlined />} />
+    {groups.map(([label, entries]) => <Stack key={label}>
+      <Typography className="admin-menu-group-label" sx={{ px: 1.25, pt: 2, pb: 0.75, fontSize: '0.68rem', fontWeight: 700, letterSpacing: '0.06em', color: '#91a3ba', whiteSpace: 'nowrap' }}>{label}</Typography>
+      {entries.map(([name, path, Icon]) => <Menu.Item key={path} to={`/admin/${path}`} primaryText={name} leftIcon={<Icon />} />)}
     </Stack>)}
   </Menu>;
 }

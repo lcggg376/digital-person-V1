@@ -3,6 +3,7 @@ import { Alert, Button, Stack, Typography } from '@mui/material';
 import { Confirm, SelectInput, TextInput, Title, TopToolbar, useDataProvider, useGetList, useGetOne, useNotify, useRefresh } from 'react-admin';
 import { ActionFeedback, writeResultUnknown } from './forms.jsx';
 import { evaluationAction, moduleLabels } from './jobs.jsx';
+import { LearningPhase, LearningTime } from './learningAdmin.jsx';
 import { anchorKey, listPath, listWithFilter, recordPath, sourceAnchor } from './routes.js';
 import {
   EnumValue, Panel, ReadProblem, Readout, RecordPage, ResourceList, SourceButton, SourceReference, Status,
@@ -95,8 +96,8 @@ export const ConversationTurnShow = () => <RecordPage resource="conversation-tur
   {(record) => <ConversationMessages record={{ ...record, turns: [record] }} />}
 </RecordPage>;
 
-const progressFields = [field('document_name', '资料'), field('phase', '学习环节', undefined, true), field('graded_count', '已评阅题数', undefined, true),
-  field('mark', '掌握标记'), field('last_learning_at', '最近学习时间')];
+const progressFields = [field('document_name', '资料'), field('phase', '学习环节', ({ phase }) => <LearningPhase value={phase} />, true), field('graded_count', '已评阅题数', undefined, true),
+  field('mark', '掌握标记'), field('last_learning_at', '最近学习时间', ({ last_learning_at }) => <LearningTime value={last_learning_at} />)];
 const learningFields = [field('document_name', '资料'), field('rules_version', '规则版本', undefined, true),
   field('phase', '环节', undefined, true), statusField(), field('updated_at', '更新时间')];
 

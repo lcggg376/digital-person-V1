@@ -81,15 +81,15 @@ function Chart({ option, label }) {
   return <Box ref={element} role="img" aria-label={label} sx={{ width: '100%', height: 188, minWidth: 0 }} />;
 }
 
-function MonitorCard({ title, value, note, option, empty, accent, action }) {
-  return <Card variant="outlined" sx={{ minWidth: 0, borderTop: '3px solid', borderTopColor: accent }}>
-    <CardContent>
-      <Stack spacing={1}>
+function MonitorCard({ title, value, note, option, empty, action }) {
+  return <Card variant="outlined" sx={{ minWidth: 0, height: '100%', borderColor: 'divider', boxShadow: '0 8px 24px rgba(36, 72, 120, 0.04)' }}>
+    <CardContent sx={{ p: { xs: 2.5, md: 3 }, '&:last-child': { pb: { xs: 2.5, md: 3 } } }}>
+      <Stack spacing={1.25}>
         <Stack direction="row" justifyContent="space-between" alignItems="center" gap={1} flexWrap="wrap">
-          <Typography component="h2" variant="subtitle1" fontWeight={700}>{title}</Typography>
+          <Typography component="h2" variant="subtitle2" fontWeight={700} color="text.secondary">{title}</Typography>
           {action}
         </Stack>
-        <Typography component="p" variant="h5" fontWeight={750}>{value}</Typography>
+        <Typography component="p" variant="h5" fontWeight={700} sx={{ letterSpacing: '-0.03em', color: 'text.primary' }}>{value}</Typography>
         <Typography component="p" variant="body2" color="text.secondary" sx={{ minHeight: '2.75em' }}>{note}</Typography>
         {option ? <Chart option={option} label={`${title}图表`} /> :
           <Stack minHeight={188} alignItems="center" justifyContent="center" sx={{ bgcolor: 'action.hover', borderRadius: 2, px: 2 }}>
@@ -144,7 +144,6 @@ function donut(theme, rows, names) {
 
 function DashboardGrid({ data, localTurns }) {
   const theme = useTheme();
-  const palette = theme.palette;
   const days = data.series.map(({ day }) => day.slice(5));
   const today = data.series.at(-1);
   const latency = [...data.series].reverse().find((item) => item.p95_ms != null);
@@ -159,33 +158,33 @@ function DashboardGrid({ data, localTurns }) {
     !cost.usage_calls ? '近七日尚未收到模型用量回报。' : !cost.rates_configured ?
       '尚未配置费率，图表展示模型回报的实际用量。' :
       '部分调用缺少用量或费率，图表展示已采集的实际用量。';
-  return <Box sx={{ display: 'grid', gap: { xs: 1.5, md: 2 }, gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'repeat(2, minmax(0, 1fr))', xl: 'repeat(3, minmax(0, 1fr))' } }}>
-    <MonitorCard title="今日学习与对话" accent={palette.primary.light}
+  return <Box sx={{ display: 'grid', gap: { xs: 1.5, md: 2 }, gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'repeat(2, minmax(0, 1fr))', lg: 'repeat(3, minmax(0, 1fr))' } }}>
+    <MonitorCard title="今日学习与对话"
       value={`${count.format(today?.units ?? 0)} 个单元 · ${localTurns == null ? '—' : count.format(localTurns)} 个回合`}
       note={localTurns == null ? '暂时无法读取浏览器会话库。图表展示服务端已有的诊断记录。' : '今日回合来自浏览器会话库。图表回合来自近七日服务诊断。'}
       option={axisChart(theme, days, [histogram('新建单元', data.series.map(({ units }) => units)), histogram('已记录回合', data.series.map(({ turns }) => turns))], { whole: true })} />
-    <MonitorCard title="响应延迟" accent={palette.info.light}
+    <MonitorCard title="响应延迟"
       value={latency ? `95% 分位 ${count.format(latency.p95_ms)} 毫秒` : '暂无延迟样本'}
       note={latency ? `最近有样本的日期 ${latency.day.slice(5)}，仅统计有成功结果的回合。` : '资料问答和学习成功后将记录响应耗时。'}
       empty="近七日没有成功回合的耗时记录"
       option={latency && axisChart(theme, days, [trend('中位耗时（毫秒）', data.series.map(({ p50_ms }) => p50_ms)), trend('95% 分位（毫秒）', data.series.map(({ p95_ms }) => p95_ms))])} />
-    <MonitorCard title="模型成本" accent={palette.warning.light} value={costValue} note={costNote}
+    <MonitorCard title="模型成本" value={costValue} note={costNote}
       empty="等待模型返回用量数据" option={cost.usage_calls > 0 ? axisChart(theme, days, [
         histogram('输入词元', data.series.map((row) => row.usage_calls ? row.input_tokens : null), 'usage'),
         histogram('输出词元', data.series.map((row) => row.usage_calls ? row.output_tokens : null), 'usage'),
       ], { whole: true }) : null} />
-    <MonitorCard title="知识库健康" accent={palette.success.light} value={`${count.format(ready)} 份可检索`}
+    <MonitorCard title="知识库健康" value={`${count.format(ready)} 份可检索`}
       note={data.worker_available ? '资料处理服务近期有心跳。' : '暂未收到资料处理服务心跳。'} empty="知识库中还没有资料"
       action={<SourceButton size="small" to={listPath('documents')}>查看资料</SourceButton>}
       option={data.knowledge.length ? donut(theme, data.knowledge, { running: '索引处理中' }) : null} />
-    <MonitorCard title="心情趋势" accent={palette.secondary.light}
+    <MonitorCard title="心情趋势"
       value={emotion ? `舒服度 ${emotion.comfort.toFixed(1)} · 精力 ${emotion.energy.toFixed(1)}` : '心情暂不可读'}
       note="使用最近 14 条带时间的心情事件。" empty="新的情绪事件产生后会显示趋势"
       action={<SourceButton size="small" to={recordPath('mood', 'current')}>查看心情</SourceButton>}
       option={history.length ? axisChart(theme, history.map(({ delivered_at }) => shortTime.format(new Date(delivered_at))), [
         trend('舒服度', history.map(({ comfort }) => comfort)), trend('精力', history.map(({ energy }) => energy)),
       ], { min: -1, max: 1 }) : null} />
-    <MonitorCard title="后台任务" accent={palette.primary.light} value={`${count.format(outstanding)} 项待完成`}
+    <MonitorCard title="后台任务" value={`${count.format(outstanding)} 项待完成`}
       note="显示进行中任务和近七日有更新的任务。" empty="当前没有近期后台任务"
       action={<SourceButton size="small" to={listPath('jobs')}>任务中心</SourceButton>}
       option={data.tasks.length ? donut(theme, data.tasks, { running: '执行中' }) : null} />
@@ -200,11 +199,12 @@ export function AdminDashboard() {
   });
   const { data, dataUpdatedAt, isPending, error, refetch } = query;
   const localTurns = useLocalTurnCount(data?.checked_at, visible);
-  return <Stack spacing={2} sx={{ mt: 2 }}>
+  return <Stack spacing={3} sx={{ mt: { xs: 1, md: 2 }, pb: 3 }}>
     <Title title="小七管理后台" />
     <Stack direction="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap={1}>
       <Stack>
-        <Typography variant="h5" component="h1" fontWeight={750}>仪表盘</Typography>
+        <Typography variant="overline" color="primary.main" fontWeight={700} sx={{ letterSpacing: '0.12em', lineHeight: 1.5 }}>OVERVIEW / 工作概览</Typography>
+        <Typography variant="h4" component="h1" fontWeight={700} sx={{ letterSpacing: '-0.03em', mt: 0.5 }}>仪表盘</Typography>
         {data?.checked_at && <Typography variant="body2" color="text.secondary">更新于 {fullTime.format(new Date(data.checked_at))}</Typography>}
       </Stack>
       <Stack direction="row" gap={1} alignItems="center">
