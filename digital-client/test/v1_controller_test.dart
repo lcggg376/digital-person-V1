@@ -131,14 +131,21 @@ void main() {
     await fixture.flush();
     expect(players.plays, 1);
     expect(demo.subtitle, isEmpty);
+    expect(demo.messages.last['content'], '第一句。第二句。');
     expect(demo.mouth, 0);
     expect(demo.phase, InteractionPhase.processing);
     players.startGate!.complete();
     await pending;
     expect(demo.busy, true);
-    expect(demo.subtitle, '第一句。');
+    expect(demo.subtitle, '第');
     expect(demo.phase, InteractionPhase.speaking);
+    players.positions.add(const Duration(milliseconds: 280));
+    await fixture.flush();
+    expect(demo.subtitle, '第一句。');
     players.positions.add(const Duration(milliseconds: 500));
+    await fixture.flush();
+    expect(demo.subtitle, '第');
+    players.positions.add(const Duration(milliseconds: 850));
     await fixture.flush();
     expect(demo.subtitle, '第二句。');
     expect(demo.mouth, greaterThan(0));
@@ -437,7 +444,7 @@ void main() {
     },
   );
 
-  test('actual silent samples close the mouth while the current cue remains readable', () async {
+  test('leading silence keeps both the mouth and subtitle idle', () async {
     final players = fixture.TestPlayers();
     final audio = fixture.sampleWav();
     audio.fillRange(44, 16044, 0); // First half second is silence.
@@ -457,10 +464,11 @@ void main() {
     players.positions.add(const Duration(milliseconds: 100));
     await fixture.flush();
     expect(demo.mouth, 0);
-    expect(demo.subtitle, 'one sentence');
+    expect(demo.subtitle, isEmpty);
     players.positions.add(const Duration(milliseconds: 700));
     await fixture.flush();
     expect(demo.mouth, greaterThan(0));
+    expect(demo.subtitle, 'one sentence');
     await demo.stop();
     expect(demo.mouth, 0);
     expect(demo.subtitle, isEmpty);

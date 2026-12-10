@@ -8,124 +8,205 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
-  for (final (size, wide) in [
-    (const Size(1280, 720), true),
-    (const Size(390, 844), false),
-  ]) {
-    testWidgets('library organizes import, documents and asking at $size', (
+  for (final size in [const Size(1440, 900), const Size(390, 844)]) {
+    testWidgets('library exposes upload and source search at $size', (
       tester,
     ) async {
       tester.view.physicalSize = size;
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
-      final controller =
-          LibraryController(
-              api: 'http://local',
-              storage: LibraryPendingStorage(read: () => null, write: (_) {}),
-            )
-            ..documents = [
-              {
-                'id': 'file',
-                'display_name': '桌面与移动共用资料',
-                'format': 'docx',
-                'status': 'ready',
-              },
-            ]
-            ..total = 1;
-      addTearDown(controller.dispose);
+      final c = LibraryController(api: 'http://local')
+        ..documents = [
+          {
+            'id': 'file',
+            'display_name': '桌面与移动共用资料',
+            'format': 'docx',
+            'status': 'ready',
+          },
+        ]
+        ..total = 1;
+      addTearDown(c.dispose);
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
             body: LibraryPane(
-              controller: controller,
+              controller: c,
               onClose: () {},
               onAskAboutScope: (_) async {},
             ),
           ),
         ),
       );
-
-      final import = tester.getCenter(find.text('上传资料'));
-      final document = tester.getCenter(find.text('桌面与移动共用资料'));
-      final ask = find.widgetWithText(FilledButton, '到会话中问资料');
-      if (wide) {
-        expect(tester.widget<FilledButton>(ask).onPressed, isNotNull);
-        expect(tester.getCenter(ask).dx, greaterThan(document.dx));
-        expect(find.text('处理状态'), findsOneWidget);
-        expect(find.text('DOCX'), findsOneWidget);
-      } else {
-        expect(ask, findsNothing);
-        expect(find.text('处理状态'), findsNothing);
-        expect(find.text('DOCX · 未分类'), findsOneWidget);
-      }
-      expect(find.text('就绪'), findsOneWidget);
-      expect(find.byType(TextField), wide ? findsOneWidget : findsNothing);
-      expect(document.dy, greaterThan(import.dy));
-      expect(find.text('导入资料'), findsOneWidget);
-      expect(find.text('知识整理'), findsOneWidget);
-      expect(find.text('学习记录'), findsOneWidget);
-      if (!wide) {
-        await tester.tap(find.text('检索原文'));
-        await tester.pump();
-        expect(find.byType(TextField), findsOneWidget);
-        expect(find.text('桌面与移动共用资料'), findsNothing);
-        expect(tester.widget<FilledButton>(ask).onPressed, isNotNull);
-      }
+      expect(find.text('我的资料'), findsOneWidget);
+      expect(find.text('桌面与移动共用资料'), findsOneWidget);
+      expect(find.text('上传资料'), findsOneWidget);
+      expect(find.text('选择文件').hitTestable(), findsOneWidget);
+      expect(find.text('检索原文'), findsOneWidget);
+      expect(
+        find.widgetWithText(TextField, '输入关键词或问题').hitTestable(),
+        findsOneWidget,
+      );
+      expect(find.text('选择资料范围'), findsOneWidget);
+      expect(find.text('到会话中问资料'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   }
 
-  testWidgets('desktop columns resize in sync and long filenames wrap', (
+  testWidgets('workspace divider resizes and resets the list proportion', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1440, 960);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    final filename = '${List.filled(12, '很长的资料文件名称').join()}.md';
-    final controller = LibraryController(api: 'http://local')
+    final c = LibraryController(api: 'http://local')
       ..documents = [
         {
           'id': 'long-file',
-          'display_name': filename,
+          'display_name': '${List.filled(12, '很长的资料文件名称').join()}.md',
           'format': 'markdown',
           'status': 'ready',
         },
       ]
       ..total = 1;
-    addTearDown(controller.dispose);
+    addTearDown(c.dispose);
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
-          body: LibraryPane(controller: controller, onClose: () {}),
+          body: LibraryPane(controller: c, onClose: () {}),
         ),
       ),
     );
-
-    final title = find.text(filename);
-    final header = find.text('格式');
-    final cell = find.text('MARKDOWN');
-    final divider = find.bySemanticsLabel('调整资料名称与格式列宽');
-    final before = tester.getTopLeft(header).dx;
-    expect(tester.getSize(title).height, greaterThan(36));
-    expect(tester.getTopLeft(cell).dx, closeTo(before, 1));
-
-    await tester.drag(divider, const Offset(-100, 0));
+    final divider = find.bySemanticsLabel('调整资料列表与详情宽度');
+    final before = tester.getCenter(divider).dx;
+    expect(before, closeTo(24 + (1440 - 48 - 20) * .32 + 10, 1));
+    await tester.drag(divider, const Offset(110, 0));
     await tester.pumpAndSettle();
-    final after = tester.getTopLeft(header).dx;
-    expect(after, lessThan(before - 50));
-    expect(tester.getTopLeft(cell).dx, closeTo(after, 1));
-    expect(tester.getSize(title).height, greaterThan(36));
-
+    expect(tester.getCenter(divider).dx, greaterThan(before + 80));
     await tester.tap(divider);
     await tester.pump(const Duration(milliseconds: 80));
     await tester.tap(divider);
     await tester.pumpAndSettle();
-    expect(tester.getTopLeft(header).dx, closeTo(before, 1));
-    expect(tester.getTopLeft(cell).dx, closeTo(before, 1));
+    expect(tester.getCenter(divider).dx, closeTo(before, 1));
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'library name and status filters query all documents and preserve classification',
+    (tester) async {
+      final queries = <Map<String, String>>[];
+      final client = MockClient((request) async {
+        if (request.url.path.endsWith('/documents'))
+          queries.add(request.url.queryParameters);
+        return http.Response('{"items": [], "total": 0}', 200);
+      });
+      final c = LibraryController(api: 'http://local', client: client)
+        ..filters = {'course': '生物'}
+        ..offset = 20;
+      addTearDown(c.dispose);
+      addTearDown(client.close);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: LibraryPane(controller: c, onClose: () {}),
+          ),
+        ),
+      );
+      await tester.enterText(find.widgetWithText(TextField, '搜索资料名称'), '细胞');
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+      expect(queries.last['q'], '细胞');
+      expect(queries.last['course'], '生物');
+      expect(queries.last['offset'], '0');
+      await tester.tap(find.text('在学'));
+      await tester.pumpAndSettle();
+      expect(queries.last['learning_status'], 'in_progress');
+      expect(queries.last['q'], '细胞');
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'approved light library stays legible under a dark parent theme',
+    (tester) async {
+      final c = LibraryController(api: 'http://local');
+      addTearDown(c.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: LibraryPane(controller: c, onClose: () {}),
+          ),
+        ),
+      );
+      final theme = Theme.of(tester.element(find.text('我的资料')));
+      expect(theme.brightness, Brightness.light);
+      expect(theme.colorScheme.onSurface, const Color(0xFF172D4D));
+      expect(
+        Theme.of(tester.element(find.text('上传资料'))).brightness,
+        Brightness.light,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final width in [320.0, 390.0]) {
+    testWidgets(
+      'mobile retains global history and pending actions in cleanup at $width',
+      (tester) async {
+        tester.view.physicalSize = Size(width, 844);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final client = MockClient(
+          (request) async => http.Response('{"items":[],"total":0}', 200),
+        );
+        final library = LibraryController(api: 'http://local', client: client)
+          ..pendingUpload = 'upload-pending';
+        addTearDown(library.dispose);
+        addTearDown(client.close);
+        var retryAudio = false;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: LibraryPane(
+                controller: library,
+                onClose: () {},
+                audioCleanupPending: true,
+                onRetryAudio: () => retryAudio = true,
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('学习记录'));
+        await tester.pumpAndSettle();
+        expect(find.text('整份资料历史'), findsOneWidget);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        await tester.scrollUntilVisible(
+          find.text('待清理 0').hitTestable(),
+          100,
+          scrollable: find
+              .descendant(
+                of: find.byKey(
+                  const PageStorageKey('library-mobile-workspace'),
+                ),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('待清理 0'));
+        await tester.pumpAndSettle();
+        expect(find.text('查询上传结果'), findsOneWidget);
+        await tester.tap(find.text('重试停止'));
+        expect(retryAudio, isTrue);
+        expect(find.text('没有待清理资料。'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 
   testWidgets('opening the library from learning results shows progress', (
     tester,
@@ -163,7 +244,7 @@ void main() {
   testWidgets('original search keeps its query and checks the source version', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(390, 844);
+    tester.view.physicalSize = const Size(1440, 900);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -207,6 +288,9 @@ void main() {
           'total': 1,
         });
       }
+      if (request.url.path.endsWith('/documents/search-document')) {
+        return reply(document);
+      }
       if (request.url.path.endsWith('/scopes/validate')) {
         expect(jsonDecode(request.body), scope);
         return reply({
@@ -225,9 +309,17 @@ void main() {
         expect(request.url.queryParameters['blockId'], 'block-1');
         expect(request.url.queryParameters['parseVersion'], 'version-2');
         return reply({
+          'total': 1,
+          'offset': 0,
+          'limit': 20,
+          'headings': [],
+          'warnings': [],
           'items': [
             {
               'id': 'block-1',
+              'ordinal': 0,
+              'kind': 'paragraph',
+              'locator': {'kind': 'markdown', 'line': 3},
               'parse_version': 'version-2',
               'text': '中相关原文片段及其上下文',
             },
@@ -263,8 +355,6 @@ void main() {
         ),
       ),
     );
-    await tester.tap(find.text('检索原文'));
-    await tester.pumpAndSettle();
     final search = find.widgetWithText(FilledButton, '检索');
     expect(tester.widget<FilledButton>(search).onPressed, isNull);
     await tester.tap(find.text('选择资料范围'));
@@ -272,27 +362,25 @@ void main() {
     await tester.tap(find.widgetWithText(CheckboxListTile, '检索笔记'));
     await tester.tap(find.text('确认范围'));
     await tester.pumpAndSettle();
-    final input = find.byType(TextField);
+    final input = find.widgetWithText(TextField, '输入关键词或问题');
     await tester.enterText(input, '命中');
     await tester.pumpAndSettle();
     await tester.tap(search);
     await tester.pumpAndSettle();
     expect(find.text('1 条命中'), findsOneWidget);
     expect(find.text('相关原文片段'), findsOneWidget);
-    await tester.tap(find.textContaining('查看原文'));
+    await tester.tap(find.textContaining('定位正文'));
     await tester.pumpAndSettle();
-    expect(find.text('资料原文'), findsOneWidget);
+    expect(find.byKey(const ValueKey('parsed-block-block-1')), findsOneWidget);
     expect(find.text('中相关原文片段及其上下文', findRichText: true), findsOneWidget);
-    await tester.tap(find.text('关闭'));
-    await tester.pumpAndSettle();
     expect(tester.widget<TextField>(input).controller?.text, '命中');
-    expect(find.text('1 条命中'), findsOneWidget);
     await tester.tap(find.text('到会话中问资料'));
     await tester.pumpAndSettle();
     expect(continued, isEmpty);
     await tester.tap(find.text('确认范围'));
     await tester.pumpAndSettle();
     expect(continued, [scope]);
+    expect(tester.widget<TextField>(input).controller?.text, '命中');
     await tester.enterText(input, 'miss');
     await tester.pumpAndSettle();
     await tester.tap(search);
@@ -306,6 +394,79 @@ void main() {
     expect(sent.map((body) => body['query']), ['命中', 'miss', 'miss']);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('paging through parsed blocks preserves the opening excerpt', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final document = {
+      'id': 'long-doc',
+      'display_name': '长文笔记',
+      'format': 'markdown',
+      'status': 'ready',
+      'active_parse_version': 'v1',
+    };
+    final offsets = <int>[];
+    final client = MockClient((request) async {
+      var data = <String, dynamic>{...document};
+      if (request.url.path.endsWith('/content')) {
+        final offset = int.parse(request.url.queryParameters['offset']!);
+        offsets.add(offset);
+        data = {
+          'offset': offset,
+          'total': 21,
+          'limit': 20,
+          'headings': [],
+          'warnings': [],
+          'items': [
+            for (var i = offset; i < offset + 20 && i < 21; i++)
+              {
+                'id': 'block-$i',
+                'ordinal': i,
+                'parse_version': 'v1',
+                'kind': 'paragraph',
+                'text': '笔记段落 ${i + 1}。',
+                'locator': {'kind': 'markdown', 'line': i * 2 + 1},
+              },
+          ],
+        };
+      }
+      return http.Response(
+        jsonEncode(data),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    });
+    addTearDown(client.close);
+    final library = LibraryController(api: 'http://local', client: client);
+    addTearDown(library.dispose);
+    await library.select(document);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: LibraryPane(controller: library, onClose: () {}),
+        ),
+      ),
+    );
+    expect(find.text('笔记段落 1。'), findsOneWidget);
+    expect(find.text('第 1 块'), findsNothing);
+    await tester.tap(find.text('已解析正文'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('parsed-block-block-0')), findsOneWidget);
+    await tester.tap(find.widgetWithText(TextButton, '下一段'));
+    await tester.pumpAndSettle();
+    expect(offsets, [0, 20]);
+    expect(find.byKey(const ValueKey('parsed-block-block-20')), findsOneWidget);
+    expect(find.text('笔记段落 21。'), findsOneWidget);
+    await tester.tap(find.text('正文预览'));
+    await tester.pumpAndSettle();
+    expect(find.text('笔记段落 1。'), findsOneWidget);
+    expect(find.text('笔记段落 21。'), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets(
@@ -360,7 +521,7 @@ void main() {
         ),
       );
 
-      final ask = find.text('到会话中问资料');
+      final ask = find.text('问小七');
       await tester.tap(ask);
       await tester.pumpAndSettle();
       expect(find.text('确认提问范围'), findsOneWidget);
@@ -531,22 +692,38 @@ void main() {
             ),
           ),
         );
-        await tester.scrollUntilVisible(
-          find.text('细胞结构').hitTestable(),
-          80,
-          scrollable: find
+        if (size.width < 900) {
+          final workspaceScroll = find
               .descendant(
-                of: find.byKey(const PageStorageKey('library-list')),
+                of: find.byKey(
+                  const PageStorageKey('library-mobile-workspace'),
+                ),
                 matching: find.byType(Scrollable),
               )
-              .first,
-        );
+              .first;
+          await tester.scrollUntilVisible(
+            find.text('细胞结构').hitTestable(),
+            120,
+            scrollable: workspaceScroll,
+          );
+        } else {
+          await tester.ensureVisible(find.text('细胞结构'));
+        }
+        await tester.pumpAndSettle();
         expect(find.text('细胞结构').hitTestable(), findsOneWidget);
         await tester.tap(find.text('细胞结构'));
         await tester.pumpAndSettle();
         final detailScroll = find
             .descendant(
-              of: find.byKey(const ValueKey('detail_document-123456_0')),
+              of: find
+                  .byWidgetPredicate(
+                    (widget) =>
+                        widget.key is ValueKey<String> &&
+                        (widget.key! as ValueKey<String>).value.startsWith(
+                          'detail_document-123456_',
+                        ),
+                  )
+                  .first,
               matching: find.byType(Scrollable),
             )
             .first;
@@ -555,12 +732,16 @@ void main() {
           80,
           scrollable: detailScroll,
         );
-        expect(find.textContaining('第 1 块'), findsOneWidget);
+        expect(find.text('第 1 块'), findsNothing);
         await tester.scrollUntilVisible(
-          find.text('删除资料'),
+          find.byTooltip('资料操作').hitTestable(),
           -80,
           scrollable: detailScroll,
         );
+        await tester.tap(find.byTooltip('资料操作'));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.text('删除资料'));
+        await tester.pumpAndSettle();
         await tester.tap(find.text('删除资料'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('取消'));

@@ -330,6 +330,34 @@ class _ScopeDialogState extends State<ScopeDialog> {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         if (documents.isEmpty) const Text('暂无可使用的资料'),
+                        if (widget.documentsOnly &&
+                            !widget.singleDocument &&
+                            documents.isNotEmpty)
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: TextButton(
+                              onPressed: validating || documents.length > 1000
+                                  ? null
+                                  : () => setState(() {
+                                      if (selected.length == documents.length) {
+                                        selected.clear();
+                                      } else {
+                                        selected.addAll(
+                                          documents.map(
+                                            (doc) => doc['id'] as String,
+                                          ),
+                                        );
+                                      }
+                                    }),
+                              child: Text(
+                                documents.length > 1000
+                                    ? '可选择最多 1000 份资料'
+                                    : selected.length == documents.length
+                                    ? '取消全选'
+                                    : '选择全部资料（${documents.length} 份）',
+                              ),
+                            ),
+                          ),
                         if (mode == '资料')
                           for (final doc in documents)
                             CheckboxListTile(

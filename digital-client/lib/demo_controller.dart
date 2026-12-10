@@ -18,6 +18,7 @@ import 'runtime_health/turn_activity.dart';
 import 'speech_playback.dart';
 import 'speech_playback_stub.dart'
     if (dart.library.js_interop) 'speech_playback_web.dart';
+import 'speech_subtitle.dart';
 
 const _uuid = Uuid();
 
@@ -99,7 +100,7 @@ class DemoController extends ChangeNotifier {
   TurnActivity? _synthesisActivity;
   Future<void>? _speechCancellation;
   TurnActivity? _turnActivity;
-  List<_SpeechCue> _cues = [];
+  List<SpeechSubtitle> _cues = [];
   final List<String> _remainingReadSegments = [];
   int? _learningPlaybackEpoch;
   int? _libraryFeedbackEpoch;
@@ -1709,7 +1710,7 @@ class DemoController extends ChangeNotifier {
     if (rawCues is! List || rawCues.isEmpty || rawCues.length > 64) {
       throw Exception('语音缺少有效句界');
     }
-    final cues = <_SpeechCue>[];
+    final cues = <SpeechSubtitle>[];
     double end = 0;
     for (var i = 0; i < rawCues.length; i++) {
       final cue = rawCues[i];
@@ -1729,7 +1730,18 @@ class DemoController extends ChangeNotifier {
           stop <= start ||
           stop > duration + 0.01)
         throw Exception('语音句界越界或顺序无效');
-      cues.add(_SpeechCue(cue['text'] as String, start, stop));
+      cues.add(
+        SpeechSubtitle(
+          text: cue['text'] as String,
+          start: start,
+          end: stop,
+          pcm: ByteData.sublistView(bytes),
+          sampleOffset: _sampleOffset,
+          sampleLength: _sampleLength,
+          sampleRate: _sampleRate,
+          channels: _channels,
+        ),
+      );
       end = stop;
     }
     if ((end - duration).abs() > 0.01 ||
@@ -1741,7 +1753,7 @@ class DemoController extends ChangeNotifier {
 
   String _subtitleAt(double ms) {
     for (final cue in _cues) {
-      if (ms >= cue.start && ms < cue.end) return cue.text;
+      if (ms >= cue.start && ms < cue.end) return cue.textAt(ms);
     }
     return '';
   }
@@ -1838,12 +1850,6 @@ class DemoController extends ChangeNotifier {
     }());
     super.dispose();
   }
-}
-
-class _SpeechCue {
-  const _SpeechCue(this.text, this.start, this.end);
-  final String text;
-  final double start, end;
 }
 
 class _Playback {

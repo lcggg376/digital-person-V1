@@ -157,11 +157,15 @@ def documents(
     topic: str | None = None,
     status: str | None = None,
     learning_status: str | None = None,
+    q: Annotated[str | None, Query(max_length=255)] = None,
 ):
     filters, values = _select_filters(
         {"d.subject": subject, "d.course": course, "d.topic": topic,
          "d.status": status, "d.learning_status": learning_status}
     )
+    if q and q.strip():
+        filters += " AND strpos(lower(d.display_name), lower(%s)) > 0"
+        values.append(q.strip())
     with repository.transaction() as connection:
         connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         result = page.read(

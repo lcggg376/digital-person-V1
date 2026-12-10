@@ -46,10 +46,16 @@ String _sourceLabel(Map<String, dynamic> source) {
 }
 
 class OrganizationPage extends StatefulWidget {
-  const OrganizationPage({super.key, required this.library, this.documentId});
+  const OrganizationPage({
+    super.key,
+    required this.library,
+    this.documentId,
+    this.embedded = false,
+  });
 
   final LibraryController library;
   final String? documentId;
+  final bool embedded;
 
   @override
   State<OrganizationPage> createState() => _OrganizationPageState();
@@ -282,8 +288,10 @@ class _OrganizationPageState extends State<OrganizationPage> {
   Future<void> _openDocument(String id) async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (_) =>
-            OrganizationPage(library: widget.library, documentId: id),
+        builder: (_) => InheritedTheme.captureAll(
+          context,
+          OrganizationPage(library: widget.library, documentId: id),
+        ),
       ),
     );
     if (mounted) await _load();
@@ -788,16 +796,18 @@ class _OrganizationPageState extends State<OrganizationPage> {
   Widget build(BuildContext context) {
     final document = _data['document'] as Map<String, dynamic>?;
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('知识整理'),
-        actions: [
-          IconButton(
-            tooltip: '刷新整理结果',
-            onPressed: _saving ? null : _load,
-            icon: const Icon(Icons.refresh),
-          ),
-        ],
-      ),
+      appBar: widget.embedded
+          ? null
+          : AppBar(
+              title: const Text('知识整理'),
+              actions: [
+                IconButton(
+                  tooltip: '刷新整理结果',
+                  onPressed: _saving ? null : _load,
+                  icon: const Icon(Icons.refresh),
+                ),
+              ],
+            ),
       body: SafeArea(
         child: Center(
           child: ConstrainedBox(
@@ -805,6 +815,15 @@ class _OrganizationPageState extends State<OrganizationPage> {
             child: ListView(
               padding: const EdgeInsets.all(16),
               children: [
+                if (widget.embedded)
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: IconButton(
+                      tooltip: '刷新整理结果',
+                      onPressed: _saving ? null : _load,
+                      icon: const Icon(Icons.refresh, size: 19),
+                    ),
+                  ),
                 if (_loading || _saving) const LinearProgressIndicator(),
                 if (_error != null)
                   Text(

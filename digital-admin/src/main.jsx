@@ -1,7 +1,9 @@
 import { createRoot } from 'react-dom/client';
-import { Admin, CustomRoutes, HttpError, Layout, Menu, Resource, Title, defaultTheme } from 'react-admin';
+import { Admin, AppBar, CustomRoutes, HttpError, Layout, Menu, Resource, Title, TitlePortal, defaultTheme, useRefresh, useSidebarState } from 'react-admin';
 import { createBrowserRouter, Route, RouterProvider } from 'react-router-dom';
-import { Alert, Stack, Typography } from '@mui/material';
+import { Alert, Box, Button, Stack, Typography } from '@mui/material';
+import RefreshOutlined from '@mui/icons-material/RefreshOutlined';
+import FileUploadOutlined from '@mui/icons-material/FileUploadOutlined';
 import DashboardOutlined from '@mui/icons-material/DashboardOutlined';
 import ForumOutlined from '@mui/icons-material/ForumOutlined';
 import TrendingUpOutlined from '@mui/icons-material/TrendingUpOutlined';
@@ -35,12 +37,13 @@ import {
   ReportsList, ReportShow, simpleResources, simpleRoutes,
 } from './readOnly.jsx';
 import { SourceButton } from './workspace.jsx';
+import { ingestionPath } from './jobs.jsx';
 
 const provider = createAdminDataProvider({ conversations: browserConversations(), ErrorType: HttpError });
 
 const groups = [
   ['会话与学习', [['会话记录', 'conversation-turns', ForumOutlined], ['学习进度', 'learning-progress', TrendingUpOutlined], ['题目与答案', 'questions', QuizOutlined], ['学习计划', 'learning-plans', EventNoteOutlined]]],
-  ['资料与知识', [['知识库', 'documents', MenuBookOutlined], ['检索调试', 'search-debug', SearchOutlined], ['外部资料', 'external-materials', LanguageOutlined]]],
+  ['资料与知识', [['资料管理', 'documents', MenuBookOutlined], ['检索调试', 'search-debug', SearchOutlined], ['外部资料', 'external-materials', LanguageOutlined]]],
   ['人格与记忆', [['人格', 'personality/current', FaceOutlined], ['长期记忆', 'memories', PsychologyOutlined], ['心情', 'mood/current/show', MoodOutlined]]],
   ['运行与维护', [['评测体系', 'evaluation-reports', AssessmentOutlined], ['项目健康', 'runtime-health/current/show', MonitorHeartOutlined], ['审计日志', 'audit-events', FactCheckOutlined], ['任务中心', 'jobs', TaskAltOutlined]]],
 ];
@@ -50,13 +53,14 @@ const theme = {
   palette: {
     ...defaultTheme.palette,
     primary: { main: '#2958b8' },
+    success: { main: '#166354' },
     background: { default: '#edf4fc', paper: '#fcfdff' },
     text: { primary: '#172d4d', secondary: '#536984' },
     divider: '#d7e3f2',
   },
   shape: { borderRadius: 10 },
-  sidebar: { width: 224, closedWidth: 60 },
-  typography: { ...defaultTheme.typography, fontFamily: '"PingFang SC", "Microsoft YaHei", sans-serif' },
+  sidebar: { width: 204, closedWidth: 60 },
+  typography: { ...defaultTheme.typography, fontSize: 13, fontFamily: '"Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif' },
   components: {
     ...defaultTheme.components,
     MuiAppBar: { styleOverrides: { root: { backgroundColor: '#fcfdff', color: '#172d4d', boxShadow: '0 1px 0 #d7e3f2' } } },
@@ -66,7 +70,7 @@ const theme = {
       backgroundImage: 'none',
     } } },
     MuiCardContent: { styleOverrides: { root: {
-      padding: 24, '&:last-child': { paddingBottom: 24 },
+      padding: 20, '&:last-child': { paddingBottom: 20 },
       '@media (max-width: 599px)': { padding: 16, '&:last-child': { paddingBottom: 16 } },
     } } },
     MuiButton: { styleOverrides: { root: {
@@ -77,7 +81,7 @@ const theme = {
       '& .MuiOutlinedInput-notchedOutline': { borderColor: '#c7d7eb' },
     } } },
     MuiTableCell: { styleOverrides: { root: {
-      borderBottom: '1px solid #e7eef7', padding: '14px 18px',
+      borderBottom: '1px solid #e7eef7', padding: '12px 16px',
     }, head: {
       backgroundColor: '#f3f7fd', color: '#536984', fontSize: '0.8125rem', fontWeight: 700,
       whiteSpace: 'nowrap',
@@ -89,25 +93,26 @@ const theme = {
     MuiTablePagination: { styleOverrides: { root: { color: '#536984' } } },
     MuiChip: { styleOverrides: { root: { fontWeight: 600 } } },
     RaLayout: { styleOverrides: { root: {
-      '& .RaLayout-content': { padding: '20px 28px 36px', minWidth: 0 },
-      '@media (max-width: 899px)': { '& .RaLayout-content': { padding: '16px 16px 28px' } },
+      '& .RaLayout-content': { padding: '14px 18px 24px', minWidth: 0 },
+      '& .RaLayout-appFrame': { marginTop: '54px' },
+      '@media (max-width: 899px)': { '& .RaLayout-content': { padding: '12px 12px 24px' } },
     } } },
     RaSidebar: { styleOverrides: { root: {
-      '& .RaSidebar-fixed': { backgroundColor: '#fcfdff', borderRight: '1px solid #d7e3f2' },
-      '& .MuiPaper-root': { backgroundColor: '#fcfdff' },
+      '& .RaSidebar-fixed': { backgroundColor: '#192e4c', borderRight: 0, height: 'calc(100vh - 54px)', overflowY: 'auto' },
+      '& .MuiPaper-root': { backgroundColor: '#192e4c', color: '#e5eefb' },
     } } },
     RaMenu: { styleOverrides: { root: {
-      padding: '14px 10px 24px', boxSizing: 'border-box', width: '100%',
+      padding: '10px 10px 24px', boxSizing: 'border-box', width: '100%', marginTop: 0,
       '&.RaMenu-closed .admin-menu-group-label': { visibility: 'hidden', height: 12, padding: 0 },
     } } },
     RaMenuItemLink: { styleOverrides: { root: {
-      minHeight: 38, borderRadius: 8, marginBottom: 2, padding: '7px 10px', fontSize: '0.875rem',
-      color: '#526a89',
-      '& .RaMenuItemLink-icon': { minWidth: 32, color: '#8298b6' },
-      '& .RaMenuItemLink-icon svg': { fontSize: 19 },
-      '&:hover': { backgroundColor: '#edf4fc', color: '#2958b8' },
-      '&.RaMenuItemLink-active': { backgroundColor: '#e7f0fc', color: '#2958b8', fontWeight: 700 },
-      '&.RaMenuItemLink-active .RaMenuItemLink-icon': { color: '#2958b8' },
+      minHeight: 36, borderRadius: 7, marginBottom: 2, padding: '7px 10px', fontSize: '0.8125rem',
+      color: '#e0eaf8',
+      '& .RaMenuItemLink-icon': { minWidth: 30, color: '#a2b6d1' },
+      '& .RaMenuItemLink-icon svg': { fontSize: 17 },
+      '&:hover': { backgroundColor: '#263f60', color: '#fff' },
+      '&.RaMenuItemLink-active': { backgroundColor: '#2958b8', color: '#fff', fontWeight: 700 },
+      '&.RaMenuItemLink-active .RaMenuItemLink-icon': { color: '#fff' },
     } } },
   },
 };
@@ -122,7 +127,23 @@ function AdminMenu() {
   </Menu>;
 }
 
-function AdminLayout(props) { return <Layout {...props} menu={AdminMenu} />; }
+function AdminAppBar(props) {
+  const refresh = useRefresh();
+  const [open] = useSidebarState();
+  return <AppBar {...props} userMenu={false} toolbar={false} sx={{ '& .MuiToolbar-root': { minHeight: '54px !important', px: 2, gap: 1 }, '& .RaAppBar-menuButton': { order: 1, mr: 0 } }}>
+    <Box sx={{ display: { xs: 'none', md: 'flex' }, order: 0, alignSelf: 'stretch', alignItems: 'center', gap: 1.25, width: open ? 204 : 60, ml: -2, pl: open ? 2.5 : 1, flexShrink: 0, bgcolor: '#192e4c', color: '#fff', transition: 'width .2s' }}>
+      <Typography fontSize={23} fontWeight={800}>小七</Typography>{open && <Typography fontSize={11} color="#afc2dc">管理后台</Typography>}
+    </Box>
+    <Box sx={{ order: 2, minWidth: 0, flex: 1, overflow: 'hidden', '& h6': { fontSize: 16, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }}><TitlePortal /></Box>
+    <Stack direction="row" spacing={1} sx={{ order: 3, flexShrink: 0 }}>
+      <Button component="a" href="/" sx={{ display: { xs: 'none', sm: 'inline-flex' } }}>返回演播台 ↗</Button>
+      <Button variant="outlined" startIcon={<RefreshOutlined />} onClick={refresh}>刷新</Button>
+      <SourceButton variant="contained" startIcon={<FileUploadOutlined />} to={ingestionPath}>导入资料</SourceButton>
+    </Stack>
+  </AppBar>;
+}
+
+function AdminLayout(props) { return <Layout {...props} appBarAlwaysOn appBar={AdminAppBar} menu={AdminMenu} />; }
 
 function NotFound() {
   return <Alert severity="warning">后台页面不存在。<SourceButton to="/admin/">返回仪表盘</SourceButton></Alert>;

@@ -213,12 +213,7 @@ export function RecordTable({ fields, resource, onRowClick = undefined }) {
 
 export function ResourceList({ resource, title, fields, filters, actions, sort, children, queryOptions }) {
   return (
-    <Stack spacing={2.5} sx={{ pt: { xs: 1, md: 2 }, pb: 3, minWidth: 0 }}>
-      <Box>
-        <Typography component="p" variant="overline" color="primary.main" fontWeight={700} sx={{ letterSpacing: '0.12em', lineHeight: 1.5 }}>WORKSPACE / 管理工作区</Typography>
-        <Typography component="h1" variant="h4" fontWeight={700} sx={{ mt: 0.5, letterSpacing: '-0.03em' }}>{title}</Typography>
-        <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>查看记录并选择条目了解详情</Typography>
-      </Box>
+    <Stack spacing={1.5} sx={{ pb: 3, minWidth: 0 }}>
       <List resource={resource} title={title} exporter={false} actions={actions ?? false} filters={filters}
         sort={sort ?? { field: 'id', order: 'ASC' }} queryOptions={{ retry: false, placeholderData: undefined, onError: undefined, ...queryOptions }}
         sx={{ '& .RaList-content': { border: '1px solid #d7e3f2', borderRadius: 2, boxShadow: '0 8px 24px rgba(36, 72, 120, 0.04)', overflowX: 'auto' }, '& .MuiTablePagination-root': { color: '#536984' } }}
@@ -234,12 +229,8 @@ export function RecordPage({ resource, id, title, fields, actions, children, aft
   const result = useGetOne(resource, { id: id ?? params.id }, { retry: false, ...queryOptions });
   const { data, dataUpdatedAt, error, isFetching, isPending, refetch } = result;
   return (
-    <Stack spacing={2.5} sx={{ pt: { xs: 1, md: 2 }, pb: 3, minWidth: 0 }}>
+    <Stack spacing={1.5} sx={{ pb: 3, minWidth: 0 }}>
       <Title title={title} />
-      <Box>
-        <Typography component="p" variant="overline" color="primary.main" fontWeight={700} sx={{ letterSpacing: '0.12em', lineHeight: 1.5 }}>WORKSPACE / 管理工作区</Typography>
-        <Typography component="h1" variant="h4" fontWeight={700} sx={{ mt: 0.5, letterSpacing: '-0.03em' }}>{title}</Typography>
-      </Box>
       <TopToolbar sx={{ justifyContent: 'flex-start', flexWrap: 'wrap', gap: 0.5 }}>
         <BackButton fallback={fallback ?? listPath(resource)} />
         {data && !error && !isFetching && actions?.(data)}
@@ -257,6 +248,6 @@ export function RecordPage({ resource, id, title, fields, actions, children, aft
   );
 }
 
-export function Panel({ title, children }) {
-  return <Card><CardContent><Stack spacing={2}><Typography component="h2" variant="h6" fontWeight={700} sx={{ fontSize: '1.0625rem' }}>{title}</Typography>{children}</Stack></CardContent></Card>;
+export function Panel({ title, children, compact = false }) {
+  return <Card><CardContent sx={compact ? { p: 2, '&:last-child': { pb: 2 } } : undefined}><Stack spacing={compact ? 1 : 2} sx={compact ? { '& .MuiButton-root': { alignSelf: 'flex-start' } } : undefined}><Typography component="h2" variant="h6" fontWeight={700} sx={{ fontSize: compact ? 14 : '1.0625rem' }}>{title}</Typography>{children}</Stack></CardContent></Card>;
 }

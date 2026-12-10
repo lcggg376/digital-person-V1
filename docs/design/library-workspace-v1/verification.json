@@ -1,0 +1,12 @@
+{
+  "status": "passed",
+  "checks": [
+    "three visual directions",
+    "drag, persist, keyboard, reset",
+    "tabs and menu",
+    "open and page original preview",
+    "search, select, import preview",
+    "1080px and mobile layouts"
+  ],
+  "pageErrors": []
+}

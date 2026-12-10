@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Alert, Box, Button, Card, CardContent, Chip, LinearProgress, Stack, Typography, useTheme } from '@mui/material';
-import { Title, useDataProvider, useGetOne } from 'react-admin';
+import { Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Card, CardContent, Chip, LinearProgress, Stack, Table, TableBody, TableCell, TableHead, TableRow, Typography, useTheme } from '@mui/material';
+import ExpandMoreOutlined from '@mui/icons-material/ExpandMoreOutlined';
+import { Title, useDataProvider, useGetList, useGetOne } from 'react-admin';
 import { init, use } from 'echarts/core';
 import { BarChart, LineChart, PieChart } from 'echarts/charts';
 import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components';
@@ -90,9 +91,9 @@ function MonitorCard({ title, value, note, option, empty, action }) {
           {action}
         </Stack>
         <Typography component="p" variant="h5" fontWeight={700} sx={{ letterSpacing: '-0.03em', color: 'text.primary' }}>{value}</Typography>
-        <Typography component="p" variant="body2" color="text.secondary" sx={{ minHeight: '2.75em' }}>{note}</Typography>
+        <Typography component="p" variant="body2" color="text.secondary">{note}</Typography>
         {option ? <Chart option={option} label={`${title}图表`} /> :
-          <Stack minHeight={188} alignItems="center" justifyContent="center" sx={{ bgcolor: 'action.hover', borderRadius: 2, px: 2 }}>
+          <Stack alignItems="center" justifyContent="center" sx={{ bgcolor: 'action.hover', borderRadius: 2, p: 2 }}>
             <Typography color="text.secondary" variant="body2" textAlign="center">{empty}</Typography>
           </Stack>}
       </Stack>
@@ -199,23 +200,74 @@ export function AdminDashboard() {
   });
   const { data, dataUpdatedAt, isPending, error, refetch } = query;
   const localTurns = useLocalTurnCount(data?.checked_at, visible);
-  return <Stack spacing={3} sx={{ mt: { xs: 1, md: 2 }, pb: 3 }}>
-    <Title title="小七管理后台" />
-    <Stack direction="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap={1}>
-      <Stack>
-        <Typography variant="overline" color="primary.main" fontWeight={700} sx={{ letterSpacing: '0.12em', lineHeight: 1.5 }}>OVERVIEW / 工作概览</Typography>
-        <Typography variant="h4" component="h1" fontWeight={700} sx={{ letterSpacing: '-0.03em', mt: 0.5 }}>仪表盘</Typography>
-        {data?.checked_at && <Typography variant="body2" color="text.secondary">更新于 {fullTime.format(new Date(data.checked_at))}</Typography>}
-      </Stack>
-      <Stack direction="row" gap={1} alignItems="center">
-        <Chip size="small" label={visible ? '每 10 秒刷新' : '已暂停刷新'} color={visible ? 'primary' : 'default'} variant="outlined" />
-        <SourceButton size="small" to="/admin/runtime-health/current/show">项目健康</SourceButton>
-      </Stack>
-    </Stack>
+  return <Stack spacing={1.5} sx={{ pb: 3 }}>
+    <Title title="工作概览" />
     {isPending && visible && <LinearProgress aria-label="正在读取监控数据" />}
     {error && <ReadProblem error={error} onRetry={refetch} hasData={Boolean(data)} lastUpdated={dataUpdatedAt} />}
-    {data && <DashboardGrid data={data} localTurns={localTurns} />}
+    {data && <>
+      <DashboardOverview data={data} localTurns={localTurns} visible={visible} />
+      <Accordion disableGutters elevation={0} sx={{ border: '1px solid', borderColor: 'divider', borderRadius: '10px !important', '&:before': { display: 'none' } }}>
+        <AccordionSummary expandIcon={<ExpandMoreOutlined />}><Typography fontWeight={700}>趋势与详细指标</Typography></AccordionSummary>
+        <AccordionDetails><DashboardGrid data={data} localTurns={localTurns} /></AccordionDetails>
+      </Accordion>
+      <Typography variant="caption" color="text.secondary">更新于 {fullTime.format(new Date(data.checked_at))} · {visible ? '每 10 秒刷新' : '已暂停刷新'}</Typography>
+    </>}
   </Stack>;
+}
+
+function DashboardOverview({ data, localTurns, visible }) {
+  const documents = useGetList('documents', { pagination: { page: 1, perPage: 8 }, sort: { field: 'updated_at', order: 'DESC' } }, { retry: false, enabled: visible, refetchInterval: visible ? 10000 : false });
+  const ready = data.knowledge.find(({ status }) => status === 'ready')?.count ?? 0;
+  const tasks = data.tasks.filter(({ status }) => ['queued', 'running'].includes(status));
+  const outstanding = tasks.reduce((sum, item) => sum + item.count, 0);
+  const today = data.series.at(-1);
+  const latency = [...data.series].reverse().find((item) => item.p95_ms != null);
+  const metrics = [
+    ['已就绪的资料', `${count.format(ready)} 份`],
+    ['今日学习与对话', `${count.format(today?.units ?? 0)} 个单元 / ${localTurns == null ? '—' : count.format(localTurns)} 个回合`],
+    ['后台待完成任务', `${count.format(outstanding)} 项`],
+    ['响应耗时（95% 分位）', latency ? `${count.format(latency.p95_ms)} 毫秒` : '暂无样本'],
+  ];
+  return <>
+    <Card><Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr 1fr', md: 'repeat(4, 1fr)' }, py: 1.25 }}>
+      {metrics.map(([label, value], index) => <Box key={label} sx={{ px: 2.5, minHeight: 50, borderLeft: index ? '1px solid' : 'none', borderColor: 'divider' }}>
+        <Typography fontSize={12} color="text.secondary">{label}</Typography>
+        <Typography fontSize={20} fontWeight={700} mt={0.5}>{value}</Typography>
+      </Box>)}
+    </Box></Card>
+    <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', lg: 'minmax(0, 1fr) 280px' }, gap: 1.75, alignItems: 'start' }}>
+      <Card sx={{ minWidth: 0 }}>
+        <Stack direction="row" justifyContent="space-between" alignItems="center" px={2} py={0.75} sx={{ borderBottom: '1px solid', borderColor: 'divider' }}>
+          <Typography fontWeight={700}>资料状态 <Typography component="span" variant="caption" color="text.secondary" ml={1}>{documents.total ?? '—'} 份资料</Typography></Typography>
+          <SourceButton size="small" to={listPath('documents')}>管理全部资料 →</SourceButton>
+        </Stack>
+        {documents.isPending && <LinearProgress aria-label="正在加载资料" />}
+        {documents.error && <ReadProblem error={documents.error} onRetry={documents.refetch} />}
+        {documents.data?.length === 0 && <Typography color="text.secondary" p={3}>尚未导入资料，导入后可在此查看处理状态。</Typography>}
+        {Boolean(documents.data?.length) && <Box sx={{ overflowX: 'auto' }}><Table size="small" aria-label="最近更新的资料">
+          <TableHead><TableRow>{['资料名称', '格式', '状态', '最近更新'].map((label) => <TableCell key={label}>{label}</TableCell>)}</TableRow></TableHead>
+          <TableBody>{documents.data.map((document) => <TableRow key={document.id} hover>
+            <TableCell sx={{ minWidth: 220 }}><SourceButton to={recordPath('documents', document.id)} sx={{ px: 0, justifyContent: 'flex-start', color: 'text.primary', textAlign: 'left' }}>{document.display_name}</SourceButton><Typography variant="caption" display="block" color="text.secondary">{document.tags?.join(' · ') || '无标签'}</Typography></TableCell>
+            <TableCell>{({ markdown: 'Markdown', html: 'HTML', docx: 'Word', pdf: 'PDF' })[document.format] ?? document.format}</TableCell>
+            <TableCell><StateBadge value={document.status} /></TableCell>
+            <TableCell sx={{ whiteSpace: 'nowrap' }}>{document.updated_at ? shortTime.format(new Date(document.updated_at)) : '—'}</TableCell>
+          </TableRow>)}</TableBody>
+        </Table></Box>}
+      </Card>
+      <Stack spacing={1.5}>
+        <Panel title="后台任务" compact><Typography fontWeight={600}>{outstanding ? `${outstanding} 项待完成任务` : '暂无待完成任务'}</Typography>
+          {tasks.map((item) => <Typography key={item.status} variant="body2" color="text.secondary">{labels[item.status]}：{item.count} 项</Typography>)}
+          <SourceButton size="small" to={listPath('jobs')}>查看任务 →</SourceButton>
+        </Panel>
+        <Panel title="运行概况" compact>
+          <Typography variant="body2" color="text.secondary">资料处理服务：{data.worker_available ? '近期有心跳' : '暂未收到心跳'}</Typography>
+          <Typography variant="body2" color="text.secondary">模型用量：{data.cost.usage_calls ? `${count.format(data.cost.input_tokens + data.cost.output_tokens)} 个词元` : '尚未回报'}</Typography>
+          <SourceButton size="small" to="/admin/runtime-health/current/show">查看项目健康 →</SourceButton>
+        </Panel>
+        <Panel title="小七的心情" compact><Typography variant="body2" color="text.secondary">{data.mood ? `舒服度 ${data.mood.comfort.toFixed(1)} · 精力 ${data.mood.energy.toFixed(1)}` : '暂不可读'}</Typography><SourceButton size="small" to={recordPath('mood', 'current')}>查看 →</SourceButton></Panel>
+      </Stack>
+    </Box>
+  </>;
 }
 
 function HealthChecks({ items }) {

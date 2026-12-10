@@ -1,0 +1,48 @@
+{
+  "status": "passed",
+  "sizes": [
+    {
+      "viewport": 1920,
+      "left": 592.625,
+      "right": 1259.375,
+      "leftFraction": 0.3199919006479482,
+      "bodyY": 346,
+      "bodyWidth": 960,
+      "bodyFont": "17px",
+      "listFont": "16px",
+      "rowHeight": 82,
+      "titleY": 130,
+      "actionsY": 214,
+      "tabsY": 276,
+      "listScroll": false,
+      "overflow": false
+    },
+    {
+      "viewport": 1366,
+      "left": 419.1875,
+      "right": 890.8125,
+      "leftFraction": 0.31999045801526715,
+      "bodyY": 332,
+      "bodyWidth": 832.8125,
+      "bodyFont": "16px",
+      "listFont": "15px",
+      "rowHeight": 78,
+      "titleY": 126.5,
+      "actionsY": 206,
+      "tabsY": 264,
+      "listScroll": false,
+      "overflow": false
+    }
+  ],
+  "checks": [
+    "32:68 responsive default",
+    "typography and hierarchy",
+    "compact list",
+    "ratio presets",
+    "drag and persistence",
+    "directory",
+    "tabs and original preview",
+    "mobile"
+  ],
+  "pageErrors": []
+}

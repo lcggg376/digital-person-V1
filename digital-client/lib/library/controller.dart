@@ -53,6 +53,7 @@ class LibraryController extends ChangeNotifier {
   List<Map<String, dynamic>> documents = [], deletions = [];
   Map<String, Map<String, dynamic>> learningSummaries = {};
   Map<String, dynamic>? selected, content;
+  Map<String, dynamic>? previewContent;
   String? pendingUpload;
   String? uploadName;
   List<String> _uploadTags = [];
@@ -71,7 +72,8 @@ class LibraryController extends ChangeNotifier {
   Timer? _poll;
   int _selectionRevision = 0,
       _contentRevision = 0,
-      _learningSummaryRevision = 0;
+      _learningSummaryRevision = 0,
+      _listRevision = 0;
   int get maximumBytes =>
       (capabilities['limits']?['file_bytes'] as int? ?? 5 * 1024 * 1024).clamp(
         0,
@@ -190,6 +192,7 @@ class LibraryController extends ChangeNotifier {
 
   Future<void> refresh({bool quiet = false}) async {
     if (_refreshing || _closed || quiet && busy) return;
+    final revision = _listRevision;
     _refreshing = true;
     loading = !quiet;
     if (!quiet) error = '';
@@ -209,6 +212,7 @@ class LibraryController extends ChangeNotifier {
         'documents',
         query: {...filters, 'offset': offset, 'limit': 20},
       );
+      if (_closed || revision != _listRevision) return;
       documents = List<Map<String, dynamic>>.from(list['items']);
       total = list['total'];
       final cleanup = await request(
@@ -216,6 +220,7 @@ class LibraryController extends ChangeNotifier {
         'deletions',
         query: {'offset': cleanupOffset, 'limit': 20},
       );
+      if (_closed || revision != _listRevision) return;
       deletions = List<Map<String, dynamic>>.from(cleanup['items']);
       cleanupTotal = cleanup['total'];
       if (selected != null) await _refreshSelected();
@@ -229,6 +234,8 @@ class LibraryController extends ChangeNotifier {
       loading = false;
       _refreshing = false;
       changed();
+      // A newer search or page selection must run after the in-flight refresh.
+      if (!_closed && revision != _listRevision) await refresh();
     }
   }
 
@@ -269,10 +276,13 @@ class LibraryController extends ChangeNotifier {
     if (selected?['id'] != id || revision != _selectionRevision) return;
     final oldVersion = selected?['active_parse_version'];
     selected = detail;
-    if (detail['status'] == 'ready' &&
-        (content == null || oldVersion != detail['active_parse_version']))
-      await _content(0);
-    if (detail['status'] != 'ready') content = null;
+    if (detail['status'] != 'ready' ||
+        oldVersion != detail['active_parse_version']) {
+      _contentRevision++;
+      previewContent = null;
+      content = null;
+    }
+    if (detail['status'] == 'ready' && content == null) await _content(0);
   }
 
   Future<void> _content(int pageOffset, {String? blockId}) async {
@@ -287,13 +297,63 @@ class LibraryController extends ChangeNotifier {
         if (blockId != null) 'blockId': blockId,
       },
     );
-    if (selected?['id'] == id && revision == _contentRevision) content = body;
+    if (selected?['id'] == id && revision == _contentRevision) {
+      content = body;
+      if ((body['offset'] ?? pageOffset) == 0) previewContent = body;
+    }
+  }
+
+  /// Open the exact document revision and start the parsed page at its citation.
+  Future<bool> locateSource({
+    required String documentId,
+    required String parseVersion,
+    required String blockId,
+  }) async {
+    var located = false;
+    await _run(() async {
+      final revision = _selectionRevision;
+      final route = 'documents/$documentId';
+      final document = await request('GET', route);
+      if (document['status'] != 'ready' ||
+          document['active_parse_version'] != parseVersion) {
+        throw const LibraryException('原出处已失效，请重新检索', 409);
+      }
+      final page = await request(
+        'GET',
+        '$route/content',
+        query: {'blockId': blockId, 'parseVersion': parseVersion, 'limit': 20},
+      );
+      final first = (page['items'] as List).firstOrNull;
+      if (first?['id'] != blockId || first?['parse_version'] != parseVersion) {
+        throw const LibraryException('原出处已失效，请重新检索', 409);
+      }
+      var preview =
+          selected?['id'] == documentId &&
+              selected?['active_parse_version'] == parseVersion
+          ? previewContent
+          : null;
+      if (page['offset'] == 0) preview = page;
+      preview ??= await request(
+        'GET',
+        '$route/content',
+        query: {'offset': 0, 'parseVersion': parseVersion, 'limit': 20},
+      );
+      if (_closed || revision != _selectionRevision) return;
+      _selectionRevision++;
+      _contentRevision++;
+      selected = document;
+      previewContent = preview;
+      content = page;
+      located = true;
+    });
+    return located;
   }
 
   Future<void> select(Map<String, dynamic> document) => _run(() async {
     _selectionRevision++;
     _contentRevision++;
     selected = document;
+    previewContent = null;
     content = null;
     await _refreshSelected();
   }).then((_) {});
@@ -301,6 +361,7 @@ class LibraryController extends ChangeNotifier {
     _selectionRevision++;
     _contentRevision++;
     selected = null;
+    previewContent = null;
     content = null;
     changed();
   }
@@ -308,17 +369,20 @@ class LibraryController extends ChangeNotifier {
   Future<void> contentPage(int offset, {String? blockId}) =>
       _run(() => _content(offset, blockId: blockId)).then((_) {});
   Future<void> applyFilters(Map<String, dynamic> value) async {
+    _listRevision++;
     filters = value;
     offset = 0;
     await refresh();
   }
 
   Future<void> page(int value) async {
+    _listRevision++;
     offset = value;
     await refresh();
   }
 
   Future<void> cleanupPage(int value) async {
+    _listRevision++;
     cleanupOffset = value;
     await refresh();
   }

@@ -775,7 +775,7 @@ void main() {
       await flush();
       expect(oldPlayer.active, false);
       expect(player.current.active, true);
-      expect(demo.subtitle, '重试后的回答');
+      expect(demo.subtitle, '重');
     },
   );
 

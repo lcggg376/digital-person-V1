@@ -9,6 +9,120 @@ import 'package:http/testing.dart';
 
 void main() {
   test(
+    'a citation opens its version and keeps the opening passage available',
+    () async {
+      String activeVersion = 'v1';
+      final controller = LibraryController(
+        api: 'http://local',
+        client: MockClient((request) async {
+          final params = request.url.queryParameters;
+          final isContent = request.url.path.endsWith('/content');
+          if (isContent) expect(params['parseVersion'], activeVersion);
+          final atTarget = params['blockId'] == 'block-42';
+          return http.Response(
+            jsonEncode(
+              isContent
+                  ? {
+                      'offset': atTarget ? 42 : 0,
+                      'items': [
+                        {
+                          'id': atTarget ? 'block-42' : 'block-0',
+                          'parse_version': activeVersion,
+                        },
+                      ],
+                    }
+                  : {
+                      'id': 'manual',
+                      'status': 'ready',
+                      'active_parse_version': activeVersion,
+                    },
+            ),
+            200,
+          );
+        }),
+      );
+      addTearDown(controller.dispose);
+      Future<bool> locate() => controller.locateSource(
+        documentId: 'manual',
+        parseVersion: 'v1',
+        blockId: 'block-42',
+      );
+      expect(await locate(), isTrue);
+      final parsed = controller.content, preview = controller.previewContent;
+      expect(parsed?['items'][0]['id'], 'block-42');
+      expect(preview?['items'][0]['id'], 'block-0');
+      activeVersion = 'v2';
+      expect(await locate(), isFalse);
+      expect(controller.error, contains('原出处已失效'));
+      expect(controller.content, same(parsed));
+      expect(controller.previewContent, same(preview));
+      controller.back();
+      expect(controller.previewContent, isNull);
+    },
+  );
+
+  test('a newer name filter wins over an in-flight list response', () async {
+    final requested = Completer<void>();
+    final oldResponse = Completer<http.Response>();
+    final queries = <String?>[];
+    final publishedNames = <String>[];
+    final controller = LibraryController(
+      api: 'http://local',
+      client: MockClient((request) async {
+        if (request.url.path.endsWith('/capabilities')) {
+          return http.Response('{}', 200);
+        }
+        if (request.url.path.endsWith('/documents')) {
+          final query = request.url.queryParameters['q'];
+          queries.add(query);
+          if (query == 'old') {
+            requested.complete();
+            return oldResponse.future;
+          }
+          return http.Response(
+            jsonEncode({
+              'items': [
+                {'id': 'new', 'display_name': 'latest', 'status': 'queued'},
+              ],
+              'total': 1,
+            }),
+            200,
+          );
+        }
+        return http.Response('{"items":[],"total":0}', 200);
+      }),
+    );
+    addTearDown(controller.dispose);
+    controller.addListener(() {
+      publishedNames.addAll(
+        controller.documents.map((row) => row['display_name'] as String),
+      );
+    });
+    final refreshing = controller.applyFilters({'q': 'old'});
+    await requested.future;
+    await controller.applyFilters({
+      'q': 'latest',
+      'learning_status': 'in_progress',
+    });
+    oldResponse.complete(
+      http.Response(
+        jsonEncode({
+          'items': [
+            {'id': 'old', 'display_name': 'stale', 'status': 'queued'},
+          ],
+          'total': 1,
+        }),
+        200,
+      ),
+    );
+    await refreshing;
+    expect(queries, ['old', 'latest']);
+    expect(controller.documents.single['display_name'], 'latest');
+    expect(publishedNames, isNot(contains('stale')));
+    expect(controller.loading, isFalse);
+  });
+
+  test(
     'old polling response cannot overwrite a confirmed metadata save',
     () async {
       final waiting = Completer<void>(), detail = Completer<http.Response>();

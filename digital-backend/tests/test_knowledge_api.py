@@ -15,6 +15,32 @@ from app.knowledge.worker import DocumentWorker
 from app.main import create_app
 
 
+def test_document_search_and_study_filter_apply_before_pagination(repository, tmp_path):
+    first = repository.import_document(uuid4(), "Lesson_100%.md", "markdown", 10, "a" * 64)
+    second = repository.import_document(uuid4(), "lesson-notes.md", "markdown", 10, "b" * 64)
+    repository.import_document(uuid4(), "lesson-other.md", "markdown", 10, "c" * 64)
+    for row in (first, second):
+        repository.update_metadata(row["id"], {"learning_status": "in_progress", "course": "基础"})
+    app = create_app()
+    app.state.knowledge_service = KnowledgeService(repository, KnowledgeFiles(tmp_path))
+    client = TestClient(app)
+    endpoint = "/api/v1/knowledge/documents"
+    query = {"q": " LESSON ", "learning_status": "in_progress", "course": "基础", "limit": 1}
+    page_one = client.get(endpoint, params=query).json()
+    page_two = client.get(endpoint, params={**query, "offset": 1}).json()
+    assert page_one["total"] == page_two["total"] == 2
+    assert {page_one["items"][0]["id"], page_two["items"][0]["id"]} == {
+        str(first["id"]), str(second["id"]),
+    }
+    literal = client.get(endpoint, params={"q": "_100%"}).json()
+    assert literal["total"] == 1
+    assert literal["items"][0]["id"] == str(first["id"])
+    assert client.get(endpoint, params={"q": "' OR TRUE--"}).json()["total"] == 0
+    assert client.get(endpoint, params={"q": "  "}).json()["total"] == 3
+    assert client.get(endpoint, params={"q": "x" * 256}).status_code == 422
+    assert client.get(endpoint, params={"learning_status": "invalid"}).status_code == 422
+
+
 def test_upload_query_preview_metadata_and_confirmed_deletion(repository, tmp_path):
     application = create_app()
     files = KnowledgeFiles(tmp_path)

@@ -2353,6 +2353,37 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
 
   static const exchangeStyle = TextStyle(fontSize: 14, height: 1.4);
 
+  bool get waitingForSpeech => demo.busy || demo.playing;
+
+  Widget speechSubtitle({
+    TextStyle? style,
+    TextAlign textAlign = TextAlign.start,
+    int maxLines = 2,
+  }) => Builder(
+    builder: (context) {
+      final textStyle = DefaultTextStyle.of(context).style.merge(style);
+      final lineHeight =
+          MediaQuery.textScalerOf(context).scale(textStyle.fontSize ?? 14) *
+          (textStyle.height ?? 1.4);
+      return ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: lineHeight * maxLines),
+        child: SingleChildScrollView(
+          key: const ValueKey('speech-subtitle-viewport'),
+          // Keep the newest spoken words visible as the caption grows.
+          reverse: true,
+          primary: false,
+          physics: const NeverScrollableScrollPhysics(),
+          child: Text(
+            demo.subtitle,
+            key: const ValueKey('subtitle'),
+            textAlign: textAlign,
+            style: textStyle,
+          ),
+        ),
+      );
+    },
+  );
+
   Widget exchangeItem(Map<String, String> message) {
     final assistant = message['role'] == 'assistant';
     final record = assistant
@@ -2398,18 +2429,17 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                   horizontal: 12,
                   vertical: 4,
                 ),
-                child: Text(
-                  demo.subtitle,
-                  key: const ValueKey('subtitle'),
+                child: speechSubtitle(
                   textAlign: TextAlign.center,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
                   style: onScene ? const TextStyle(color: Colors.white) : null,
                 ),
               ),
             ),
           ),
-        if (showExchange && exchange.isNotEmpty && !exchangeCollapsed)
+        if (showExchange &&
+            !waitingForSpeech &&
+            exchange.isNotEmpty &&
+            !exchangeCollapsed)
           Flexible(
             child: Material(
               key: const ValueKey('current-exchange-card'),
@@ -2734,6 +2764,9 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
     String speaker = '小七',
   }) {
     final colors = theme.colorScheme;
+    final style = dense
+        ? theme.textTheme.bodyMedium?.copyWith(fontSize: 14, height: 1.35)
+        : theme.textTheme.bodyMedium;
     return Container(
       key: const ValueKey('stage-caption'),
       width: double.infinity,
@@ -2756,18 +2789,16 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
             speaker,
             style: theme.textTheme.labelMedium?.copyWith(color: colors.primary),
           ),
-          Text(
-            text ?? demo.subtitle,
-            key: const ValueKey('subtitle'),
-            style: dense
-                ? theme.textTheme.bodyMedium?.copyWith(
-                    fontSize: 14,
-                    height: 1.35,
-                  )
-                : theme.textTheme.bodyMedium,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-          ),
+          if (text == null)
+            speechSubtitle(style: style)
+          else
+            Text(
+              text,
+              key: const ValueKey('subtitle'),
+              style: style,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
         ],
       ),
     );
@@ -2968,7 +2999,7 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
               if (learning != null || stageDialogueVisible) ...[
                 if (demo.subtitle.isNotEmpty)
                   stageCaption(theme, dense: true)
-                else if (message != null)
+                else if (message != null && !waitingForSpeech)
                   stageCaption(
                     theme,
                     dense: true,
@@ -3403,7 +3434,8 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
           ]),
         const SizedBox(height: 12),
         turnStatusCard(theme),
-        if (demo.subtitle.isEmpty &&
+        if (!waitingForSpeech &&
+            demo.subtitle.isEmpty &&
             answer != null &&
             answer.trim().isNotEmpty) ...[
           const SizedBox(height: 12),
@@ -3665,7 +3697,10 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                                 if (demo.subtitle.isNotEmpty &&
                                     space.maxHeight >= 134)
                                   stageCaption(theme)
-                                else if (hasPreview && space.maxHeight >= 95)
+                                else if (hasPreview &&
+                                    !waitingForSpeech &&
+                                    demo.subtitle.isEmpty &&
+                                    space.maxHeight >= 95)
                                   ConstrainedBox(
                                     constraints: BoxConstraints(
                                       maxHeight: math.min(
@@ -3679,11 +3714,8 @@ class _DemoPageState extends State<DemoPage> with WidgetsBindingObserver {
                                     ),
                                   )
                                 else if (demo.subtitle.isNotEmpty)
-                                  Text(
-                                    demo.subtitle,
-                                    key: const ValueKey('subtitle'),
+                                  speechSubtitle(
                                     maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
                                     style: theme.textTheme.labelMedium,
                                   ),
                               ],

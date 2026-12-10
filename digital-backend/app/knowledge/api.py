@@ -11,7 +11,7 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.formparsers import MultiPartException
@@ -289,6 +289,8 @@ def documents(
     subject: str | None = None,
     course: str | None = None,
     topic: str | None = None,
+    q: str | None = Query(None, max_length=255),
+    learning_status: LearningStatus | None = None,
     offset: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
     current=Depends(service),
@@ -297,7 +299,8 @@ def documents(
 
     current.repository.recover_expired()
     result = current.repository.list_documents(
-        subject=subject, course=course, topic=topic, offset=offset, limit=limit
+        subject=subject, course=course, topic=topic, q=q, learning_status=learning_status,
+        offset=offset, limit=limit,
     )
     statuses = reindex_statuses(current.repository, [item["id"] for item in result["items"]])
     for item in result["items"]:
@@ -326,6 +329,51 @@ def content(
 ):
     return current.repository.content(
         identity, offset=offset, limit=limit, block_id=blockId, parse_version=parseVersion
+    )
+
+
+@router.get("/documents/{identity}/reader", response_class=HTMLResponse)
+def original_reader(identity: UUID, current=Depends(service)):
+    from html import escape
+
+    from app.knowledge.original_document import original_path, reader_document
+    from app.knowledge.reader_page import READER_HEADERS
+
+    try:
+        document = current.repository.get_document(identity)
+        path = original_path(document, current.files)
+        return HTMLResponse(
+            reader_document(document, path, f"/api/v1/knowledge/documents/{identity}/original"),
+            headers=READER_HEADERS,
+        )
+    except KnowledgeError as error:
+        return HTMLResponse(
+            '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>原文暂时无法打开</title></head>'
+            '<body style="font:18px/1.8 sans-serif;padding:32px;max-width:720px;margin:auto">'
+            '<h1>原文暂时无法打开</h1>'
+            f'<p>{escape(error.message)}</p><p>可以返回资料库检查文件，或刷新后重试。</p>'
+            '<a href="">刷新重试</a></body></html>',
+            status_code=error.status, headers=READER_HEADERS,
+        )
+
+
+@router.get("/documents/{identity}/original", response_class=FileResponse)
+def original_pdf(identity: UUID, current=Depends(service)):
+    from app.knowledge.original_document import original_path
+
+    document = current.repository.get_document(identity)
+    if document["format"] != "pdf":
+        raise KnowledgeError("ORIGINAL_FORMAT", "请通过原文阅读器打开此格式", 415)
+    return FileResponse(
+        original_path(document, current.files), media_type="application/pdf",
+        filename=document["original_name"], content_disposition_type="inline",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Cross-Origin-Embedder-Policy": "credentialless",
+        },
     )
 
 

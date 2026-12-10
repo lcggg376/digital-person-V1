@@ -332,6 +332,7 @@ class SourceReferences extends StatelessWidget {
     this.learning = false,
     this.headerBuilder,
     this.actionLabel,
+    this.onOpenSource,
   });
 
   final LibraryController library;
@@ -340,6 +341,7 @@ class SourceReferences extends StatelessWidget {
   final Widget Function(BuildContext context, int? availableCount)?
   headerBuilder;
   final String? actionLabel;
+  final ValueChanged<Map<String, dynamic>>? onOpenSource;
 
   @override
   Widget build(BuildContext context) => _SourceStatus(
@@ -356,9 +358,11 @@ class SourceReferences extends StatelessWidget {
           ),
         for (final reference in references)
           TextButton.icon(
-            onPressed: reference.available
+            onPressed: !reference.available
+                ? null
+                : onOpenSource == null
                 ? () => reference.open(context)
-                : null,
+                : () => onOpenSource!(reference.source),
             style: TextButton.styleFrom(
               disabledForegroundColor: Theme.of(context)
                   .colorScheme

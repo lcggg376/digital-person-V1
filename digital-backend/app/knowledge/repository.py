@@ -279,12 +279,21 @@ class KnowledgeRepository:
                 }
             )
 
-    def list_documents(self, *, subject=None, course=None, topic=None, offset=0, limit=20):
+    def list_documents(
+        self, *, subject=None, course=None, topic=None, q=None, learning_status=None,
+        offset=0, limit=20,
+    ):
         conditions, values = ["deleted_at IS NULL"], []
-        for column, value in [("subject", subject), ("course", course), ("topic", topic)]:
+        for column, value in [
+            ("subject", subject), ("course", course), ("topic", topic),
+            ("learning_status", learning_status),
+        ]:
             if value is not None:
                 conditions.append(f"{column}=%s")
                 values.append(value.strip())
+        if q and q.strip():
+            conditions.append("strpos(lower(display_name), lower(%s)) > 0")
+            values.append(q.strip())
         where = " AND ".join(conditions)
         limit, offset = max(1, min(limit, 100)), max(0, offset)
         with self.transaction() as connection:

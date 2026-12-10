@@ -77,6 +77,7 @@ void main() {
     (tester) async {
       String? mark;
       var historyDeleted = false;
+      var summaryReads = 0;
       final library = LibraryController(
         api: 'http://test',
         client: MockClient((request) async {
@@ -86,6 +87,7 @@ void main() {
               mark = jsonDecode(request.body)['mark'] as String;
               return _json({'document_id': 'document', 'mark': mark});
             case '/api/v1/learning/progress':
+              if (request.url.queryParameters['limit'] == '100') summaryReads++;
               return _json({
                 'total': 1,
                 'items': [
@@ -153,6 +155,8 @@ void main() {
       await tester.tap(find.text('部分掌握'));
       await tester.pumpAndSettle();
       expect(find.text('部分掌握'), findsOneWidget);
+      expect(library.learningSummaries['document']?['mark'], '部分掌握');
+      expect(summaryReads, 1);
       expect(find.text('答对 2 · 部分答对 2 · 答错 1'), findsOneWidget);
       await tester.tap(find.text('整份资料历史'));
       await tester.pumpAndSettle();
@@ -168,6 +172,7 @@ void main() {
       await tester.tap(find.text('确认删除'));
       await tester.pumpAndSettle();
       expect(find.text('还没有整份资料学习记录'), findsOneWidget);
+      expect(summaryReads, 2);
     },
   );
 

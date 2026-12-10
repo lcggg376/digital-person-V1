@@ -113,7 +113,7 @@ void main() {
     await fixture.flush();
     expect(replacement.active, true);
     expect(player.active, false);
-    expect(demo.subtitle, '新回答');
+    expect(demo.subtitle, '新');
     expect(demo.playing, true);
     expect(demo.busy, true);
     expect(demo.error, isEmpty);

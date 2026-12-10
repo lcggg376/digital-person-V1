@@ -1,0 +1,45 @@
+.reading-excerpt {
+  max-width: 48em;
+  margin: 0 auto;
+  padding: 30px 12px 36px;
+  font-size: 17px;
+  line-height: 1.9;
+}
+
+.reading-excerpt h2 {
+  font-size: 24px;
+  line-height: 1.5;
+  margin: 0 0 20px;
+}
+
+.reading-excerpt h3 {
+  font-size: 20px;
+  margin: 22px 0 12px;
+}
+
+.reading-excerpt p {
+  margin: 0 0 16px;
+}
+
+.tabs {
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.tabs .tab {
+  flex: none;
+}
+
+.tab.active::after {
+  bottom: 0;
+}
+
+@media (max-width: 1450px) {
+  .reading-excerpt { font-size: 16px; padding: 24px 12px; }
+}
+
+@media (max-width: 760px) {
+  .tabs { gap: 12px; padding-inline: 12px; }
+  .reading-excerpt { font-size: 15px; padding: 22px 6px; }
+  .reading-excerpt h2 { font-size: 20px; margin-bottom: 14px; }
+}

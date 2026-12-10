@@ -1,0 +1,30 @@
+[
+  {
+    "viewport": 1280,
+    "workspace": 1224,
+    "reading": 760,
+    "button": 118,
+    "overflow": false
+  },
+  {
+    "viewport": 1600,
+    "workspace": 1544,
+    "reading": 760,
+    "button": 118,
+    "overflow": false
+  },
+  {
+    "viewport": 1920,
+    "workspace": 1720,
+    "reading": 760,
+    "button": 118,
+    "overflow": false
+  },
+  {
+    "viewport": 2560,
+    "workspace": 1720,
+    "reading": 760,
+    "button": 118,
+    "overflow": false
+  }
+]

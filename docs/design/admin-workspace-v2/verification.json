@@ -1,0 +1,56 @@
+{
+  "status": "passed",
+  "sizes": [
+    {
+      "width": 1920,
+      "sidebar": 204,
+      "review": 24,
+      "topbar": 54,
+      "metrics": 72,
+      "tablePanelTop": 174,
+      "bodyWidth": 1716,
+      "navItems": 14,
+      "navIcons": 14,
+      "overflow": false
+    },
+    {
+      "width": 1366,
+      "sidebar": 204,
+      "review": 24,
+      "topbar": 54,
+      "metrics": 72,
+      "tablePanelTop": 174,
+      "bodyWidth": 1162,
+      "navItems": 14,
+      "navIcons": 14,
+      "overflow": false
+    },
+    {
+      "width": 2560,
+      "sidebar": 204,
+      "review": 24,
+      "topbar": 54,
+      "metrics": 72,
+      "tablePanelTop": 174,
+      "bodyWidth": 2356,
+      "navItems": 14,
+      "navIcons": 14,
+      "overflow": false
+    }
+  ],
+  "rowHeights": [
+    72,
+    72,
+    72,
+    72
+  ],
+  "checks": [
+    "all navigation items have icons",
+    "compact header and 72px metrics",
+    "main table starts above 200px",
+    "drag and remembered width, keyboard, reset",
+    "tabs, search, upload preview",
+    "1920/1366/2560 and mobile"
+  ],
+  "pageErrors": []
+}

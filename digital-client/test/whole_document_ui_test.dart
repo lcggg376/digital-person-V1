@@ -203,6 +203,16 @@ void main() {
               find.byKey(const ValueKey('learning-question-subtitle')),
             )
             .data,
+        '为',
+      );
+      players.positions.add(const Duration(milliseconds: 950));
+      await _settle(tester);
+      expect(
+        tester
+            .widget<Text>(
+              find.byKey(const ValueKey('learning-question-subtitle')),
+            )
+            .data,
         _question['text'],
       );
       players.complete.add(null);

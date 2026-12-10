@@ -78,6 +78,36 @@ def test_document_page_and_batch_reads_share_identity_and_filters(repository, tm
         assert not cleanup["cleanup_pending"]
 
 
+def test_document_name_search_combines_filters_and_pagination(repository, tmp_path):
+    with _client(repository, tmp_path) as client:
+        first = _upload(client, "Lesson_100%.md")
+        second = _upload(client, "lesson-notes.md")
+        third = _upload(client, "lesson-other.md")
+        for identity in (first, second):
+            assert client.patch(
+                f"{ADMIN}/documents/{identity}", json={"subject": "数学"}
+            ).is_success
+
+        page = client.get(f"{ADMIN}/documents", params={
+            "q": "  LESSON  ", "subject": "数学", "page": 2, "per_page": 1,
+            "sort": "display_name", "order": "ASC",
+        })
+        assert page.status_code == 200, page.text
+        assert page.json()["total"] == 2
+        assert len(page.json()["items"]) == 1
+        assert page.json()["items"][0]["id"] in (first, second)
+        assert page.json()["items"][0]["id"] != third
+
+        literal = client.get(f"{ADMIN}/documents", params={"q": "_100%"}).json()
+        assert literal["total"] == 1
+        assert literal["items"][0]["id"] == first
+        assert client.get(f"{ADMIN}/documents", params={"q": "' OR TRUE--"}).json() == {
+            "items": [], "total": 0,
+        }
+        assert client.get(f"{ADMIN}/documents", params={"q": "   "}).json()["total"] == 3
+        assert client.get(f"{ADMIN}/documents", params={"q": "x" * 256}).status_code == 422
+
+
 def test_document_metadata_reports_field_errors_from_the_shared_validation(repository, tmp_path):
     with _client(repository, tmp_path) as client:
         identity = _upload(client, "lesson.md")

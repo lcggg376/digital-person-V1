@@ -1,0 +1,62 @@
+{
+  "status": "passed",
+  "metrics": [
+    {
+      "width": 1920,
+      "overflow": false,
+      "nav": [
+        "演播台",
+        "知识库",
+        "学习记录"
+      ],
+      "left": 595.1875,
+      "right": 1246.8125,
+      "toolsHeight": 126,
+      "bodyHeight": 367.40625,
+      "bodyFont": "17px",
+      "sourceWidth": 960,
+      "listOverflow": false,
+      "actionsY": 340.59375,
+      "titleY": 267,
+      "tabsY": 397.59375,
+      "uploadVisible": true,
+      "searchVisible": true
+    },
+    {
+      "width": 1366,
+      "overflow": false,
+      "nav": [
+        "演播台",
+        "知识库",
+        "学习记录"
+      ],
+      "left": 423.03125,
+      "right": 882.96875,
+      "toolsHeight": 126,
+      "bodyHeight": 308.8125,
+      "bodyFont": "16px",
+      "sourceWidth": 834.96875,
+      "listOverflow": false,
+      "actionsY": 331.1875,
+      "titleY": 259,
+      "tabsY": 385.1875,
+      "uploadVisible": true,
+      "searchVisible": true
+    }
+  ],
+  "checks": [
+    "1920/1366 窗口无横向溢出，上传、检索及三项导航直接可见",
+    "已解析正文分块出处、上下段切换",
+    "常驻检索、结果展示及定位到正文",
+    "全部资料范围检索并切换资料定位",
+    "资料名称及学习状态筛选",
+    "目录跳转对应正文块",
+    "正文块数与索引片段数区分显示",
+    "独立原文节选预览及翻页",
+    "选择文件仅演示，不上传或保存",
+    "拖动分栏、宽度记忆及双击复位",
+    "手机保留全部顶栏导航、工具区与正文切换",
+    "手机详情保留明确的上传与检索入口"
+  ],
+  "pageErrors": []
+}

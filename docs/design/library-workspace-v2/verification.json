@@ -1,0 +1,45 @@
+{
+  "status": "passed",
+  "sizes": [
+    {
+      "width": 1920,
+      "workspace": 1888,
+      "bodyStart": 231,
+      "readingWidth": 1262,
+      "readingInset": 25,
+      "rows": [
+        64,
+        64,
+        64,
+        64
+      ],
+      "listHasScroll": false,
+      "overflow": false,
+      "directory": "block"
+    },
+    {
+      "width": 1366,
+      "workspace": 1334,
+      "bodyStart": 231,
+      "readingWidth": 948,
+      "readingInset": 25,
+      "rows": [
+        64,
+        64,
+        64,
+        64
+      ],
+      "listHasScroll": false,
+      "overflow": false,
+      "directory": "none"
+    }
+  ],
+  "checks": [
+    "measured 1920 and 1366 layouts",
+    "responsive contents drawer and chapter navigation",
+    "resize, width memory and reset",
+    "tabs, original preview, search and action preview",
+    "mobile layout"
+  ],
+  "pageErrors": []
+}

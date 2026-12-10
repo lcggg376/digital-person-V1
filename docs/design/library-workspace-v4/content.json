@@ -1,0 +1,169 @@
+[
+  {
+    "name": "后台验收-星漩采样纪要.md",
+    "total": 3,
+    "items": [
+      {
+        "text": "星漩采样纪要",
+        "kind": "heading",
+        "heading_level": 1,
+        "ordinal": 0,
+        "locator": {
+          "row": null,
+          "kind": "markdown",
+          "line": 1,
+          "block": 1,
+          "table": null,
+          "paragraph": null,
+          "heading_path": [
+            "星漩采样纪要"
+          ]
+        }
+      },
+      {
+        "text": "滤光片选择",
+        "kind": "heading",
+        "heading_level": 2,
+        "ordinal": 1,
+        "locator": {
+          "row": null,
+          "kind": "markdown",
+          "line": 3,
+          "block": 2,
+          "table": null,
+          "paragraph": null,
+          "heading_path": [
+            "星漩采样纪要",
+            "滤光片选择"
+          ]
+        }
+      },
+      {
+        "text": "星漩采样纪要记录了夜间观测的两轮样本。第二轮使用蓝色滤光片，并在采样后记录了校验时间。",
+        "kind": "paragraph",
+        "heading_level": null,
+        "ordinal": 2,
+        "locator": {
+          "row": null,
+          "kind": "markdown",
+          "line": 5,
+          "block": 3,
+          "table": null,
+          "paragraph": null,
+          "heading_path": [
+            "星漩采样纪要",
+            "滤光片选择"
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "name": "概念手册-每个名词从零讲清.md",
+    "total": 710,
+    "items": [
+      {
+        "text": "概念手册：把每个名词从零讲清",
+        "kind": "heading",
+        "heading_level": 1,
+        "ordinal": 0,
+        "locator": {
+          "row": null,
+          "kind": "markdown",
+          "line": 1,
+          "block": 1,
+          "table": null,
+          "paragraph": null,
+          "heading_path": [
+            "概念手册：把每个名词从零讲清"
+          ]
+        }
+      },
+      {
+        "text": "你之前看不懂，不是因为你笨，而是因为大部分资料都在\"用概念解释概念\"。",
+        "kind": "paragraph",
+        "heading_level": null,
+        "ordinal": 1,
+        "locator": {
+          "row": null,
+          "kind": "markdown",
+          "line": 3,
+          "block": 2,
+          "table": null,
+          "paragraph": null,
+          "heading_path": [
+            "概念手册：把每个名词从零讲清"
+          ]
+        }
+      },
+      {
+        "text": "比如\"Vite 是前端构建工具\"——这句话对不懂\"构建工具\"的人等于没说。而\"构建工具\"又要先懂\"模块\"\"打包\"\"编译\"。",
+        "kind": "paragraph",
+        "heading_level": null,
+        "ordinal": 2,
+        "locator": {
+          "row": null,
+          "kind": "markdown",
+          "line": 5,
+          "block": 3,
+          "table": null,
+          "paragraph": null,
+          "heading_path": [
+            "概念手册：把每个名词从零讲清"
+          ]
+        }
+      },
+      {
+        "text": "所以这份手册从最底层开始搭。第一部分先补五个底层概念（不补这五个，后面全是死记硬背），然后逐个拆解课件里出现的所有名词。",
+        "kind": "paragraph",
+        "heading_level": null,
+        "ordinal": 3,
+        "locator": {
+          "row": null,
+          "kind": "markdown",
+          "line": 7,
+          "block": 4,
+          "table": null,
+          "paragraph": null,
+          "heading_path": [
+            "概念手册：把每个名词从零讲清"
+          ]
+        }
+      },
+      {
+        "text": "每个概念都按同一个逻辑讲：它到底是什么（不是比喻，是机制）→ 没有它会怎样 → 它具体怎么工作。核心概念讲透，边缘概念简讲。",
+        "kind": "paragraph",
+        "heading_level": null,
+        "ordinal": 4,
+        "locator": {
+          "row": null,
+          "kind": "markdown",
+          "line": 9,
+          "block": 5,
+          "table": null,
+          "paragraph": null,
+          "heading_path": [
+            "概念手册：把每个名词从零讲清"
+          ]
+        }
+      },
+      {
+        "text": "第一部分 · 先补五个底层概念",
+        "kind": "heading",
+        "heading_level": 1,
+        "ordinal": 5,
+        "locator": {
+          "row": null,
+          "kind": "markdown",
+          "line": 13,
+          "block": 6,
+          "table": null,
+          "paragraph": null,
+          "heading_path": [
+            "第一部分 · 先补五个底层概念"
+          ]
+        }
+      }
+    ]
+  }
+]

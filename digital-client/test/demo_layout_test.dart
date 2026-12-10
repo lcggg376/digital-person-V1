@@ -11,6 +11,7 @@ import 'package:digital_companion_demo/library/controller.dart';
 import 'package:digital_companion_demo/library/page.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -853,6 +854,59 @@ void main() {
   });
 
   for (final size in [const Size(1440, 900), const Size(390, 844)]) {
+    testWidgets(
+      'speech hides unread stage text but preserves history at $size',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = size;
+        addTearDown(tester.view.reset);
+        final demo = DemoController();
+        await tester.pumpWidget(MaterialApp(home: DemoPage(controller: demo)));
+        await tester.pump();
+        const answer = '今天我们先复习一下昨天的内容。';
+        demo.messages.addAll([
+          {'role': 'user', 'content': '今天学什么？'},
+          {'role': 'assistant', 'content': answer},
+        ]);
+        demo.busy = true;
+        demo.changed();
+        await tester.pump();
+        expect(find.textContaining(answer), findsNothing);
+        expect(find.byKey(const ValueKey('subtitle')), findsNothing);
+
+        demo.busy = false;
+        demo.playing = true;
+        demo.changed();
+        await tester.pump();
+        expect(find.textContaining(answer), findsNothing);
+        demo.subtitle = '今天我们';
+        demo.changed();
+        await tester.pump();
+        expect(find.text('今天我们'), findsOneWidget);
+        expect(find.textContaining(answer), findsNothing);
+
+        demo.subtitle = '';
+        demo.changed();
+        await tester.pump();
+        expect(find.textContaining(answer), findsNothing);
+        await tester.tap(find.byTooltip('查看对话'));
+        await tester.pump();
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('full-conversation')),
+            matching: find.text(answer),
+          ),
+          findsOneWidget,
+        );
+        expect(demo.messages.last['content'], answer);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        demo.dispose();
+      },
+    );
+
     testWidgets('caption follows the portrait layout at $size', (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.linux;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
@@ -870,9 +924,28 @@ void main() {
       final desktop = size.width >= 900;
       if (!desktop) expect(initialPortrait.bottom, tester.getRect(caption).top);
 
-      demo.subtitle = List.filled(18, '这里是实际播报的文字。').join();
+      demo.subtitle = '${List.filled(18, '这里是实际播报的文字。').join()}最新内容';
       demo.changed();
       await tester.pump();
+      final subtitle = find.byKey(const ValueKey('subtitle'));
+      final paragraph = tester.renderObject<RenderParagraph>(
+        find.descendant(of: subtitle, matching: find.byType(RichText)),
+      );
+      final tail = paragraph.getBoxesForSelection(
+        TextSelection(
+          baseOffset: demo.subtitle.length - 4,
+          extentOffset: demo.subtitle.length,
+        ),
+      );
+      expect(tail, isNotEmpty);
+      final viewport = tester.getRect(
+        find.byKey(const ValueKey('speech-subtitle-viewport')),
+      );
+      for (final box in tail) {
+        final rect = box.toRect().shift(paragraph.localToGlobal(Offset.zero));
+        expect(rect.top, greaterThanOrEqualTo(viewport.top - 1));
+        expect(rect.bottom, lessThanOrEqualTo(viewport.bottom + 1));
+      }
       if (desktop) {
         expect(tester.getRect(portrait), initialPortrait);
         await tester.tap(find.text('隐藏对话框'));
@@ -982,7 +1055,8 @@ void main() {
             .onPressed,
         isNull,
       );
-      await tester.tap(find.byTooltip('查看全文'));
+      expect(find.byKey(const ValueKey('current-answer')), findsNothing);
+      await tester.tap(find.byTooltip('查看对话'));
       await tester.pump();
       expect(
         find.descendant(
@@ -992,6 +1066,8 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('下一条问题'), findsOneWidget);
+      demo.busy = false;
+      demo.changed();
       await tester.tap(find.byTooltip('返回人物'));
       await tester.pump();
       expect(find.byKey(const ValueKey('current-answer')), findsOneWidget);

@@ -1,0 +1,29 @@
+{
+  "status": "passed",
+  "checks": [
+    "three visual directions",
+    "drag resize, remembered width, keyboard, reset",
+    "select, filter, detail tabs",
+    "import preview and navigation collapse",
+    "1280/1920/2560 content limit, natural metric height",
+    "mobile overview"
+  ],
+  "sizes": [
+    {
+      "width": 1280,
+      "content": 1090,
+      "metricsHeight": 122.765625
+    },
+    {
+      "width": 1920,
+      "content": 1430,
+      "metricsHeight": 122.765625
+    },
+    {
+      "width": 2560,
+      "content": 1430,
+      "metricsHeight": 122.765625
+    }
+  ],
+  "pageErrors": []
+}

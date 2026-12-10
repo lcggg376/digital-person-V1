@@ -42,9 +42,11 @@ class LearningProgressPage extends StatefulWidget {
     this.documentId,
     this.onResume,
     this.feedbackAudio,
+    this.embedded = false,
   });
 
   final LibraryController library;
+  final bool embedded;
   final String? documentId;
   final ResumeWholeDocument? onResume;
   final DemoController? feedbackAudio;
@@ -92,6 +94,7 @@ class _LearningProgressPageState extends State<LearningProgressPage> {
         'progress/$document/mastery',
         body: {'mark': mark, 'record_id': record},
       );
+      await widget.library.refreshLearningSummaries();
       if (mounted) _reload();
     } catch (e) {
       if (mounted)
@@ -105,22 +108,31 @@ class _LearningProgressPageState extends State<LearningProgressPage> {
   Future<void> _record(String recordId) async {
     final changed = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
-        builder: (_) => LearningRoundHistory(
-          library: widget.library,
-          recordId: recordId,
-          feedbackAudio: widget.feedbackAudio,
+        builder: (_) => InheritedTheme.captureAll(
+          context,
+          LearningRoundHistory(
+            library: widget.library,
+            recordId: recordId,
+            feedbackAudio: widget.feedbackAudio,
+          ),
         ),
       ),
     );
-    if (changed == true && mounted) _reload();
+    if (changed == true) {
+      await widget.library.refreshLearningSummaries();
+      if (mounted) _reload();
+    }
   }
 
   void _legacy() => Navigator.of(context).push<void>(
     MaterialPageRoute(
-      builder: (_) => LearningPage(
-        library: widget.library,
-        recordsOnly: true,
-        documentId: widget.documentId,
+      builder: (_) => InheritedTheme.captureAll(
+        context,
+        LearningPage(
+          library: widget.library,
+          recordsOnly: true,
+          documentId: widget.documentId,
+        ),
       ),
     ),
   );
@@ -227,7 +239,7 @@ class _LearningProgressPageState extends State<LearningProgressPage> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('学习记录')),
+    appBar: widget.embedded ? null : AppBar(title: const Text('学习记录')),
     body: SafeArea(
       child: Column(
         children: [
